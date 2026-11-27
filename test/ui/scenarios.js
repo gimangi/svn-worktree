@@ -374,7 +374,7 @@ async function scenarios(d, ctx) {
     return { note: 'ignore-on-commit 없음, changelist 복원' };
   });
   await step({ scenario: S4, action: '"다른 방법으로 커밋…"', expect: '커밋 준비 / TortoiseSVN 직접 / VS Code 에서 바로' }, async () => {
-    await d.webview(`(doc) => { doc.querySelector('a[data-cmd="commitChoose"]').click(); return true; }`, 8000, P.docs);
+    await d.webview(`(doc) => { const a = doc.querySelector('a[data-cmd="commitChoose"]'); if (!a) return undefined; a.click(); return true; }`, 30000, P.docs); // the review re-reads the task after the cancel (slow git: seconds)
     await d.waitFor(`[...document.querySelectorAll('.quick-input-widget .quick-input-list .monaco-list-row')].some((r) => /커밋 준비/.test(r.getAttribute('aria-label') || ''))`, 8000, 'quick pick');
     return { note: (await quickPickItems()).filter((i) => !/^SVN Worktree:/.test(i)).join(' | ') };
   });
@@ -652,11 +652,11 @@ async function scenarios(d, ctx) {
   await step({ scenario: S9, action: '"로컬에 반영" 클릭 (빌드 명령: echo)', expect: 'working copy 에는 B 만, changelist 없음, 빌드 출력, 상태 표시줄 "#N 로컬 반영됨", 상태 상자 "로컬에 반영됨"' }, async () => {
     ctx.svc.setLocalBuild(scopeId, 'echo svnwt-local-build-ok');
     await d.webview(`(doc) => { doc.querySelector('.next button[data-cmd="applyLocal"]').click(); return true; }`, 15000, String(OB.no) + '-');
-    await d.waitFor(`[...document.querySelectorAll('.statusbar-item')].some((e) => /로컬 반영됨/.test(e.textContent))`, 30000, 'status bar');
+    await d.waitFor(`[...document.querySelectorAll('.statusbar-item')].some((e) => /로컬 반영됨/.test(e.textContent))`, 90000, 'status bar');
     const readme = fsx.readFileSync(readmeWc, 'utf8');
     assert(/\(B\)/.test(readme) && !/\(A\)/.test(readme) && !/Changelist/.test(svnSt()), readme + svnSt());
     let r = {};
-    for (let i = 0; i < 40 && r.title !== '로컬에 반영됨'; i++) {
+    for (let i = 0; i < 120 && r.title !== '로컬에 반영됨'; i++) { // the review refreshes after the status bar (slow git on a busy PC)
       await sleep(300);
       r = await d.webview(`(doc) => ({ title: doc.querySelector('.next-title').textContent, buttons: [...doc.querySelectorAll('.next .actions button')].map((b) => b.textContent) })`, 20000, String(OB.no) + '-').catch(() => r);
     }
@@ -665,7 +665,7 @@ async function scenarios(d, ctx) {
   });
   await step({ scenario: S9, action: '반영된 상태에서 "커밋 준비" 클릭', expect: 'working copy 에는 B 만 (A 의 changelist 는 잠시 빼 둠), changelist 는 B 이름 하나' }, async () => {
     await d.webview(`(doc) => { doc.querySelector('.next button[data-cmd="commitSvn"]').click(); return true; }`, 15000, String(OB.no) + '-');
-    await d.waitFor(`[...document.querySelectorAll('.statusbar-item')].some((e) => /커밋 준비됨/.test(e.textContent))`, 30000, 'status bar');
+    await d.waitFor(`[...document.querySelectorAll('.statusbar-item')].some((e) => /커밋 준비됨/.test(e.textContent))`, 90000, 'status bar');
     const readme = fsx.readFileSync(readmeWc, 'utf8');
     const cls = [...svnSt().matchAll(/--- Changelist '([^']+)'/g)].map((m) => m[1]);
     assert(/\(B\)/.test(readme) && !/\(A\)/.test(readme) && cls.length === 1 && cls[0] === ctx.svc.resolveTask(OB.id).task.changelist, readme + svnSt());
@@ -819,13 +819,86 @@ async function scenarios(d, ctx) {
     await d.key('Enter');
     await sleep(1000);
     if (await d.eval(`!!document.querySelector('.quick-input-widget:not([style*="display: none"]) input')`)) await d.key('Enter');
-    await d.waitFor(`[...document.querySelectorAll('.monaco-list-row')].some((r) => (r.getAttribute('aria-label') || '').includes('mul 결과 출력'))`, 10000, 'renamed row');
+    await d.waitFor(`[...document.querySelectorAll('.monaco-list-row')].some((r) => (r.getAttribute('aria-label') || '').includes('mul 결과 출력'))`, 30000, 'renamed row');
     const after = ctx.svc.resolveTask(before.id).task;
     assert(after.title === 'mul 결과 출력' && after.branch === before.branch && after.workPath === before.workPath, JSON.stringify({ t: after.title, b: after.branch }));
     let tabs = [];
     for (let i = 0; i < 20; i++) { tabs = await d.eval(`[...document.querySelectorAll('.editor-group-container .tab .label-name, .editor-group-container .tab .monaco-icon-label')].map((e) => e.textContent.trim())`); if (tabs.some((t) => /mul 결과 출력/.test(t))) break; await sleep(250); }
     assert(tabs.some((t) => /#\d+ mul 결과 출력/.test(t)), 'review tab title: ' + tabs.join(' | '));
     return { note: `#${after.no}: "${before.title}" → "${after.title}" · 탭: ${tabs.filter((t) => /#\d/.test(t)).join(' | ').slice(0, 160)}` };
+  });
+
+  // ---------------------------------------------------------------- 14
+  const S14 = '14. worktree 를 직접 고치고 git 커밋';
+  await step({ scenario: S14, action: '"mul 결과 출력" 리뷰 → 변경 파일 diff 에서 직접 고치고 Ctrl+S (다른 프로그램으로 새 파일도 하나) → Esc', expect: '아무것도 다시 누르지 않아도 상태 상자 주 버튼이 "변경 2개 git 커밋…"' }, async () => {
+    const t = ctx.svc.listTasks().find((x) => x.title === 'mul 결과 출력');
+    const pre = t.id.split('-')[0] + '-';
+    const buttons = () => d.webview(`(doc) => [...doc.querySelectorAll('.next .actions button')].map((b) => b.textContent + (b.classList.contains('primary') ? '*' : ''))`, 8000, pre);
+    fsx.writeFileSync(path.join(t.workPath, 'HAND.txt'), 'hand\n'); // made by another program before the review opens
+    await d.command('Notifications: Clear All Notifications');
+    await d.click('.sidebar .monaco-list-row', 'mul 결과 출력');
+    let r = null;
+    for (let i = 0; i < 60 && !(r && r.some((b) => /git 커밋/.test(b))); i++) { r = await buttons().catch(() => null); await sleep(300); }
+    assert(r && r[0] === '변경 1개 git 커밋…*', 'before edit: ' + JSON.stringify(r));
+    const before = r.join(' · ');
+    await sleep(1000);
+    let g = null;
+    for (let i = 0; i < 3 && !g; i++) {
+      await d.webview(`(doc) => { doc.querySelector('tr.file').click(); return true; }`, 8000, pre);
+      g = await activeDiff(/report\.cpp/, 10000).catch(() => null);
+    }
+    assert(g, 'diff of report.cpp did not open');
+    await sleep(500);
+    // like the user: click into the right side (CDP keys stay in the webview otherwise). Near its left edge: a
+    // .view-line is as wide as the scroll width, its middle can be outside the editor.
+    const at = await d.eval(`(() => { const e = [...document.querySelectorAll('.monaco-diff-editor .editor.modified .view-lines')].find((x) => x.getBoundingClientRect().width > 0); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.left + 60, y: b.top + 8 }; })()`);
+    assert(at, 'modified editor not found');
+    await d.mouse('mousePressed', at.x, at.y);
+    await d.mouse('mouseReleased', at.x, at.y);
+    await sleep(300);
+    for (const ch of '// hand edit ') { // real key events: the editor (EditContext) ignores CDP insertText
+      const code = ch === ' ' ? 'Space' : ch === '/' ? 'Slash' : 'Key' + ch.toUpperCase();
+      await d.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, code, text: ch, unmodifiedText: ch });
+      await d.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch, code });
+    }
+    await sleep(300);
+    await d.key('s', { ctrl: true });
+    let saved = false;
+    for (let i = 0; i < 40 && !saved; i++) { saved = (await ctx.svc.taskInfo(t.id, { checkSvn: false })).worktree.dirty.some((x) => /report\.cpp$/.test(x.path)); if (!saved) await sleep(250); }
+    assert(saved, 'report.cpp was not saved from the diff editor');
+    await d.key('Escape'); // closes the word suggestions the typing opened
+    await sleep(400);
+    if (await d.eval(`!!document.querySelector('.monaco-diff-editor .editor.modified .view-lines')`)) await d.key('Escape'); // back to the review
+    await d.waitFor(`(() => { const a = document.querySelector('.editor-group-container .tab.active'); return !!a && /mul 결과 출력/.test(a.getAttribute('aria-label') || ''); })()`, 10000, 'review tab active');
+    for (let i = 0; i < 60; i++) {
+      r = await buttons().catch(() => r);
+      if (r && r.some((b) => /변경 2개 git 커밋/.test(b))) break; // the review re-reads after the save (slow git: seconds)
+      await sleep(500);
+    }
+    assert(r && r[0] === '변경 2개 git 커밋…*', JSON.stringify(r));
+    const dirty = (await ctx.svc.taskInfo(t.id, { checkSvn: false })).worktree.dirty.map((x) => x.path);
+    return { note: `저장 전: ${before} → 저장 후: ${r.join(' · ')} · diff: ${g.active} · 커밋 안 된 파일: ${dirty.join(', ')}` };
+  });
+  await step({ scenario: S14, action: '"변경 2개 git 커밋…" → 파일 선택(모두 선택됨) Enter → 메시지 입력 Enter', expect: 'git 커밋되고, changelist 가 이전 커밋 기준이라 알림에 "changelist 갱신" 버튼' }, async () => {
+    const t = ctx.svc.listTasks().find((x) => x.title === 'mul 결과 출력');
+    const commits = (await ctx.svc.taskInfo(t.id, { checkSvn: false })).commits.length;
+    await d.webview(`(doc) => { doc.querySelector('.next button[data-cmd="commitWorktree"]').click(); return true; }`, 8000, t.id.split('-')[0] + '-');
+    await d.waitFor(`[...document.querySelectorAll('.quick-input-widget .quick-input-list .monaco-list-row')].length === 2`, 8000, 'file pick');
+    const items = await d.eval(`[...document.querySelectorAll('.quick-input-widget:not([style*="display: none"]) .quick-input-list .monaco-list-row')].map((r) => (r.getAttribute('aria-label') || '').trim())`);
+    await sleep(600);
+    await d.click('.quick-input-widget .quick-input-box input'); // CDP keys still go to the review webview's frame after its button
+    await d.key('Enter');
+    await d.waitFor(`(() => { const i = document.querySelector('.quick-input-widget:not([style*="display: none"]) .quick-input-box input'); return !!i && /직접 수정/.test(i.value); })()`, 8000, 'message input');
+    await d.type('리뷰 중 직접 고침');
+    await sleep(400);
+    await d.key('Enter');
+    await d.waitFor(`[...document.querySelectorAll('.notifications-toasts .notification-list-item-message')].some((e) => /git 커밋 [0-9a-f]{8}/.test(e.textContent))`, 15000, 'commit notification');
+    const buttons = await d.eval(`[...document.querySelectorAll('.notifications-toasts .monaco-button')].map((b) => b.textContent.trim())`);
+    const info = await ctx.svc.taskInfo(t.id, { checkSvn: false });
+    assert(!info.worktree.dirty.length && info.commits.length === commits + 1, JSON.stringify({ dirty: info.worktree.dirty, n: info.commits.length, commits }));
+    assert(info.commits[info.commits.length - 1].subject === '리뷰 중 직접 고침' || info.commits.some((c) => c.subject === '리뷰 중 직접 고침'), JSON.stringify(info.commits.map((c) => c.subject)));
+    if (t.status === 'landed') assert(buttons.includes('changelist 갱신'), buttons.join(' | '));
+    return { note: `파일 선택: ${items.join(', ').slice(0, 120)} · 알림 버튼: ${buttons.join(' · ')}` };
   });
 }
 

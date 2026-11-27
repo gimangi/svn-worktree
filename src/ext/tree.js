@@ -1,6 +1,7 @@
 'use strict';
 const vscode = require('vscode');
 const path = require('path');
+const fs = require('fs');
 
 const STATUS_LABEL = {
   active: '진행 중',
@@ -76,6 +77,20 @@ class TaskTree {
           const it = new vscode.TreeItem('아직 없음 — Copilot 에 "앞으로 항상 …" 이라고 하면 여기에 저장됩니다');
           it.iconPath = new vscode.ThemeIcon('info');
           out.push({ kind: 'hint', item: it });
+        }
+        for (const s of this.service.listScopes()) {
+          let d = { dir: null, none: false, auto: true };
+          try { d = this.service.instructionsDir(s.id); } catch (_) { /* scope gone */ }
+          const base = s.wcRoot || s.svnPath;
+          const shown = d.dir ? (path.relative(base, d.dir) || '.') : d.none ? '사용 안 함' : '못 찾음';
+          let n = 0;
+          try { if (d.dir) n = fs.readdirSync(d.dir).filter((x) => /\.md$/i.test(x)).length; } catch (_) { /* gone */ }
+          const it = new vscode.TreeItem(`프로젝트 지침${this.service.listScopes().length > 1 ? ` (${s.id})` : ''}: ${shown}`);
+          it.description = d.dir ? `${n}개${d.auto ? ' · 자동' : ''}` : '';
+          it.tooltip = `${d.dir || ''}\n\nCopilot·에이전트가 반드시 지키도록 작업마다 전달하는 .github/instructions 폴더입니다. 눌러서 바꾸기 (working copy 아래에서 찾은 것 중 고름, 여러 개면 기본은 첫 번째).`;
+          it.iconPath = new vscode.ThemeIcon('law');
+          it.command = { command: 'svnwt.setInstructionsFolder', title: '프로젝트 지침 폴더 선택', arguments: [s.id] };
+          out.unshift({ kind: 'hint', item: it });
         }
         const files = this.instructionFiles ? this.instructionFiles() : [];
         if (files.length) {
@@ -194,7 +209,12 @@ class TaskTree {
         if (info.worktree && info.worktree.dirty && info.worktree.dirty.length) {
           const it = new vscode.TreeItem(`커밋되지 않은 변경 ${info.worktree.dirty.length}개`);
           it.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('list.warningForeground'));
-          out.push({ kind: 'hint', item: it });
+          it.tooltip = `${info.worktree.dirty.slice(0, 20).map((d) => `${d.code} ${d.path}`).join('\n')}${info.worktree.dirty.length > 20 ? '\n…' : ''}\n\n눌러서 git 커밋`;
+          if (['active', 'landed'].includes(el.task.status)) {
+            it.contextValue = 'dirty';
+            it.command = { command: 'svnwt.commitWorktree', title: 'git 커밋', arguments: [el.task.id] };
+          }
+          out.push({ kind: 'dirty', task: el.task, item: it });
         }
         if ((info.commits || []).length) {
           const it = new vscode.TreeItem(`커밋 ${info.commits.length}개`, vscode.TreeItemCollapsibleState.Collapsed);

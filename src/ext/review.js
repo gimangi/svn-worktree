@@ -57,7 +57,20 @@ class ReviewPanel {
     this.update();
   }
 
-  static refreshAll() { for (const p of ReviewPanel.panels.values()) p.update(); }
+  /** Re-read the shown reviews; hidden ones (other tabs) are re-read when they are shown again. */
+  static refreshAll() {
+    const all = new Set([...ReviewPanel.panels.values(), ReviewPanel.preview].filter(Boolean));
+    for (const p of all) {
+      if (p.disposed) continue;
+      if (p.panel.visible) p.update(); else p.stale = true;
+    }
+  }
+
+  /** Re-read only some reviews (each one runs several git commands): those `pred` picks. */
+  static refreshWhere(pred) {
+    const all = new Set([...ReviewPanel.panels.values(), ReviewPanel.preview].filter(Boolean));
+    for (const p of all) if (!p.disposed && pred(p)) p.update();
+  }
 
   constructor(ctx, taskId, preserveFocus = false) {
     this.ctx = ctx;
@@ -73,6 +86,7 @@ class ReviewPanel {
       if (ReviewPanel.preview === this) ReviewPanel.preview = null;
     });
     this.panel.webview.onDidReceiveMessage((m) => this.onMessage(m));
+    this.panel.onDidChangeViewState((e) => { if (e.webviewPanel.visible && this.stale) { this.stale = false; this.update(); } });
     this.update();
   }
 
@@ -99,6 +113,7 @@ class ReviewPanel {
         case 'commitSvn': return vscode.commands.executeCommand('svnwt.commitSvn', this.taskId);
         case 'reopen': return vscode.commands.executeCommand('svnwt.reopenTask', this.taskId);
         case 'applyLocal': return vscode.commands.executeCommand('svnwt.applyLocal', this.taskId);
+        case 'commitWorktree': return vscode.commands.executeCommand('svnwt.commitWorktree', this.taskId);
         case 'endLocal': return vscode.commands.executeCommand('svnwt.endLocal', this.taskId);
         case 'rebuildLocal': return vscode.commands.executeCommand('svnwt.rebuildLocal', this.taskId);
         case 'copyCmd': return vscode.commands.executeCommand('svnwt.copyCommitCommand', this.taskId);
@@ -128,7 +143,24 @@ class ReviewPanel {
     }
   }
 
-  async update(checkSvn = false) {
+  /**
+   * One update at a time per panel; asked again meanwhile = one more run after it. Without this, updates slower
+   * than the refresh interval (git on a big worktree, a busy virus scanner) piled up their git processes.
+   */
+  update(checkSvn = false) {
+    if (this.updating) { this.rerun = { checkSvn: !!checkSvn || !!(this.rerun && this.rerun.checkSvn) }; return this.updating; }
+    this.updating = (async () => {
+      try { await this._update(checkSvn); } finally {
+        this.updating = null;
+        const r = this.rerun;
+        this.rerun = null;
+        if (r && !this.disposed) this.update(r.checkSvn);
+      }
+    })();
+    return this.updating;
+  }
+
+  async _update(checkSvn = false) {
     // Updates overlap while an agent works (every tool step fires one). Only the most recently started
     // update may render; an older, slower one finishing later would show stale data (e.g. before a commit).
     const gen = (this.gen = (this.gen || 0) + 1);
@@ -267,6 +299,9 @@ class ReviewPanel {
       buttons.push(['reopen', '커밋 완료 취소 (진행 중으로)']);
     }
     if (['landed', 'committed'].includes(t.status) && !(info.commitInProgress && info.commitInProgress.mine)) buttons.push(['checkSvn', 'SVN 상태 확인']);
+    if (dirty.length && ['active', 'landed'].includes(t.status) && !(info.worktree.rebasing || info.worktree.merging)) {
+      buttons = [['commitWorktree', `변경 ${dirty.length}개 git 커밋…`, 'primary'], ...buttons.map(([c, l]) => [c, l])];
+    }
     if (info.worktree && (info.worktree.rebasing || info.worktree.merging)) buttons = [['agentRebase', '에이전트에게 맡기기', 'primary'], ...buttons.map(([c, l]) => [c, l])];
     const cmd = t.status === 'landed' && info.commit && !(info.commitInProgress && info.commitInProgress.mine) && !(local && local.mine)
       ? `<div class="sub"><a href="#" data-cmd="commitChoose">다른 방법으로 커밋…</a></div>` : '';

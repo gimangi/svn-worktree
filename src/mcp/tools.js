@@ -1,9 +1,17 @@
 'use strict';
 const path = require('path');
+const { summarizeDirty } = require('../core/service');
 
 const str = (description) => ({ type: 'string', description });
 const bool = (description) => ({ type: 'boolean', description });
 const TASK = str('Task id (e.g. "7-fix-login" or just the number "7"), changelist name, or any path inside the task worktree.');
+
+const MUST_FOLLOW = 'Follow ALL of `rules` (the user\'s lasting rules) and `projectInstructions` (the project\'s .github/copilot-instructions.md, .github/instructions/*.md, AGENTS.md) in this task. Copilot does not apply those files by itself to worktree files, so read them here (text=null: open the file). appliesTo globs are relative to globsRelativeTo. If an instruction conflicts with the svnwt workflow (where to edit, no svn commands), the svnwt workflow wins; otherwise the instructions win over your own habits.';
+
+/** Project instruction files for a scope; never fails the tool. */
+function safeInstructions(svc, scope, files = null) {
+  try { return svc.projectInstructions(scope, { files }); } catch (_) { return []; }
+}
 
 /**
  * Tool table. handler(service, args, ctx) => result object (serialized as JSON text).
@@ -21,9 +29,13 @@ const TOOLS = [
       const scopes = svc.listScopes().map((s) => ({ id: s.id, svnPath: s.svnPath, revision: s.revision, url: s.url, lastSnapshot: s.lastSnapshot || null }));
       const tasks = svc.listTasks().map((t) => ({ id: t.id, scope: t.scopeId, title: t.title, status: t.status, workPath: t.workPath, changelist: t.changelist }));
       const locks = svc.locks().map((l) => ({ scope: l.scope, lock: l.name, op: l.op, pid: l.pid, runningSec: Math.round(l.since / 1000), holderAlive: l.alive, stale: l.stale }));
+      const touched = [...new Set(locations.map((l) => l.scope || (l.task ? svc.resolveTask(l.task).scope.id : null)).filter(Boolean))];
+      const instructionScopes = touched.length ? touched : scopes.length === 1 ? [scopes[0].id] : [];
       return {
         ok: true, git: envInfo.git.version, svn: envInfo.svn.version, locations, scopes, tasks, locks,
         rules: svc.listRules().map((r) => r.text),
+        projectInstructions: instructionScopes.map((id) => ({ scope: id, files: safeInstructions(svc, id) })).filter((x) => x.files.length),
+        mustFollow: MUST_FOLLOW,
         hint: scopes.length === 0
           ? 'No scope yet: ask the user which SVN folder to manage, then call svnwt_scope_init.'
           : 'Create a task with svnwt_task_create (or reuse an active one) and edit only inside its workPath.',
@@ -60,7 +72,13 @@ const TOOLS = [
     },
     async handler(svc, a) {
       const t = await svc.createTask(a.scope, { title: a.title, description: a.description });
-      return { ...t, next: `Edit files only under ${t.workPath}. Commit with svnwt_task_commit. When done: svnwt_task_review_get -> svnwt_task_changelist.` };
+      return {
+        ...t,
+        rules: svc.listRules().map((r) => r.text),
+        projectInstructions: safeInstructions(svc, t.scopeId),
+        mustFollow: MUST_FOLLOW,
+        next: `Edit files only under ${t.workPath}, following every rule and project instruction above. Commit with svnwt_task_commit. When done: svnwt_task_review_get (check the change against rules / projectInstructions, fix violations) -> svnwt_task_changelist.`,
+      };
     },
   },
   {
@@ -74,7 +92,10 @@ const TOOLS = [
     name: 'svnwt_task_info',
     description: 'Detailed task state: commits, changed files with line stats, uncommitted files, whether the SVN base moved, reviews, and the SVN commit command when landed.',
     inputSchema: { type: 'object', required: ['task'], properties: { task: TASK } },
-    handler: (svc, a) => svc.taskInfo(a.task),
+    async handler(svc, a) {
+      const info = await svc.taskInfo(a.task);
+      return info.worktree ? Object.assign({}, info, { worktree: Object.assign({}, info.worktree, summarizeDirty(info.worktree.dirty)) }) : info;
+    },
   },
   {
     name: 'svnwt_task_rename',
@@ -153,13 +174,21 @@ const TOOLS = [
     async handler(svc, a) {
       const info = await svc.taskInfo(a.task, { checkSvn: false });
       const d = await svc.diffTask(a.task, { maxChars: a.maxChars || 80000 });
+      const unc = summarizeDirty(info.worktree.dirty);
+      const reviews = svc.listReviews(a.task);
       return {
         task: { id: info.task.id, title: info.task.title, description: info.task.description, workPath: info.task.workPath, status: info.task.status },
         svnBase: info.scope, baseIsLatest: info.baseIsLatest, commits: info.commits, files: info.files,
-        uncommitted: info.worktree.dirty, previousReviews: svc.listReviews(a.task),
-        testRuns: svc.listArtifacts(a.task).map((r) => ({ id: r.id, at: r.at, title: r.title, status: r.status, failedTests: r.failedTests, staleCommit: r.commit !== info.tip, files: r.items.map((x) => ({ caption: x.caption, path: x.file })) })),
+        uncommitted: unc.dirty, uncommittedCount: unc.dirtyCount, ...(unc.dirtyMore ? { uncommittedMore: unc.dirtyMore } : {}),
+        // the last 3 in full: every review round adds one, and each result stays in the chat
+        previousReviews: reviews.slice(-3), ...(reviews.length > 3 ? { olderReviews: reviews.length - 3 } : {}),
+        // the last 3 runs, 10 screenshots each (all of them grew with every test round)
+        testRuns: svc.listArtifacts(a.task).slice(-3).map((r) => ({ id: r.id, at: r.at, title: r.title, status: r.status, failedTests: r.failedTests, staleCommit: r.commit !== info.tip, files: r.items.slice(0, 10).map((x) => ({ caption: x.caption, path: x.file })), ...(r.items.length > 10 ? { moreFiles: r.items.length - 10 } : {}) })),
         diff: d.diff, truncated: d.truncated,
+        rules: svc.listRules().map((r) => r.text),
+        projectInstructions: safeInstructions(svc, info.task.scopeId, info.files.map((f) => f.path)),
         checklist: [
+          'Every user rule (rules) and every project instruction that applies to the changed files (projectInstructions) is followed. Name each violation; fix it in the worktree (or say why it cannot be) before svnwt_task_changelist.',
           'Does the change do what the task description asks, completely?',
           'Bugs: null/edge cases, error handling, resource leaks, concurrency.',
           'Impact on callers / other modules in the SVN tree (search outside the diff if needed).',

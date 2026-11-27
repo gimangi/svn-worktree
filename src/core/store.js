@@ -144,4 +144,32 @@ function eventsFile() {
   return path.join(appHome(), 'events.json');
 }
 
-module.exports = { appHome, ensureDir, readJson, writeJson, withLock, lockInfo, LockTimeoutError, fmtDuration, loadRegistry, saveRegistry, touchEvents, eventsFile, sleep };
+/**
+ * Worktree files with unsaved edits in a VS Code window. Each extension host keeps unsaved/<pid>.json up to date,
+ * so that the MCP server (another process) does not rewrite those files on disk either (rebase).
+ */
+function unsavedFile(pid = process.pid) { return path.join(appHome(), 'unsaved', `${pid}.json`); }
+function writeUnsaved(files) {
+  const f = unsavedFile();
+  try {
+    if (!files.length) { fs.rmSync(f, { force: true }); return; }
+    ensureDir(path.dirname(f));
+    fs.writeFileSync(f, JSON.stringify({ pid: process.pid, at: Date.now(), files }));
+  } catch (_) { /* best effort */ }
+}
+/** Absolute paths with unsaved edits in any running VS Code window. */
+function unsavedFiles() {
+  const dir = path.join(appHome(), 'unsaved');
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((n) => /^\d+\.json$/.test(n)); } catch (_) { return []; }
+  const out = [];
+  for (const n of names) {
+    const pid = Number(n.slice(0, -5));
+    if (pid !== process.pid && !pidAlive(pid)) { try { fs.rmSync(path.join(dir, n), { force: true }); } catch (_) { /* ignore */ } continue; }
+    const j = readJson(path.join(dir, n), null);
+    if (j && Array.isArray(j.files)) out.push(...j.files);
+  }
+  return out;
+}
+
+module.exports = { appHome, ensureDir, readJson, writeJson, withLock, lockInfo, LockTimeoutError, fmtDuration, loadRegistry, saveRegistry, touchEvents, eventsFile, sleep, writeUnsaved, unsavedFiles, pidAlive };

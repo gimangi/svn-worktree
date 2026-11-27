@@ -26,7 +26,8 @@ async function callTool(name, args) {
   return tool.handler(svc, args || {}, ctx);
 }
 
-function toText(v) { return typeof v === 'string' ? v : JSON.stringify(v, null, 2); }
+// compact: pretty-printing made every result a third bigger, and Copilot keeps all results in its chat
+function toText(v) { return typeof v === 'string' ? v : JSON.stringify(v); }
 
 async function handle(msg) {
   const { id, method, params } = msg;

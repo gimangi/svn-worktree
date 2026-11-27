@@ -12,7 +12,9 @@ const { TOOLS, runTool, describe } = require('./tools');
 const MAX_STEPS = 40;
 const safeRules = (service) => { try { return service.listRules(); } catch (_) { return []; } };
 
-function systemPrompt(scope, task, rules = []) {
+const safeInstructions = (service, scope) => { try { return service.projectInstructions(scope.id, { budget: 60000 }); } catch (_) { return []; } };
+
+function systemPrompt(scope, task, rules = [], instructions = []) {
   return [
     'You are "svnwt", a coding agent that works on exactly ONE task in an isolated git worktree that mirrors a folder of an SVN working copy.',
     `Task #${task.no}: ${task.title}`,
@@ -30,9 +32,13 @@ function systemPrompt(scope, task, rules = []) {
     '- End with a short summary: what changed (files), how it was verified, what is left.',
     "- Reply in the user's language (Korean if the user writes Korean).",
     '- Feedback from the user: when it is meant for every task ("앞으로 항상 …", "매번 …"), save it with the rule tool (explicit=true). When feedback on this task looks like a general preference that will come up again (style, naming, how to test), apply it here and call the rule tool with explicit=false: the user is asked whether to keep it as a rule. Do not propose fixes that only concern this task, and propose the same thing only once.',
+    rules.length || instructions.length ? '- You MUST follow the user\'s rules and the project instructions below in every change. Before marking the task ready, go through the diff against each of them and fix every violation; only the workflow above (where to edit, no SVN commits) takes precedence over them.' : null,
     rules.length ? '' : null,
-    rules.length ? "The user's lasting rules (follow them):" : null,
+    rules.length ? "## The user's lasting rules (always follow)" : null,
     ...rules.map((r) => `- ${r.text}`),
+    instructions.length ? '' : null,
+    instructions.length ? '## Project instructions (from the SVN working copy; follow them for the files they apply to)' : null,
+    instructions.length ? require('../core/instructions').markdown(instructions) : null,
   ].filter((l) => l !== null).join('\n');
 }
 
@@ -128,7 +134,7 @@ class AgentRunner {
 
     // our own message records -> vscode messages on every request (lets us compact old tool output)
     const records = [
-      { role: 'user', parts: [{ text: systemPrompt(scope, task, safeRules(this.service)) }] },
+      { role: 'user', parts: [{ text: systemPrompt(scope, task, safeRules(this.service), safeInstructions(this.service, scope)) }] },
       { role: 'assistant', parts: [{ text: '알겠습니다. 이 작업의 worktree 안에서만 작업하겠습니다.' }] },
       ...prior.map((e) => ({ role: e.role, parts: [{ text: e.text }] })),
       { role: 'user', parts: [{ text: prompt }] },

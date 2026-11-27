@@ -2,7 +2,7 @@
   "name": "svn-worktree",
   "displayName": "SVN Worktree (svnwt)",
   "description": "SVN working copy에서 작업 단위 git worktree, PR 형태의 리뷰, 작업별 SVN changelist를 제공하고 Copilot에 MCP 도구로 노출합니다.",
-  "version": "0.5.5",
+  "version": "0.5.8",
   "publisher": "svnwt",
   "license": "MIT",
   "engines": {
@@ -68,6 +68,11 @@
         "title": "SVN 지금 확인 (서버 새 커밋 · 기준 갱신 · 커밋 완료)",
         "category": "SVN Worktree",
         "icon": "$(cloud-download)"
+      },
+      {
+        "command": "svnwt.showMemory",
+        "title": "VS Code 창 메모리 확인",
+        "category": "SVN Worktree"
       },
       {
         "command": "svnwt.addRule",
@@ -391,6 +396,18 @@
         "title": "커밋 완료 취소 (진행 중으로 되돌리기)",
         "category": "SVN Worktree",
         "icon": "$(debug-step-back)"
+      },
+      {
+        "command": "svnwt.setInstructionsFolder",
+        "title": "프로젝트 지침 폴더 선택 (.github/instructions)…",
+        "category": "SVN Worktree",
+        "icon": "$(law)"
+      },
+      {
+        "command": "svnwt.commitWorktree",
+        "title": "worktree 변경 git 커밋…",
+        "category": "SVN Worktree",
+        "icon": "$(git-commit)"
       }
     ],
     "menus": {
@@ -651,6 +668,16 @@
           "command": "svnwt.reopenTask",
           "when": "view == svnwt.tasks && viewItem =~ /^task.committed/",
           "group": "8@2"
+        },
+        {
+          "command": "svnwt.commitWorktree",
+          "when": "view == svnwt.tasks && viewItem == dirty",
+          "group": "inline@1"
+        },
+        {
+          "command": "svnwt.setInstructionsFolder",
+          "when": "view == svnwt.tasks && viewItem == scope",
+          "group": "5@8"
         }
       ],
       "explorer/context": [
@@ -889,6 +916,12 @@
           ],
           "default": "chat",
           "description": "\"이 부분 질문/수정 지시\" 요청을 보낼 곳. 선택한 코드, 파일·줄 위치, 그 부분의 작업 diff 가 함께 들어갑니다."
+        },
+        "svnwt.memoryWarnMB": {
+          "type": "number",
+          "default": 3000,
+          "minimum": 0,
+          "description": "VS Code 창(renderer 프로세스) 메모리가 이 값(MB)을 넘으면 창을 다시 로드하라고 알립니다. 창 하나가 약 4GB 가 되면 VS Code 가 강제로 종료합니다 (window terminated unexpectedly, code -536870904). 2분마다 확인하고 기록은 svnwt 홈의 memory.log. 0 이면 알리지 않음 (기록은 계속). Windows 만."
         },
         "svnwt.svnWatch": {
           "type": "boolean",

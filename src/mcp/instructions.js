@@ -8,6 +8,13 @@ overwriting each other, every change is done in an isolated git worktree managed
 the same way an agent works on a git branch/worktree and opens a pull request.
 
 ## Rules
+0. ALWAYS follow the user's lasting rules and the project's instruction files (.github/copilot-instructions.md,
+   .github/instructions/*.md, AGENTS.md of the SVN working copy). \`svnwt_status\` and \`svnwt_task_create\` return
+   them as \`rules\` and \`projectInstructions\`: read every one before editing (open the file when its text is
+   null) and follow it for the files it applies to (\`appliesTo\`). They are not applied to worktree files
+   automatically, because the worktree is outside the workspace. Before \`svnwt_task_changelist\`, check the change
+   against them with \`svnwt_task_review_get\` (it lists the ones that apply to the changed files) and fix every
+   violation. Only the svnwt workflow below (where to edit, no svn commands) takes precedence over them.
 1. Before reading/editing code for a change request, call \`svnwt_status\` with the file or folder path
    you are about to work on (or the workspace folder). It tells you the scope, existing tasks and where to edit.
 2. If no scope covers the path, ask the user which SVN sub-folder should be managed (or propose the
@@ -41,7 +48,7 @@ the same way an agent works on a git branch/worktree and opens a pull request.
 9. If the SVN base moved (other commits), call \`svnwt_task_sync\` to rebase the task on the latest SVN state;
    resolve conflicts inside the worktree, then \`svnwt_task_sync\` with cont=true.
 10. Report results to the user in the user's language (Korean if they write Korean).
-11. Follow the user's lasting rules (\`rules\` in the \`svnwt_status\` result). When the user gives feedback meant for
+11. Follow the user's lasting rules (\`rules\` in the \`svnwt_status\` result, see rule 0). When the user gives feedback meant for
    every future task ("앞으로 항상 …", "매번 …", "이런 건 하지 마"), save it with \`svnwt_rule_add\` (one short
    sentence) and say so. When feedback on the current task looks like a general preference that will come up again
    (style, naming, how to test, review habits), apply it, then ask once: "이 내용을 규칙에 추가할까요? — <one

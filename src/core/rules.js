@@ -70,7 +70,7 @@ function instructionsMarkdown(rules = list()) {
     '<!-- SVN Worktree 확장이 자동으로 만드는 파일입니다. 직접 고치지 말고 사이드바의 "규칙" 에서 관리하세요. -->',
     '# 사용자가 정한 작업 규칙',
     '',
-    '작업할 때 항상 지킨다.',
+    '모든 작업에서 반드시 지킨다 (svnwt 작업 worktree 에서 고칠 때도 마찬가지). 프로젝트의 .github/instructions 규칙과 함께 지킨다.',
     '',
     ...(lines.length ? lines : ['(아직 없음)']),
     '',

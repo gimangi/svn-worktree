@@ -8,6 +8,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { decode } = require('../core/proc');
 const enc = require('./encoding');
+const { summarizeDirty } = require('../core/service');
 
 const MAX_READ_LINES = 2000;
 const MAX_OUT = 16000;
@@ -185,9 +186,11 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {} },
     async run(ctx) {
       const i = await ctx.service.taskInfo(ctx.task.id, { checkSvn: false });
+      const unc = summarizeDirty(i.worktree.dirty);
       return JSON.stringify({
         status: i.task.status, baseIsLatest: i.baseIsLatest, commits: i.commits.map((c) => c.subject),
-        files: i.files.map((f) => `${f.status} ${f.path} +${f.add || 0} -${f.del || 0}`), uncommitted: i.worktree.dirty.map((d) => `${d.code} ${d.path}`),
+        files: i.files.map((f) => `${f.status} ${f.path} +${f.add || 0} -${f.del || 0}`), uncommitted: unc.dirty.map((d) => `${d.code} ${d.path}`),
+        ...(unc.dirtyMore ? { uncommittedCount: unc.dirtyCount, uncommittedMore: unc.dirtyMore } : {}),
       }, null, 1);
     },
   },

@@ -14,6 +14,7 @@ const os = require('os');
 const path = require('path');
 const proc = require('./proc');
 const rules = require('./rules');
+const projectInstructions = require('./instructions');
 const { decode } = proc;
 const { Git } = require('./git');
 const { Svn } = require('./svn');
@@ -39,6 +40,26 @@ function isInside(child, parent) {
   const c = key(child);
   const p = key(parent).replace(/[\\/]+$/, '');
   return c === p || c.startsWith(p + path.sep);
+}
+/**
+ * Uncommitted worktree files for an agent: the first `max` and, when there are more, the count and the folders most
+ * of them are in. Untracked build output that SVN does not ignore (bin/obj …) can be thousands of files: listed in
+ * full, every task_info / review_get / diff result was a few hundred KB, all of it kept by a long Copilot chat.
+ */
+function summarizeDirty(dirty, max = 30) {
+  const list = dirty || [];
+  if (list.length <= max) return { dirty: list, dirtyCount: list.length };
+  const folders = new Map();
+  for (const d of list) {
+    const parts = String(d.path || d).split('/');
+    const dir = parts.length > 1 ? parts.slice(0, Math.min(parts.length - 1, 3)).join('/') + '/' : '(root)';
+    folders.set(dir, (folders.get(dir) || 0) + 1);
+  }
+  const top = [...folders.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([dir, n]) => `${dir} ${n}`);
+  return {
+    dirty: list.slice(0, max), dirtyCount: list.length,
+    dirtyMore: `${list.length - max} more not listed. Most are under: ${top.join(', ')}. Build output that SVN should ignore? Do not commit it; tell the user.`,
+  };
 }
 const toPosix = (p) => p.split(path.sep).join('/');
 const relPosix = (base, p) => toPosix(path.relative(base, p));
@@ -67,7 +88,12 @@ function now() { return new Date().toISOString(); }
  * svn reads --targets files in the ANSI code page (e.g. CP949). Non-ASCII content is written through
  * Windows PowerShell's [Text.Encoding]::Default, which is the ANSI code page.
  */
+// commitHelp runs on every tree / review refresh of a landed task: write only when the text changed (with non-ASCII
+// paths each write is a synchronous PowerShell of ~0.6 s in the extension host)
+const nativeWritten = new Map();
 function writeNativeText(file, text) {
+  if (nativeWritten.get(file) === text && fs.existsSync(file)) return;
+  nativeWritten.set(file, text);
   if (/^[\x00-\x7f]*$/.test(text) || process.platform !== 'win32') { fs.writeFileSync(file, text, 'utf8'); return; }
   const { spawnSync } = require('child_process');
   const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
@@ -356,7 +382,19 @@ class Service {
       'node_modules/', 'test-results/', 'playwright-report/', 'blob-report/', 'playwright/.cache/'];
     const esc = (p) => p.replace(/^([#!])/, '\\$1').replace(/\s+$/, '');
     const split = (v) => v.split(/[\r\n\t ]+/).map((s) => s.trim()).filter(Boolean);
+    // Like svn on Windows: the registry (HKLM, then HKCU: where TortoiseSVN's "Global ignore pattern" is saved),
+    // then the config file over it. Missing it left bin/obj untracked in every worktree: thousands of
+    // "uncommitted" files for git, VS Code's Git and the agents.
     let globalIgnores = SVN_DEFAULT_GLOBAL_IGNORES;
+    if (process.platform === 'win32') {
+      for (const hive of ['HKLM', 'HKCU']) {
+        try {
+          const r = await proc.run('reg', ['query', `${hive}\\Software\\Tigris.org\\Subversion\\Config\\miscellany`, '/v', 'global-ignores']);
+          const m = r.code === 0 ? /global-ignores\s+REG_(?:EXPAND_)?SZ\s+(.*)$/mi.exec(decode(r.stdout)) : null;
+          if (m && m[1].trim()) globalIgnores = m[1].trim();
+        } catch (_) { /* no reg.exe */ }
+      }
+    }
     try {
       const cfg = fs.readFileSync(path.join(process.env.APPDATA || '', 'Subversion', 'config'), 'utf8');
       const m = /^\s*global-ignores\s*=\s*(.+)$/m.exec(cfg);
@@ -387,15 +425,32 @@ class Service {
     let names = [];
     try { names = fs.readdirSync(dir); } catch (_) { return []; }
     // tasks/<id>.json only (not <id>.reviews.json / <id>.artifacts.json)
-    return names.filter((n) => /^[^.]+\.json$/.test(n))
-      .map((n) => store.readJson(path.join(dir, n), null))
-      .filter((t) => t && !Array.isArray(t) && t.id && t.branch)
-      .sort((a, b) => (a.no || 0) - (b.no || 0));
+    // Every lookup (resolveTask, findByPath, listTasks …) lists all tasks, archived ones included, and a refresh does
+    // a dozen lookups: reading and parsing every file each time (~1 ms per file with the virus scanner) blocked the
+    // extension host for seconds. Parsed files are kept while their size and mtime stay the same; callers get copies.
+    const cache = this._taskCache || (this._taskCache = new Map());
+    const out = [];
+    for (const n of names) {
+      if (!/^[^.]+\.json$/.test(n)) continue;
+      const f = path.join(dir, n);
+      let st;
+      try { st = fs.statSync(f); } catch (_) { cache.delete(f); continue; }
+      let c = cache.get(f);
+      if (!c || c.mtimeMs !== st.mtimeMs || c.size !== st.size) {
+        c = { mtimeMs: st.mtimeMs, size: st.size, t: store.readJson(f, null) };
+        cache.set(f, c);
+      }
+      const t = c.t;
+      if (t && !Array.isArray(t) && t.id && t.branch) out.push(structuredClone(t));
+    }
+    return out.sort((a, b) => (a.no || 0) - (b.no || 0));
   }
 
   _saveTask(scope, task) {
     task.updatedAt = now();
-    store.writeJson(this._taskFile(scope, task.id), task);
+    const f = this._taskFile(scope, task.id);
+    store.writeJson(f, task);
+    if (this._taskCache) this._taskCache.delete(f); // a rewrite within the mtime resolution must not look unchanged
     store.touchEvents({ scope: scope.id, task: task.id });
   }
 
@@ -735,10 +790,17 @@ class Service {
       if (locked.length) throw new Error(`커밋 대기 중인 작업의 파일입니다 (작업의 "SVN 반영 되돌리기" 사용): ${locked.map((c) => c.path).join(', ')}`);
       if (!pick.length) return { scope: scope.id, discarded: [], backup: null };
       const backup = store.ensureDir(path.join(scope.home, 'discarded', now().replace(/[:.]/g, '-')));
+      // a file that could not be copied (locked by IIS / Visual Studio …) is not touched: never discard without a copy
+      const notCopied = [];
       for (const c of pick) {
         if (!fs.existsSync(c.abs)) continue;
         const dst = fromPosix(path.join(backup, 'files'), c.path);
-        try { fs.cpSync(c.abs, dst, { recursive: true }); } catch (_) { /* best effort */ }
+        try { fs.cpSync(c.abs, dst, { recursive: true }); } catch (e) { notCopied.push({ path: c.path, error: e.code || e.message }); }
+      }
+      if (notCopied.length) {
+        const skip = new Set(notCopied.map((x) => x.path));
+        for (let i = pick.length - 1; i >= 0; i--) if (skip.has(pick[i].path)) pick.splice(i, 1);
+        for (const p of skip) want.delete(p);
       }
       store.writeJson(path.join(backup, 'manifest.json'), { scope: scope.id, svnPath: scope.svnPath, at: now(), files: pick.map(({ abs, ...c }) => c) });
       const versioned = pick.filter((c) => c.item !== 'unversioned');
@@ -755,7 +817,7 @@ class Service {
       }
       const rest = (await this.scopeChanges(scope.id)).changes.filter((c) => want.has(c.path));
       store.touchEvents({ scope: scope.id });
-      return { scope: scope.id, discarded: pick.map((c) => c.path), failed: rest.map((c) => c.path), backup };
+      return { scope: scope.id, discarded: pick.map((c) => c.path), failed: [...rest.map((c) => c.path), ...notCopied.map((x) => x.path)], notCopied, backup };
     }, { op: `${scope.id}: SVN 남은 변경 버리기` });
   }
 
@@ -763,13 +825,22 @@ class Service {
     return { id: s.id, svnPath: s.svnPath, url: s.url, revision: s.revision, mixedRevision: s.mixedRevision || null };
   }
 
-  async commitTask(ref, message, { all = true } = {}) {
+  /**
+   * git commit in the task's worktree. `paths` (worktree-relative): only those files (added / changed / deleted),
+   * anything else stays uncommitted; otherwise everything (`all`).
+   */
+  async commitTask(ref, message, { all = true, paths = null } = {}) {
     const { scope, task } = this.resolveTask(ref);
     this._assertActive(task);
     const git = await this.git(scope);
     if (!message || !String(message).trim()) throw new Error('commit message 가 필요합니다.');
-    if (all) await git.exec(['add', '-A'], { cwd: task.workPath });
-    const r = await git.raw(['commit', '-F', '-'], { cwd: task.workPath, input: String(message) });
+    const only = Array.isArray(paths) && paths.length ? paths.map(String) : null;
+    if (only) {
+      const wt = await this._worktreeState(scope, task);
+      if (wt.rebasing || wt.merging) throw new Error('rebase 충돌을 정리하는 중이라 일부 파일만 커밋할 수 없습니다.');
+      await git.exec(['add', '-A', '--', ...only], { cwd: task.workPath });
+    } else if (all) await git.exec(['add', '-A'], { cwd: task.workPath });
+    const r = await git.raw(['commit', '-F', '-', ...(only ? ['--only', '--', ...only] : [])], { cwd: task.workPath, input: String(message) });
     const out = decode(r.stdout) + decode(r.stderr);
     if (r.code !== 0) {
       if (/nothing to commit|nothing added to commit|no changes added/i.test(out)) return { committed: false, message: '커밋할 변경이 없습니다.' };
@@ -815,7 +886,31 @@ class Service {
     let truncated = false;
     if (text.length > maxChars) { text = text.slice(0, maxChars); truncated = true; }
     const wt = await this._worktreeState(scope, task);
-    return { task: task.id, base, tip, truncated, uncommittedFiles: uncommitted ? [] : wt.dirty.map((d) => d.path), diff: text };
+    const s = summarizeDirty(uncommitted ? [] : wt.dirty);
+    return { task: task.id, base, tip, truncated, uncommittedFiles: s.dirty.map((d) => d.path), uncommittedCount: s.dirtyCount, ...(s.dirtyMore ? { uncommittedMore: s.dirtyMore } : {}), diff: text };
+  }
+
+  /** Worktree files (relative) of the task that have unsaved edits in a VS Code window. */
+  unsavedFiles(ref) {
+    const { task } = this.resolveTask(ref);
+    return [...new Set(store.unsavedFiles().filter((f) => isInside(f, task.workPath)).map((f) => relPosix(task.workPath, f)))];
+  }
+
+  /**
+   * Rewriting a file on disk (rebase) under unsaved edits in VS Code leaves the editor on the old content: the diff
+   * then shows the SVN side's new lines as deleted, saving fails ("content of the file is newer"), and overwriting
+   * really deletes them. So refuse while there are unsaved edits (err.code UNSAVED, err.files).
+   */
+  _assertNoUnsaved(task, what) {
+    const files = this.unsavedFiles(task.id);
+    if (!files.length) return;
+    const list = files.length <= 5 ? files.join(', ') : `${files.slice(0, 5).join(', ')} 외 ${files.length - 5}개`;
+    const e = new Error(`VS Code 에 저장하지 않은 편집이 있어 ${what} 않았습니다: ${list}. rebase 는 worktree 파일을 디스크에서 바꾸므로, `
+      + '저장하지 않은 편집기는 바뀌기 전 내용으로 남아 diff 에 SVN 쪽 변경이 지워진 것처럼 보이고, 덮어써 저장하면 그 변경이 실제로 지워집니다. '
+      + '편집을 저장해 svnwt_task_commit 으로 커밋하거나 되돌린 뒤 다시 하세요 (에이전트는 사용자에게 저장 또는 되돌리기를 요청).');
+    e.code = 'UNSAVED';
+    e.files = files;
+    throw e;
   }
 
   async syncTask(ref, { strategy = 'rebase', refresh = true, svnUpdate = false, abort = false, cont = false } = {}) {
@@ -829,6 +924,7 @@ class Service {
       if (wt.merging) await git.exec(['merge', '--abort'], { cwd });
       return { aborted: true };
     }
+    this._assertNoUnsaved(task, cont ? 'rebase 를 계속하지' : 'rebase 하지');
     if (cont) {
       let r;
       for (let attempt = 0; ; attempt++) {
@@ -970,6 +1066,15 @@ class Service {
   }
 
   // ------------------------------------------------------------ land (task -> SVN changelist)
+  /** A commit of the task (or the one it was committed to SVN from, before 커밋 완료 취소) whose `rel` is exactly `content`. */
+  async _taskVersionOf(git, task, base, tip, rel, content) {
+    const revs = decode((await git.raw(['log', '--format=%H', `${base}..${tip}`, '--', rel])).stdout).split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    const was = task.reopened && task.reopened.landed && task.reopened.landed.commit;
+    if (was) revs.unshift(was);
+    for (const r of revs) if (bufEq(await git.blob(r, rel), content)) return r;
+    return null;
+  }
+
   async _merge3(scope, ours, base, theirs) {
     if (bufEq(ours, theirs)) return { action: 'none' };
     if (bufEq(ours, base)) return theirs === null ? { action: 'delete' } : { action: 'write', content: theirs };
@@ -1055,8 +1160,14 @@ class Service {
         const refRev = prevFiles.has(rel) && lastLanded ? lastLanded : base;
         const reference = await git.blob(refRev, rel);
         const theirs = await git.blob(tip, rel);
-        const m = await this._merge3(scope, ours, reference, theirs);
+        let m = await this._merge3(scope, ours, reference, theirs);
         const s = st.get(key(abs));
+        if (m.action === 'conflict' && ours !== null && (!s || s.item === 'normal')) {
+          // the working copy holds an unmodified SVN file that is an earlier version of this task (committed to SVN,
+          // then 커밋 완료 취소 to add more): that version is the reference, so only what came after is applied
+          const earlier = await this._taskVersionOf(git, task, base, tip, rel, ours);
+          if (earlier) m = await this._merge3(scope, ours, ours, theirs);
+        }
         const item = { path: rel, abs, action: m.action, merged: !!m.merged, content: m.content, reason: m.reason, svnStatus: s ? s.item : (ours ? 'normal' : 'none') };
         if (s && s.changelist && s.changelist !== task.changelist) {
           if (!s.changelist.startsWith('svnwt-')) {
@@ -1597,6 +1708,55 @@ class Service {
    */
   // ---------------------------------------------------------------- rules ("앞으로 항상 …" the user told an agent)
   listRules() { return rules.list(); }
+
+  /**
+   * The project's instruction files (.github/copilot-instructions.md, .github/instructions/*.md, AGENTS.md) from the
+   * scope folder up to the working copy root, for agents that work in the worktree. files: scope-relative paths to
+   * keep only the instructions that apply to them.
+   */
+  projectInstructions(scopeRef, { files = null, budget } = {}) {
+    const scope = this.resolveScope(scopeRef);
+    return projectInstructions.forAgent(scope.svnPath, scope.wcRoot, { files, budget, dir: this.instructionsDir(scope.id).dir });
+  }
+
+  /** Every .github/instructions folder under the working copy (the scope folder when it is not known), first = default. */
+  findInstructionDirs(scopeRef) {
+    const scope = this.resolveScope(scopeRef);
+    return projectInstructions.findDirs(scope.wcRoot || scope.svnPath);
+  }
+
+  /**
+   * The .github/instructions folder this scope uses: the one the user picked, else the first found under the working
+   * copy (searched once, remembered while it exists). '' picked = none.
+   * @returns {{ dir: string|null, auto: boolean, none: boolean }}
+   */
+  instructionsDir(scopeRef) {
+    const scope = this.resolveScope(scopeRef);
+    const exists = (d) => { try { return fs.statSync(d).isDirectory(); } catch (_) { return false; } };
+    if (scope.instructionsDir === '') return { dir: null, auto: false, none: true };
+    if (scope.instructionsDir && exists(scope.instructionsDir)) return { dir: scope.instructionsDir, auto: false, none: false };
+    if (scope.instructionsDirAuto && exists(scope.instructionsDirAuto)) return { dir: scope.instructionsDirAuto, auto: true, none: false };
+    // nothing found lately: do not walk the whole working copy on every call (searched again after 10 minutes)
+    this._noInstructions = this._noInstructions || new Map();
+    const miss = this._noInstructions.get(scope.id);
+    if (miss && Date.now() - miss < 10 * 60 * 1000 && !scope.instructionsDirAuto) return { dir: null, auto: true, none: false };
+    const found = this.findInstructionDirs(scope.id)[0] || null;
+    if (found) this._noInstructions.delete(scope.id); else this._noInstructions.set(scope.id, Date.now());
+    if ((found || null) !== (scope.instructionsDirAuto || null)) {
+      if (found) scope.instructionsDirAuto = found; else delete scope.instructionsDirAuto;
+      this._saveScope(scope);
+    }
+    return { dir: found, auto: true, none: false };
+  }
+
+  /** Pick the scope's .github/instructions folder: a path, '' = none, null = automatic (the first found). */
+  setInstructionsDir(scopeRef, dir) {
+    const scope = this.resolveScope(scopeRef);
+    if (dir === null || dir === undefined) { delete scope.instructionsDir; delete scope.instructionsDirAuto; } else scope.instructionsDir = dir ? path.resolve(dir) : '';
+    if (this._noInstructions) this._noInstructions.delete(scope.id);
+    this._saveScope(scope);
+    return Object.assign({ scope: scope.id }, this.instructionsDir(scope.id));
+  }
 
   addRule(text, { why, task, by } = {}) {
     let t = null;
@@ -3103,4 +3263,4 @@ class Service {
   }
 }
 
-module.exports = { Service, BASE_REF, BASE_BRANCH, isInside, relPosix, fromPosix };
+module.exports = { Service, BASE_REF, BASE_BRANCH, isInside, relPosix, fromPosix, summarizeDirty };
