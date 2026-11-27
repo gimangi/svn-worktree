@@ -105,7 +105,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     } else if (!(await freeFor(t, st, '반영'))) return undefined;
     if (!(await ensureBuildChoice(t))) return undefined;
     const scope = service.resolveScope(t.scopeId);
-    if (scope.localBuild !== '') { output.show(true); output.appendLine(`── #${t.no} 로컬 반영 후 빌드${scope.localBuild ? `: ${scope.localBuild}` : ' (MSBuild·.sln 자동 찾기)'}`); }
+    if (scope.localBuild !== '') { output.show(true); output.appendLine(`── #${t.no} 로컬 반영 후 빌드${scope.localBuild && !scope.localBuildAuto ? `: ${scope.localBuild}` : ' (MSBuild·.sln 자동 찾기)'}`); }
     let r;
     try {
       const q = await service.testRequest(t.id, { by: 'user' });

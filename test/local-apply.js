@@ -87,6 +87,24 @@ async function main() {
   await s.endTest(T.id);
   fs.rmSync(path.join(wc, 'trunk', 'App.sln'));
   s.setLocalBuild(scope.id, null);
+
+  // 3b) several .sln deeper down (Sites\SiteA\SiteA.sln, Sites\SiteB\SiteB.sln): the ones with the changes, else all
+  const sites = path.join(wc, 'trunk', 'Sites');
+  W(path.join(sites, 'SiteA', 'SiteA.sln'), '');
+  W(path.join(sites, 'SiteA', 'Inner', 'Inner.sln'), ''); // below a .sln: not a separate build
+  W(path.join(sites, 'SiteB', 'SiteB.sln'), '');
+  W(path.join(sites, 'SiteB', 'bin', 'Copy.sln'), '');
+  const all = s.detectLocalBuild(scope.id);
+  assert.deepStrictEqual(all.candidates, [path.join('Sites', 'SiteA', 'SiteA.sln'), path.join('Sites', 'SiteB', 'SiteB.sln')], JSON.stringify(all));
+  const one = s.detectLocalBuild(scope.id, { files: ['Sites/SiteB/App_Code/X.cs'] });
+  assert.deepStrictEqual(one.targets, [path.join('Sites', 'SiteB', 'SiteB.sln')], JSON.stringify(one));
+  const both = await s.localApply(T.id); // the task's files are under Web\: no .sln holds them, so both
+  assert(both.ok && both.build && both.build.ok, JSON.stringify(both.build));
+  assert(both.build.tail.some((l) => /fake msbuild "?Sites\\SiteA\\SiteA\.sln/.test(l)) && both.build.tail.some((l) => /fake msbuild "?Sites\\SiteB\\SiteB\.sln/.test(l)), JSON.stringify(both.build.tail));
+  await s.endTest(T.id);
+  execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Remove-Item -LiteralPath $env:T -Recurse -Force'], { env: { ...process.env, T: sites }, stdio: 'ignore' });
+  s.setLocalBuild(scope.id, null);
+  ok('build: several .sln at any depth below the scope found; the ones holding the changes, else all, built in turn');
   delete process.env.SVNWT_MSBUILD;
   process.env.SVNWT_MSBUILD = path.join(ROOT, 'none.exe');
   const nb = await s.localApply(T.id);

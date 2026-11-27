@@ -2106,7 +2106,7 @@ class Service {
     const r = await this.applyTest(ref, { at, token });
     if (!r.ok || !build) return r;
     const { scope } = this.resolveTask(ref);
-    const b = await this.runLocalBuild(scope.id, { token, onOutput });
+    const b = await this.runLocalBuild(scope.id, { token, onOutput, files: r.files });
     return Object.assign({}, r, { build: b });
   }
 
@@ -2151,45 +2151,81 @@ class Service {
   }
 
   /**
-   * How to build the scope's working copy without asking anybody: MSBuild + the nearest .sln (the scope folder and
-   * one level below, then the folders above it up to the working copy root), else a single project file.
+   * How to build the scope's working copy without asking anybody: MSBuild + the .sln files. The scope folder first,
+   * then the folders below it at any depth (a folder that has a .sln is not searched further, so SiteA\SiteA.sln and
+   * SiteB\SiteB.sln are found but not their inner .sln files), then the folders above it up to the working copy root;
+   * else a single project file. Several .sln: the ones holding `files` (scope-relative, the task's changes), or all
+   * of them when no changed file is inside any — built one after another.
    */
-  detectLocalBuild(scopeRef) {
+  detectLocalBuild(scopeRef, { files = null } = {}) {
     const scope = this.resolveScope(scopeRef);
     const msbuild = this._findMsbuild();
-    const list = (dir, re) => { try { return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && re.test(e.name)).map((e) => path.join(dir, e.name)).sort(); } catch (_) { return []; } };
-    const subdirs = (dir) => { try { return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !/^(\.svn|\.git|bin|obj|node_modules|packages)$/i.test(e.name)).map((e) => path.join(dir, e.name)); } catch (_) { return []; } };
-    let found = [];
+    const SKIP = /^(\.svn|\.git|\.vs|\.idea|bin|obj|node_modules|packages|bower_components|TestResults)$/i;
+    const MAX_DEPTH = 8;
+    const MAX_DIRS = 20000;
+    const read = (dir) => { try { return fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return []; } };
+    const below = (re) => { // breadth first: the shallowest .sln of each branch
+      const hits = [];
+      let level = [scope.svnPath];
+      let seen = 0;
+      for (let depth = 0; level.length && depth <= MAX_DEPTH && seen < MAX_DIRS; depth++) {
+        const next = [];
+        for (const dir of level) {
+          if (++seen > MAX_DIRS) break;
+          const ents = read(dir);
+          const h = ents.filter((e) => e.isFile() && re.test(e.name)).map((e) => path.join(dir, e.name)).sort();
+          if (h.length) { hits.push(...h); continue; }
+          for (const e of ents) if (e.isDirectory() && !SKIP.test(e.name) && !e.name.startsWith('.')) next.push(path.join(dir, e.name));
+        }
+        level = next;
+      }
+      return hits;
+    };
     const look = (re) => {
-      let hit = list(scope.svnPath, re);
-      if (!hit.length) hit = subdirs(scope.svnPath).flatMap((d) => list(d, re));
+      let hit = below(re);
       for (let d = path.dirname(scope.svnPath); !hit.length && isInside(d, scope.wcRoot || scope.svnPath); d = path.dirname(d)) {
-        hit = list(d, re);
+        hit = read(d).filter((e) => e.isFile() && re.test(e.name)).map((e) => path.join(d, e.name)).sort();
         if (key(d) === key(scope.wcRoot || scope.svnPath) || path.dirname(d) === d) break;
       }
       return hit;
     };
-    found = look(/\.sln$/i);
+    let found = look(/\.sln$/i);
     if (!found.length) { const p = look(/\.(cs|vb)proj$/i); if (p.length === 1) found = p; }
-    const target = found[0] || null;
-    const rel = target ? path.relative(scope.svnPath, target) : null;
-    const command = msbuild && target ? `"${msbuild}" "${rel}" -p:Configuration=Debug -m -v:m -nologo` : null;
-    const missing = !msbuild ? 'Visual Studio MSBuild 를 찾지 못했습니다' : !target ? '.sln / 프로젝트 파일을 찾지 못했습니다' : null;
-    return { scope: scope.id, msbuild, target: rel, candidates: found.map((f) => path.relative(scope.svnPath, f)), command, missing };
+    const rels = found.map((f) => path.relative(scope.svnPath, f));
+    let targets = rels;
+    if (rels.length > 1 && files && files.length) {
+      const changed = files.map((f) => String(f).replace(/\//g, path.sep));
+      const holds = (sln) => { const dir = path.dirname(sln); return dir === '.' || dir.split(path.sep)[0] === '..' || changed.some((f) => f.toLowerCase().startsWith(dir.toLowerCase() + path.sep)); };
+      const mine = rels.filter(holds);
+      if (mine.length) targets = mine;
+    }
+    const command = msbuild && targets.length ? targets.map((t) => `"${msbuild}" "${t}" -p:Configuration=Debug -m -v:m -nologo`).join(' && ') : null;
+    const missing = !msbuild ? 'Visual Studio MSBuild 를 찾지 못했습니다' : !targets.length ? `.sln / 프로젝트 파일을 찾지 못했습니다 (${scope.svnPath} 아래·위)` : null;
+    return { scope: scope.id, msbuild, target: targets[0] || null, targets, candidates: rels, command, missing };
+  }
+
+  /** Scope-relative files of the task applied to the working copy now (picks which .sln to build). */
+  _appliedFiles(scope) {
+    const m = this._commitMarker(scope);
+    if (!m || !m.task) return null;
+    try { const { task } = this.resolveTask(m.task); return (task.landed && task.landed.files) || null; } catch (_) { return null; }
   }
 
   /**
    * Run the scope's build command on the working copy; output goes to onOutput (lines) and a log file. No command
    * yet: detected (and remembered). Nothing to run: { ok: false, missing: reason } (an agent can work it out).
    */
-  async runLocalBuild(scopeRef, { token, onOutput, timeoutMin = 30 } = {}) {
-    const scope = this.resolveScope(scopeRef);
-    if (typeof scope.localBuild !== 'string') {
-      const d = this.detectLocalBuild(scope.id);
-      if (!d.command) return { ok: false, missing: d.missing, detected: d, tail: [], code: null, ms: 0 };
-      this.setLocalBuild(scope.id, d.command, { auto: true });
-      this._step(`[로컬 빌드] 빌드 방법을 찾음: ${d.command}`);
-      return this.runLocalBuild(scope.id, { token, onOutput, timeoutMin });
+  async runLocalBuild(scopeRef, { token, onOutput, timeoutMin = 30, files } = {}) {
+    let scope = this.resolveScope(scopeRef);
+    if (typeof scope.localBuild !== 'string' || scope.localBuildAuto) { // detected: again each time (which .sln depends on the task)
+      const d = this.detectLocalBuild(scope.id, { files: files || this._appliedFiles(scope) });
+      if (!d.command && !(scope.localBuildAuto && scope.localBuild)) return { ok: false, missing: d.missing, detected: d, tail: [], code: null, ms: 0 };
+      if (d.command && d.command !== scope.localBuild) {
+        this.setLocalBuild(scope.id, d.command, { auto: true });
+        this._step(`[로컬 빌드] 빌드 방법을 찾음: ${d.command}`);
+        scope = this.resolveScope(scope.id);
+      }
+      if (onOutput && d.targets.length) { try { onOutput(`빌드할 .sln: ${d.targets.join(', ')}${d.candidates.length > d.targets.length ? ` (찾은 ${d.candidates.length}개 중 바뀐 파일이 있는 것)` : ''}`); } catch (_) { /* ignore */ } }
     }
     const command = scope.localBuild.trim();
     if (!command) return null; // chosen: no build
@@ -2366,7 +2402,7 @@ class Service {
         const { scope } = this.resolveTask(item.task);
         if (scope.localBuild !== '') {
           await this._testUpdate(id, { status: 'building', appliedAt: now(), files: r.files, setAside: r.setAside, svnPath: r.svnPath });
-          r.build = await this.runLocalBuild(scope.id, { token, onOutput });
+          r.build = await this.runLocalBuild(scope.id, { token, onOutput, files: r.files });
         }
       }
     } catch (e) {
