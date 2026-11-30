@@ -17,7 +17,7 @@ SVN working copy (D:\svn\proj)            svnwt 저장 위치 (D:\svn\proj.svnwt
 1. **Git for Windows** 설치: <https://git-scm.com/download/win> 또는 `winget install --id Git.Git -e`
 2. **SVN 명령줄 클라이언트** 설치: TortoiseSVN 설치 시 *command line client tools* 선택
    (`winget install --id TortoiseSVN.TortoiseSVN -e --override "/passive ADDLOCAL=ALL"`)
-3. 확장 설치: `code --install-extension svn-worktree-0.5.11.vsix`
+3. 확장 설치: `code --install-extension svn-worktree-0.5.12.vsix`
    (또는 VS Code 확장 보기 → `...` → *VSIX에서 설치*)
 4. VS Code 재시작
 
@@ -134,6 +134,8 @@ scripts\make-demo.cmd              # 데모 SVN 저장소 + scope + 예제 작�
 scripts\run-scenario.cmd           # 에이전트 3개 동시 작업 시나리오 (MCP)
 scripts\run-ui-test.cmd            # 격리 VS Code 를 CDP 로 조작하는 UI 테스트 → docs\ui-test\report.html
 test\agent.js                      # 에이전트 루프 (가짜 모델, 실제 SVN 저장소)
+test\svn-watch.js, test\notify.js  # 백그라운드 SVN 확인, 지난 알림의 버튼 (VS Code 없이)
+test\ui\restart-restore.js         # 창 다시 로드·확장 다시 시작 뒤 리뷰·diff 탭, 첫 작업 흐름
 test\upgrade.js [ref]               # 이전 버전(git ref)이 만든 데이터를 현재 코드가 이어받는지
 test\ui\upgrade-ext.js old.vsix new.vsix  # 설치본 위에 새 vsix 를 덮어 설치하는 업그레이드
 ```
