@@ -574,6 +574,11 @@ async function scenarios(d, ctx) {
     const sessions = /chat sessions: 작업 목록을/.test(out) ? '세션 목록 등록됨' : (/chat sessions:/.test(out) ? out.match(/chat sessions:[^\n]*/)[0] : '세션 목록 로그 없음');
     return { note: `${files.filter((f) => /agent\.md$/.test(f)).join(', ')} · ${sessions}` };
   });
+  // the task's agent conversation, one entry per " | " (the review screen does not show it)
+  const sessionText = (taskNo) => {
+    const t = ctx.svc.listTasks().find((x) => String(x.no) === String(taskNo));
+    return ctx.svc.getSession(t.id).entries.map((e) => (e.role === 'tool' ? `${e.ok === undefined ? '…' : e.ok ? '✓' : '✗'} ${e.label}` : String(e.text || '')).replace(/\s+/g, ' ').trim()).join(' | ');
+  };
   let agentTaskNo = null;
   await step({ scenario: S8, action: '트리 제목줄 "새 작업 (에이전트에게 맡기기)" → 할 일 입력', expect: '작업 생성, 리뷰 화면이 열리고 트리에 "에이전트 실행 중"' }, async () => {
     await d.command('SVN Worktree: 새 작업 (에이전트에게 맡기기)');
@@ -596,26 +601,18 @@ async function scenarios(d, ctx) {
     await d.waitFor(`[...document.querySelectorAll('.notifications-toasts .notification-list-item-message')].some((e) => /에이전트 완료/.test(e.textContent))`, 30000, 'done notification');
     await sleep(1200);
     const prefix = agentTaskNo + '-';
-    const tr = await d.webview(`(doc) => { const t = doc.getElementById('transcript'); if (t) t.scrollIntoView(); return t ? [...t.children].map((c) => c.textContent.replace(/\\s+/g, ' ').trim()).join(' | ') : ''; }`, 30000, prefix);
+    const tr = sessionText(agentTaskNo);
     assert(/✓ 수정 app\/README\.md/.test(tr) && /✓ 실행 Write-Output build-ok/.test(tr) && /완료: app\/README\.md/.test(tr), tr);
     const info = ctx.svc.listTasks().find((t) => String(t.no) === agentTaskNo);
     const st = await ctx.svc.taskInfo(info.id, { checkSvn: false });
     assert(st.commits.some((c) => /에이전트 설명/.test(c.subject)), JSON.stringify(st.commits));
-    return { note: tr.slice(0, 300) };
-  });
-  await step({ scenario: S8, action: '리뷰 화면 에이전트 입력란에서 추가 지시 (Ctrl+Enter)', expect: '같은 작업 세션에 이어서 기록' }, async () => {
-    const prefix = agentTaskNo + '-';
-    await d.webview(`(doc) => { const a = doc.getElementById('agentInput'); a.value = '남은 작업이 있는지 확인해줘'; a.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true })); return true; }`, 8000, prefix);
-    await d.waitFor(`[...document.querySelectorAll('.notifications-toasts .notification-list-item-message')].some((e) => /추가 지시 확인/.test(e.textContent))`, 30000, 'second run');
-    let tr = '';
-    for (let i = 0; i < 60 && !(/추가 지시 확인/.test(tr) && !/중지 버튼 남음/.test(tr)); i++) {
-      await sleep(500);
-      tr = await d.webview(`(doc) => [...doc.getElementById('transcript').children].slice(-3).map((c) => c.textContent.replace(/\\s+/g, ' ').trim()).join(' | ') + (doc.querySelector('button[data-cmd="agentStop"]') ? ' [중지 버튼 남음]' : '')`, 8000, prefix);
+    let page = {};
+    for (let i = 0; i < 40 && !/\(1\)/.test(page.files || ''); i++) {
+      if (i) await sleep(300);
+      page = await d.webview(`(doc) => ({ files: [...doc.querySelectorAll('h2')].map((h) => h.textContent.trim()).find((x) => x.startsWith('변경된 파일')) || '', agent: [...doc.querySelectorAll('h2')].some((h) => /에이전트 세션/.test(h.textContent)) })`, 8000, prefix).catch(() => page);
     }
-    assert(/남은 작업이 있는지/.test(tr) && /추가 지시 확인/.test(tr) && !/중지 버튼 남음/.test(tr), tr);
-    const files = await d.webview(`(doc) => [...doc.querySelectorAll('h2')].map((h) => h.textContent.trim()).find((x) => x.startsWith('변경된 파일'))`, 8000, prefix);
-    assert(/\(1\)/.test(files), 'review shows the committed file: ' + files);
-    return { note: `${tr} · ${files}` };
+    assert(/\(1\)/.test(page.files) && !page.agent, 'review: ' + JSON.stringify(page));
+    return { note: `${tr.slice(0, 300)} · 리뷰 화면: ${page.files}, 에이전트 세션 영역 없음` };
   });
 
   // ---------------------------------------------------------------- 9
@@ -709,13 +706,17 @@ async function scenarios(d, ctx) {
     await d.key('Enter');
     const tr = await (async () => {
       for (let i = 0; i < 60; i++) {
-        const t = await d.webview(`(doc) => { const t = doc.getElementById('transcript'); return t ? t.textContent.replace(/\\s+/g, ' ') : ''; }`, 15000, agentTaskNo + '-').catch(() => '');
+        const t = sessionText(agentTaskNo);
         if (/선택한 줄 확인/.test(t)) return t;
         await sleep(500);
       }
       return '';
     })();
-    assert(/\[리뷰 중 요청\] 파일 `?app\/README\.md`? 1행/.test(tr) && /요청: 이 제목 줄은 왜 있어\?/.test(tr) && /선택한 줄 확인/.test(tr), tr.slice(-1500));
+    assert(/\[리뷰 중 요청\] 파일 `?app\/README\.md`? 1행/.test(tr) && /요청: 이 제목 줄은 왜 있어\?/.test(tr) && /선택한 줄 확인/.test(tr), sessionText(agentTaskNo).slice(-1500) || 'empty session');
+    // the run ends (toast) and the task's review opens with the focus: let both settle before the next steps press keys
+    await d.waitFor(`[...document.querySelectorAll('.notifications-toasts .notification-list-item-message')].some((e) => /선택한 줄 확인/.test(e.textContent))`, 30000, 'done notification');
+    await d.webview(`(doc) => !!doc.querySelector('.next-title')`, 15000, agentTaskNo + '-');
+    await sleep(1000);
     return { note: `입력 창: ${title} / 세션: ${(tr.match(/\[리뷰 중 요청\][^|]{0,80}/) || [''])[0]} … 선택한 줄 확인` };
   });
 
@@ -739,8 +740,10 @@ async function scenarios(d, ctx) {
     await d.waitFor(`!!document.querySelector('.monaco-dialog-box')`, 10000, 'dialog');
     const note = await dialog();
     await d.click('.monaco-dialog-box .dialog-buttons .monaco-button', '버리기');
-    for (let i = 0; i < 40 && fsx.readFileSync(leftFile, 'utf8') !== leftOrig; i++) await sleep(300);
-    assert(fsx.readFileSync(leftFile, 'utf8') === leftOrig, 'main.cpp not reverted');
+    // svn revert may still be writing the file (EBUSY on Windows): read again on the next turn
+    const readLeft = () => { try { return fsx.readFileSync(leftFile, 'utf8'); } catch (e) { if (e.code === 'EBUSY' || e.code === 'EPERM') return null; throw e; } };
+    for (let i = 0; i < 40 && readLeft() !== leftOrig; i++) await sleep(300);
+    assert(readLeft() === leftOrig, 'main.cpp not reverted');
     assert(wts.every((p) => fsx.existsSync(p)), 'a worktree was removed');
     return { note: `${note.slice(0, 120)} / 알림: ${(await d.notifications()).join(' | ').slice(0, 160)}` };
   });
@@ -799,12 +802,7 @@ async function scenarios(d, ctx) {
   });
 
   // ---------------------------------------------------------------- 13
-  const S13 = '13. 작업 이름 변경 / 에이전트 세션 접힘';
-  await step({ scenario: S13, action: '에이전트 작업 리뷰 화면의 "에이전트 세션"', expect: '기본으로 접혀 한 줄(상태 + 마지막 메시지)만 차지' }, async () => {
-    const r = await d.webview(`(doc) => { const b = doc.getElementById('agentBox'); if (!b) return null; const s = b.querySelector('summary'); return { open: b.open, h: Math.round(s.getBoundingClientRect().height), text: s.textContent.replace(/\\s+/g, ' ').trim() }; }`, 15000, agentTaskNo + '-');
-    assert(r && !r.open && r.h < 40, JSON.stringify(r));
-    return { note: `${r.text.slice(0, 120)} (높이 ${r.h}px)` };
-  });
+  const S13 = '13. 작업 이름 변경';
   await step({ scenario: S13, action: '트리에서 "report mul output" 선택 → F2 → 새 이름 입력', expect: '목록과 리뷰 화면 제목이 새 이름으로 (브랜치·worktree 는 그대로)' }, async () => {
     const before = ctx.svc.listTasks().find((t) => /report mul output/.test(t.title));
     await d.command('Notifications: Clear All Notifications');

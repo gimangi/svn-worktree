@@ -101,9 +101,6 @@ class ReviewPanel {
     try {
       switch (m.cmd) {
         case 'keep': return undefined;
-        case 'agentSend': return m.text && m.text.trim() ? vscode.commands.executeCommand('svnwt.agent.instruct', this.taskId, m.text.trim()) : undefined;
-        case 'agentStop': return vscode.commands.executeCommand('svnwt.agent.stop', this.taskId);
-        case 'agentChat': return vscode.commands.executeCommand('svnwt.agent.openChat', this.taskId);
         case 'commitChoose': return vscode.commands.executeCommand('svnwt.commitSvnChoose', this.taskId);
         case 'cancelCommit': return vscode.commands.executeCommand('svnwt.cancelCommit', this.taskId);
         case 'refreshPrepare': return vscode.commands.executeCommand('svnwt.refreshPrepare', this.taskId);
@@ -177,8 +174,6 @@ class ReviewPanel {
       if (gen !== this.gen) return;
       const reviews = this.ctx.service.listReviews(this.taskId);
       const runs = this.ctx.service.listArtifacts(this.taskId);
-      this.session = this.ctx.service.sessionTail(this.taskId, 80);
-      this.agentRunning = this.ctx.isAgentRunning ? this.ctx.isAgentRunning(this.taskId) : false;
       this.panel.title = `#${info.task.no} ${info.task.title}`;
       parts = this.render(info, reviews, message, runs);
     } catch (e) {
@@ -349,32 +344,6 @@ class ReviewPanel {
       <div class="actions">${buttons.map(([c, l, k]) => `<button data-cmd="${c}" class="${k || ''}">${esc(l)}</button>`).join('')}</div>${cmd}</div>`;
   }
 
-  renderAgent(t) {
-    const st = (t.agent && t.agent.state) || 'idle';
-    const running = st === 'running' || st === 'waiting' || (!t.agent && this.agentRunning);
-    const badge = running
-      ? `<span class="badge warn">${st === 'waiting' ? '승인 대기' : '실행 중'}</span>`
-      : st === 'error' ? '<span class="badge bad">오류</span>' : '';
-    const items = (this.session || []).map((e) => {
-      const time = esc(new Date(e.at).toLocaleTimeString());
-      if (e.role === 'user') return `<div class="msg user"><div class="who">요청 <span class="muted">${time}${e.source === 'chat' ? ' · 채팅' : ''}</span></div><div class="body">${esc(e.text)}</div></div>`;
-      if (e.role === 'assistant') return `<div class="msg bot"><div class="body">${esc(e.text)}</div></div>`;
-      if (e.role === 'tool') return `<div class="tool ${e.ok === false ? 'fail' : ''}" title="${esc(e.result || '')}">${e.ok === undefined ? '…' : e.ok ? '✓' : '✗'} ${esc(e.label)}</div>`;
-      return `<div class="info muted">${esc(e.text)}</div>`;
-    }).join('');
-    const canTalk = t.status === 'active' || t.status === 'landed';
-    // folded by default (one line: state + the latest message); opening it is remembered per task
-    const last = [...(this.session || [])].reverse().find((e) => e.text || e.label);
-    const lastLine = last ? String(last.text || last.label).replace(/\s+/g, ' ').trim() : '';
-    const n = (this.session || []).filter((e) => e.role === 'user').length;
-    return `<section class="agent"><details id="agentBox"><summary><h2>에이전트 세션</h2> ${badge} <span class="muted last">${n ? `요청 ${n}개 · ` : ''}${esc(lastLine.length > 90 ? lastLine.slice(0, 90) + '…' : lastLine)}</span></summary>
-      ${items ? `<div class="transcript" id="transcript">${items}</div>` : '<p class="muted">아직 에이전트 대화가 없습니다. 아래에 지시를 쓰거나 채팅에서 <code>@svnwt</code> 로 시작하세요.</p>'}
-      ${t.agent && t.agent.state === 'waiting' && t.agent.waitingFor ? `<div class="note note-warn">명령 실행 승인 대기: <code>${esc(t.agent.waitingFor)}</code></div>` : ''}
-      ${canTalk ? `<textarea id="agentInput" rows="3" placeholder="에이전트에게 지시 (Ctrl+Enter 로 보내기)"${running ? ' disabled' : ''}></textarea>
-      <div class="actions">${running ? '<button data-cmd="agentStop">중지</button>' : '<button id="agentSend" class="primary">지시 보내기</button>'}<button data-cmd="agentChat">채팅에서 이어가기</button></div>` : ''}
-    </details></section>`;
-  }
-
   /** Read-only history of an archived task. */
   renderArchived(info, { files, add, del, fileRows, commitRows, reviewHtml, runs, message }) {
     const t = info.task;
@@ -386,13 +355,12 @@ class ReviewPanel {
       ['header', `<header>
         <h1>#${t.no} ${esc(t.title)} <a href="#" data-cmd="rename" class="rename" title="이름 변경">✎</a> <span class="badge muted" title="${esc(STATUS_TEXT.archived)}">보관됨</span></h1>
         <div class="meta">생성 ${d(t.createdAt)} · ${svn} · 보관 ${d(t.archivedAt)}</div>
-        <div class="meta">${info.history ? `커밋 ${info.commits.length}개 · 파일 ${files.length}개 <span class="plus">+${add}</span> <span class="minus">-${del}</span>` : '<span class="muted">0.4.7 이하 버전에서 정리되어 git 커밋 기록이 없습니다. 리뷰와 에이전트 대화만 남아 있습니다.</span>'}</div>
+        <div class="meta">${info.history ? `커밋 ${info.commits.length}개 · 파일 ${files.length}개 <span class="plus">+${add}</span> <span class="minus">-${del}</span>` : '<span class="muted">0.4.7 이하 버전에서 정리되어 git 커밋 기록이 없습니다. 리뷰만 남아 있습니다.</span>'}</div>
         <div class="meta muted">worktree 는 삭제되었습니다 · <a href="#" data-cmd="purge" class="danger">기록 삭제</a></div>
       </header>`],
       ['desc', t.description ? `<section><h2>설명</h2><div class="body">${esc(t.description)}</div></section>` : ''],
       ['files', info.history ? `<section><h2>변경된 파일 <span class="muted">(${files.length})</span></h2>${files.length ? `<div class="muted keys">↑↓ 이동 · Enter 열기 · diff 에서 Alt+→ / Alt+← 다음·이전 변경 (파일 끝에서 다음 파일로) · Alt+Shift+→ / Alt+Shift+← 파일 · Esc 리뷰 화면 · <a href="#" data-cmd="shortcuts">단축키 보기·바꾸기</a></div><table class="files">${fileRows}</table>` : '<p class="muted">없음</p>'}</section>` : ''],
       ['commits', info.history ? `<section><h2>커밋 <span class="muted">(${info.commits.length})</span></h2>${commitRows ? `<ol class="commits" reversed>${commitRows}</ol>` : '<p class="muted">없음</p>'}</section>` : ''],
-      ['agent', (this.session || []).length ? this.renderAgent(t) : ''],
       ['reviews', `<section><h2>리뷰</h2>${reviewHtml}</section>`],
       ['runs', runs.length ? `<section><h2>테스트 화면 <span class="muted">(${runs.length}회)</span></h2>${this.renderRuns(runs, info.tip)}</section>` : ''],
       ['message', message && message.trim() ? `<section><h2>SVN 커밋 메시지</h2><pre class="cmd">${esc(message)}</pre></section>` : ''],
@@ -455,7 +423,6 @@ class ReviewPanel {
         <div class="meta muted" title="${esc(t.workPath)}">worktree <code>${esc(t.branch)}</code> · <a href="#" data-cmd="worktree">열기</a> · <a href="#" data-cmd="terminal">터미널</a>${t.status === 'landed' ? ' · <a href="#" data-cmd="unland" class="danger">SVN 반영 되돌리기</a>' : ''}</div>
       </header>`],
       ['next', this.renderNext(info, files)],
-      ['agent', this.renderAgent(t)],
       ['desc', t.description ? `<section><h2>설명</h2><div class="body">${esc(t.description)}</div></section>` : ''],
       ['files', `<section><h2>변경된 파일 <span class="muted">(${files.length})</span></h2>${files.length ? `<div class="muted keys">↑↓ 이동 · Enter 열기 · diff 에서 Alt+→ / Alt+← 다음·이전 변경 (파일 끝에서 다음 파일로) · Alt+Shift+→ / Alt+Shift+← 파일 · Esc 리뷰 화면 · <a href="#" data-cmd="shortcuts">단축키 보기·바꾸기</a></div><table class="files">${fileRows}</table>` : '<p class="muted">아직 커밋된 변경이 없습니다.</p>'}</section>`],
       ['commits', `<section><h2>커밋 <span class="muted">(${info.commits.length})</span></h2>${commitRows ? `<ol class="commits" reversed>${commitRows}</ol>` : '<p class="muted">없음</p>'}</section>`],
@@ -495,16 +462,7 @@ class ReviewPanel {
   .next-title { font-weight: 600; font-size: 1.05em; margin-bottom: 3px; }
   .note { margin: 6px 0; padding: 4px 8px; border-radius: 3px; }
   .note-warn { background: var(--vscode-inputValidation-warningBackground); } .note-info { background: var(--vscode-textCodeBlock-background); }
-  .transcript { max-height: 420px; overflow: auto; border: 1px solid var(--vscode-panel-border); border-radius: 4px; padding: 8px 10px; margin: 6px 0 8px; }
-  .msg { margin: 8px 0; } .msg .who { font-size: 0.85em; font-weight: 600; }
-  .msg.user .body { background: var(--vscode-textCodeBlock-background); border-radius: 4px; padding: 6px 8px; }
-  .tool { font-family: var(--vscode-editor-font-family); font-size: 0.88em; color: var(--vscode-descriptionForeground); margin: 2px 0 2px 6px; }
-  .tool.fail { color: var(--vscode-errorForeground); } .info { font-style: italic; margin: 6px 0; }
-  #agentInput { margin-top: 4px; }
   a.rename { font-size: 0.7em; text-decoration: none; opacity: 0.55; } a.rename:hover { opacity: 1; }
-  #agentBox > summary { cursor: pointer; margin-top: 20px; padding-bottom: 4px; border-bottom: 1px solid var(--vscode-panel-border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #agentBox > summary h2 { display: inline; margin: 0; padding: 0; border: none; } #agentBox > summary .last { font-size: 0.9em; margin-left: 6px; }
-  section.agent { margin-bottom: 6px; }
   .pv { font-size: 0.85em; margin-top: 8px; } .sub { margin-top: 6px; font-size: 0.92em; }
   details.cmd summary { cursor: pointer; color: var(--vscode-textLink-foreground); margin-top: 6px; }
   figure.shot.failed { border-color: var(--vscode-errorForeground); }
@@ -559,7 +517,6 @@ class ReviewPanel {
     if ((x = hit(e, 'a.loc'))) { e.preventDefault(); post({ cmd: 'openFile', file: x.dataset.file, line: Number(x.dataset.line) || 0 }); }
     else if ((x = hit(e, 'a[data-cmd]'))) { e.preventDefault(); post({ cmd: x.dataset.cmd }); }
     else if ((x = hit(e, 'button[data-cmd]'))) post({ cmd: x.dataset.cmd });
-    else if (hit(e, '#agentSend')) send();
     else if ((x = hit(e, 'figure.shot'))) { if (e.target.tagName !== 'VIDEO') post({ cmd: 'openArtifact', file: x.dataset.file }); }
     else if ((x = hit(e, 'tr.file'))) post({ cmd: 'openDiff', file: JSON.parse(x.dataset.file) });
     else if ((x = hit(e, 'li.commit'))) post({ cmd: 'openCommit', sha: x.dataset.sha });
@@ -578,33 +535,8 @@ class ReviewPanel {
         const s2 = document.getElementById('msgState');
         if (s2) s2.textContent = '저장됨';
       }, 600);
-    } else if (t.id === 'agentInput') save({ draft: t.value });
+    }
   });
-  const send = () => {
-    const ai = document.getElementById('agentInput');
-    if (!ai || !ai.value.trim()) return;
-    post({ cmd: 'agentSend', text: ai.value });
-    ai.value = '';
-    vscode.setState(Object.assign({}, state(), { draft: '' }));
-    ai.blur(); // the section is not replaced while its text box has the focus
-  };
-  document.addEventListener('toggle', (e) => { // does not bubble: capture
-    const ab = e.target;
-    if (!ab || ab.id !== 'agentBox') return;
-    const s = state();
-    vscode.setState(Object.assign({}, s, { agentOpen: Object.assign({}, s.agentOpen || {}, { [task]: ab.open }) }));
-    const tr = document.getElementById('transcript');
-    if (ab.open && tr) tr.scrollTop = tr.scrollHeight;
-  }, true);
-  // what a section needs once it is in the page: the agent box open as it was left, the draft, the newest message shown
-  function initPart(el) {
-    const ab = el.querySelector('#agentBox');
-    if (ab && (state().agentOpen || {})[task]) ab.open = true;
-    const tr = el.querySelector('#transcript');
-    if (tr) tr.scrollTop = tr.scrollHeight;
-    const ai = el.querySelector('#agentInput');
-    if (ai) { const s = state(); if (s.draft && s.task === task) ai.value = s.draft; }
-  }
   // "parts": the sections that changed ({ name: html }) and the order of all of them. A section whose text box is
   // being typed in waits until the box loses the focus (unless the new section has no such box, or a disabled one).
   const pending = new Map();
@@ -622,7 +554,6 @@ class ReviewPanel {
     if (typingIn(el, html)) { pending.set(el.dataset.part, html); return; }
     pending.delete(el.dataset.part);
     el.innerHTML = html;
-    initPart(el);
   }
   function flushPending() {
     for (const [name, html] of [...pending]) {
@@ -645,7 +576,6 @@ class ReviewPanel {
         el.dataset.part = name;
         el.innerHTML = html || '';
         root.insertBefore(el, prev ? prev.nextSibling : root.firstChild);
-        initPart(el);
       } else {
         const at = prev ? prev.nextSibling : root.firstChild;
         if (at !== el) root.insertBefore(el, at);
@@ -671,7 +601,6 @@ class ReviewPanel {
   });
   document.addEventListener('keydown', (e) => {
     const t = e.target;
-    if (t && t.id === 'agentInput' && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); return; }
     if (t && t.classList && t.classList.contains('nav') && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); t.click(); return; }
     const list = navs();
     if ((t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT')) || e.ctrlKey || e.altKey || e.metaKey || !list.length) return;
@@ -685,7 +614,6 @@ class ReviewPanel {
   });
   const restoreNav = () => { const s = state(); if (s.task === task && s.navOn && typeof s.nav === 'number' && !navs().includes(document.activeElement)) focusNav(s.nav); };
   window.addEventListener('focus', restoreNav);
-  for (const el of root.children) initPart(el);
   if (document.hasFocus()) restoreNav();
   post({ cmd: 'ready', task }); // the extension now sends what changed since this page was built
 </script></body></html>`;

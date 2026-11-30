@@ -127,8 +127,23 @@ class Driver {
   }
 
   async command(title) {
+    const palette = `!!document.querySelector('.quick-input-widget:not([style*="display: none"]) input')`;
     await this.key('F1');
-    await this.waitFor(`!!document.querySelector('.quick-input-widget:not([style*="display: none"]) input')`, 5000, 'command palette');
+    try {
+      await this.waitFor(palette, 5000, 'command palette');
+    } catch (e) {
+      // the window can lose the focus on the hidden desktop (document.hasFocus() false): the keys go nowhere
+      const at = await this.eval(`(() => { const a = document.activeElement; return { focus: a ? a.tagName + (a.className ? '.' + String(a.className).trim().split(/\\s+/)[0] : '') : '-', hasFocus: document.hasFocus() }; })()`).catch(() => null);
+      // (the separate diff window of scenario 2 can take it): act as focused, as that scenario does for its window
+      await this.cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+      await this.eval(`window.focus()`).catch(() => {});
+      await sleep(300);
+      await this.key('F1');
+      try { await this.waitFor(palette, 5000, 'command palette'); } catch (e2) {
+        const targets = await this.cdp.send('Target.getTargets', {}).then((r) => r.targetInfos.map((t) => `${t.type}:${(t.title || '').slice(0, 40)}${t.attached ? '*' : ''}`)).catch((x) => [x.message]);
+        throw new Error(`${e2.message} ${JSON.stringify(at)} targets: ${targets.join(' | ')}`);
+      }
+    }
     await this.type(title);
     await sleep(600);
     await this.key('Enter');
@@ -242,7 +257,7 @@ async function setup() {
     'workbench.startupEditor': 'none', 'security.workspace.trust.enabled': false, 'telemetry.telemetryLevel': 'off',
     'update.mode': 'none', 'extensions.autoCheckUpdates': false, 'workbench.tips.enabled': false, 'window.restoreWindows': 'none',
     'workbench.colorTheme': 'Default Dark Modern', 'window.titleBarStyle': 'custom', 'chat.commandCenter.enabled': false,
-    'workbench.secondarySideBar.defaultVisibility': 'hidden', 'files.hotExit': 'off', 'window.dialogStyle': 'custom', 'svnwt.svnWatch': false,
+    'workbench.secondarySideBar.defaultVisibility': 'hidden', 'files.hotExit': 'off', 'window.dialogStyle': 'custom', 'svnwt.agent.chatSessions': true, 'svnwt.svnWatch': false,
     'extensions.ignoreRecommendations': true, 'git.openRepositoryInParentFolders': 'never',
   }, null, 2));
   return { demo, wc: path.join(demo, 'wc'), svc, report };
@@ -257,7 +272,6 @@ function writeFakeModel() {
     { calls: [['run_command', { command: 'Write-Output build-ok' }]], delayMs: 500 },
     { calls: [['git_commit', { message: 'README: 에이전트 설명 추가' }]], delayMs: 800 },
     { text: '완료: app/README.md 에 설명을 추가하고 커밋했습니다. (빌드 확인: build-ok)', delayMs: 500 },
-    { text: '추가 지시 확인: 남은 작업은 없습니다.', delayMs: 500 },
     { text: '선택한 줄 확인: 제목 줄입니다. 고칠 것은 없습니다.', delayMs: 500 },
   ], null, 1));
   return f;

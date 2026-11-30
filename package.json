@@ -281,6 +281,11 @@
         "icon": "$(comment)"
       },
       {
+        "command": "svnwt.agent.enableChatSessions",
+        "title": "Chat 세션 목록에 작업 표시 (실험)",
+        "category": "SVN Worktree"
+      },
+      {
         "command": "svnwt.locks",
         "title": "잠금 상태 확인/해제",
         "category": "SVN Worktree"
@@ -457,6 +462,11 @@
           "command": "svnwt.exportVisualStudio",
           "when": "view == svnwt.tasks",
           "group": "z@3"
+        },
+        {
+          "command": "svnwt.agent.enableChatSessions",
+          "when": "view == svnwt.tasks",
+          "group": "z@4"
         },
         {
           "command": "svnwt.locks",
@@ -917,6 +927,11 @@
           "default": "crlf",
           "description": "에이전트가 새로 만드는 파일의 줄바꿈 (기존 파일은 원래 형식 유지)"
         },
+        "svnwt.agent.chatSessions": {
+          "type": "boolean",
+          "default": false,
+          "description": "(실험) VS Code Chat 세션 목록에 svnwt 작업을 표시. VS Code 제안 API 가 필요해 \"SVN Worktree: Chat 세션 목록에 작업 표시 (실험)\" 명령으로 켭니다."
+        },
         "svnwt.reviewAskTarget": {
           "type": "string",
           "enum": [
@@ -927,7 +942,7 @@
           "enumDescriptions": [
             "Copilot Chat 에 \"@svnwt /continue <번호>\" 로 보냄: 그 작업의 에이전트 세션에서 이어서 진행 (채팅에 보임)",
             "Copilot Chat 기본 에이전트에 작업 번호·worktree 와 함께 보냄 (MCP 도구 사용)",
-            "백그라운드 에이전트 세션에 보냄 (리뷰 화면의 에이전트 세션에 보임)"
+            "백그라운드 에이전트에게 보냄 (끝나면 알림에 답변 첫 줄이 보임)"
           ],
           "default": "chat",
           "description": "\"이 부분 질문/수정 지시\" 요청을 보낼 곳. 선택한 코드, 파일·줄 위치, 그 부분의 작업 diff 가 함께 들어갑니다."
@@ -1004,6 +1019,14 @@
         ]
       }
     ],
+    "chatSessions": [
+      {
+        "type": "svnwt-session",
+        "name": "svnwt",
+        "displayName": "SVN Worktree 작업",
+        "description": "svnwt 작업별 에이전트 세션"
+      }
+    ],
     "keybindings": [
       {
         "command": "svnwt.renameTask",
@@ -1042,6 +1065,9 @@
       }
     ]
   },
+  "enabledApiProposals": [
+    "chatSessionsProvider"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/gimangi/svn-worktree"

@@ -3735,12 +3735,6 @@ class Service {
     return s;
   }
 
-  /** The last n entries of the session (what the review shows), without reading the whole file when it is unchanged. */
-  sessionTail(ref, n = 80) {
-    const { scope, task } = this.resolveTask(ref);
-    return store.readJsonCached(this._sessionFile(scope, task.id), [], (s) => (s && Array.isArray(s.entries) ? s.entries.slice(-n) : []));
-  }
-
   /** Append entries (role: user | assistant | tool | info). Returns the index of the first appended entry. */
   appendSession(ref, entries) {
     const { scope, task } = this.resolveTask(ref);
