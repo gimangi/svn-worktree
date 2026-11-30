@@ -9,7 +9,7 @@
  */
 const path = require('path');
 
-function createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch, explainBlocked, openChat, saveUnsavedFor }) {
+function createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch, explainBlocked, openChat, saveUnsavedFor, unlessStale, taskState }) {
   let item = null;
   let timer = null;
   let busy = false;
@@ -25,7 +25,22 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
   };
   const stateOf = (t) => { try { return service.testState(t.scopeId); } catch (_) { return null; } };
   const short = (sha) => (sha ? sha.slice(0, 8) : '');
-  const buildOut = (line) => output.appendLine(`  │ ${line}`);
+  /**
+   * Build output of one run. The output panel opens with its first line, that is only when a build really runs:
+   * a 로컬 반영 without a build (none found, none wanted) leaves the panel alone.
+   */
+  const buildOutput = (head) => {
+    let shown = false;
+    return (line) => {
+      if (!shown) {
+        shown = true;
+        output.appendLine(head);
+        output.show(true);
+        if (service.onProgress) { try { service.onProgress('빌드 중'); } catch (_) { /* progress only */ } }
+      }
+      output.appendLine(`  │ ${line}`);
+    };
+  };
 
   /** Build command not chosen yet for the scope: ask once (empty answer = no build). */
   async function ensureBuildChoice() { return true; } // the build is detected (MSBuild + .sln) or worked out by an agent
@@ -96,7 +111,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     if (st && st.task === t.id) {
       const info = await service.taskInfo(t.id, { checkSvn: false });
       if (info.tip === st.sha) {
-        const a = await vscode.window.showInformationMessage(`#${t.no} 은(는) 이미 로컬에 반영돼 있습니다 (${short(st.sha)}).`, '다시 빌드', '되돌리기');
+        const a = await unlessStale(vscode.window.showInformationMessage(`#${t.no} 은(는) 이미 로컬에 반영돼 있습니다 (${short(st.sha)}).`, '다시 빌드', '되돌리기'), () => taskState.applied(t));
         if (a === '다시 빌드') return rebuild(t);
         if (a === '되돌리기') return endLocal(t);
         return undefined;
@@ -105,7 +120,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     } else if (!(await freeFor(t, st, '반영'))) return undefined;
     if (!(await ensureBuildChoice(t))) return undefined;
     const scope = service.resolveScope(t.scopeId);
-    if (scope.localBuild !== '') { output.show(true); output.appendLine(`── #${t.no} 로컬 반영 후 빌드${scope.localBuild && !scope.localBuildAuto ? `: ${scope.localBuild}` : ' (MSBuild·.sln 자동 찾기)'}`); }
+    const buildOut = buildOutput(`── #${t.no} 로컬 반영 후 빌드${scope.localBuild && !scope.localBuildAuto ? `: ${scope.localBuild}` : ' (MSBuild·.sln 자동 찾기)'}`);
     let r;
     try {
       const q = await service.testRequest(t.id, { by: 'user' });
@@ -126,7 +141,9 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     const buttons = byAgent ? ['지금 되돌리기'] : ['커밋 준비', '되돌리기'];
     if (r.build && !r.build.ok) buttons.unshift('에이전트에게 빌드 맡기기');
     if (r.build && !r.build.ok && r.build.logFile) buttons.unshift('빌드 로그');
-    const a = await (r.build && !r.build.ok ? vscode.window.showWarningMessage(msg, ...buttons) : vscode.window.showInformationMessage(msg, ...buttons));
+    // answered later (from the notification center): only while this task is still the one applied
+    const a = await unlessStale(r.build && !r.build.ok ? vscode.window.showWarningMessage(msg, ...buttons) : vscode.window.showInformationMessage(msg, ...buttons),
+      (x) => (x === '빌드 로그' ? null : taskState.applied(t)));
     if (a === '빌드 로그') return vscode.commands.executeCommand('vscode.open', vscode.Uri.file(r.build.logFile));
     if (a === '에이전트에게 빌드 맡기기') return agentBuild(t, r.build);
     if (a === '커밋 준비') return prepare(t);
@@ -139,8 +156,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     if (!st) { vscode.window.showInformationMessage('로컬에 반영된 작업이 없습니다.'); return undefined; }
     const sc = service.resolveScope(st.scope);
     if (sc.localBuild === '') service.setLocalBuild(sc.id, null); // asked to build: detect again
-    output.show(true);
-    output.appendLine(`── #${st.no} 다시 빌드${sc.localBuild ? `: ${sc.localBuild}` : ''}`);
+    const buildOut = buildOutput(`── #${st.no} 다시 빌드${sc.localBuild ? `: ${sc.localBuild}` : ''}`);
     const b = await withCancel(`#${st.no} 빌드 중…`, (token) => service.runLocalBuild(sc.id, { token, onOutput: buildOut }));
     const a = await (b.ok ? vscode.window.showInformationMessage(`#${st.no} 빌드 성공 (${(b.ms / 1000).toFixed(0)}초)`)
       : vscode.window.showWarningMessage(`#${st.no} ${b.missing ? `빌드 못 함: ${b.missing}` : `빌드 실패 (exit ${b.code})`}`, ...(b.logFile ? ['빌드 로그'] : []), '에이전트에게 빌드 맡기기'));
@@ -190,10 +206,10 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     if (r.committed) return checkCommitted(true);
     try { await vscode.env.clipboard.writeText(require('fs').readFileSync(r.messageFile, 'utf8').trim()); } catch (_) { /* no message file */ }
     startCommitWatch(t);
-    vscode.window.showInformationMessage(
+    unlessStale(vscode.window.showInformationMessage(
       `#${t.no} 커밋 준비 완료. TortoiseSVN 커밋 창에는 이 작업 파일 ${r.files.length}개만 changelist "${service.resolveTask(t.id).task.changelist}" 로 묶여 있습니다. 커밋 메시지는 클립보드에 있습니다.` +
       (r.setAside ? ` 다른 로컬 변경 ${r.setAside}개는 커밋이 끝나면 돌아옵니다.` : ''),
-      '커밋 취소').then((a) => { if (a) vscode.commands.executeCommand('svnwt.cancelCommit', t.id); });
+      '커밋 취소'), () => taskState.prepared(t)).then((a) => { if (a) vscode.commands.executeCommand('svnwt.cancelCommit', t.id); });
     return undefined;
   }
 
@@ -248,8 +264,9 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
       if (s !== 'saved') { await service.testReject(it.id, s === 'cancelled' ? 'working copy 에 저장하지 않은 편집이 있어 사용자가 취소했습니다.' : e.message); return; }
     }
     const scope = service.resolveScope(t.scopeId);
+    // an agent's test: the build output is written, the panel stays as it is (the user did not ask for this build)
     if (scope.localBuild) output.appendLine(`── #${t.no} 로컬 반영 (에이전트 테스트) 후 빌드: ${scope.localBuild}`);
-    const r = await withCancel(`#${t.no} 로컬에 반영하는 중 (에이전트 테스트)…`, (token) => service.testApplyItem(it.id, { token, onOutput: buildOut }));
+    const r = await withCancel(`#${t.no} 로컬에 반영하는 중 (에이전트 테스트)…`, (token) => service.testApplyItem(it.id, { token, onOutput: (line) => output.appendLine(`  │ ${line}`) }));
     refreshAll();
     if (!r.ok) { vscode.window.showWarningMessage(`#${t.no}: 로컬에 반영하지 못했습니다. 에이전트에게 이유를 전달했습니다. ${(r.blocked || []).map((b) => b.path).join(', ')}`); return; }
     reportApplied(t, r, { byAgent: true }).catch((e) => log(`로컬 반영 알림: ${e.message}`));

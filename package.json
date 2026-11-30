@@ -23,7 +23,9 @@
   "main": "./src/ext/extension.js",
   "icon": "media/icon.png",
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onWebviewPanel:svnwt.review",
+    "onFileSystem:svnwt-git"
   ],
   "contributes": {
     "mcpServerDefinitionProviders": [
@@ -53,6 +55,7 @@
     "viewsWelcome": [
       {
         "view": "svnwt.tasks",
+        "when": "svnwt.noScope",
         "contents": "SVN working copy 안의 폴더를 scope로 등록하면 작업(task)마다 별도 worktree에서 작업할 수 있습니다.\n[폴더를 scope로 등록](command:svnwt.initScope)\n[환경 점검 (Git / SVN)](command:svnwt.checkEnvironment)"
       }
     ],
