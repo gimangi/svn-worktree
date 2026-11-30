@@ -41,9 +41,14 @@ async function setupAgent(ctx, d) {
     }
   }
 
-  const afterCreate = async (t) => {
+  /**
+   * `then`: what follows the new task ({ kind: 'agent' | 'chat', prompt }). In a single-folder window adding the
+   * worktree folder restarts the extension host; the new host carries on from it (extension.js resumeAfterRestart),
+   * and this call does not return.
+   */
+  const afterCreate = async (t, then) => {
     const mode = cfg().get('addWorktreeToWorkspace');
-    if (mode !== 'never') d.addToWorkspace(t);
+    if (mode !== 'never') await d.addToWorkspace(t, then);
     d.refreshAll();
   };
 
@@ -87,7 +92,7 @@ async function setupAgent(ctx, d) {
     });
     if (!prompt) return;
     const t = await service.createTask(scope.id, { title: titleFrom(prompt), description: prompt });
-    await afterCreate(t);
+    await afterCreate(t, { kind: 'agent', prompt });
     d.openReview(t.id);
     await runBackground(t.id, prompt);
   });

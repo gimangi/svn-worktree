@@ -141,6 +141,13 @@ async function scenarios(d, ctx) {
     assert(g.tabs.some((t) => /add sub function/.test(t)), 'diff not in the review group: ' + JSON.stringify(g.tabs));
     // the editor column is narrow here (two groups): VS Code shows one column until the one-time offer is accepted
     await d.waitFor(`[...document.querySelectorAll('.notifications-toasts .monaco-button')].some((b) => b.textContent.trim() === '항상 좌우로')`, 10000, 'side-by-side offer');
+    // the toast slides in: click only once the button stopped moving (a click on the way landed on the status bar below)
+    for (let i = 0, at = null; i < 20; i++) {
+      const p = await d.rect('.notifications-toasts .monaco-button', '항상 좌우로');
+      if (p && at && Math.abs(p.y - at.y) < 1 && Math.abs(p.x - at.x) < 1) break;
+      at = p;
+      await sleep(150);
+    }
     await d.click('.notifications-toasts .monaco-button', '항상 좌우로');
     for (let i = 0; i < 30 && !(await groupsNow()).some((x) => x.sbs); i++) await sleep(250);
     assert((await groupsNow()).some((x) => x.sbs), 'diff is not side by side');

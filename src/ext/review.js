@@ -40,6 +40,18 @@ class ReviewPanel {
     return p;
   }
 
+  /**
+   * A review tab VS Code kept over a window reload (registerWebviewPanelSerializer in extension.js): show its task
+   * in that tab again. The page keeps the task id in its state (vscode.setState, see shell).
+   */
+  static revive(ctx, panel, taskId) {
+    const old = ReviewPanel.panels.get(taskId);
+    if (old && !old.disposed) { panel.dispose(); return old; } // already open again
+    const p = new ReviewPanel(ctx, taskId, true, panel);
+    ReviewPanel.panels.set(taskId, p);
+    return p;
+  }
+
   keep() {
     if (ReviewPanel.preview === this) {
       ReviewPanel.preview = null;
@@ -75,13 +87,19 @@ class ReviewPanel {
     for (const p of all) if (!p.disposed && pred(p)) p.update();
   }
 
-  constructor(ctx, taskId, preserveFocus = false) {
+  constructor(ctx, taskId, preserveFocus = false, restored = null) {
     this.ctx = ctx;
     this.taskId = taskId;
     let roots = [];
-    try { roots = [vscode.Uri.file(ctx.service.resolveTask(taskId).scope.home)]; } catch (_) { /* resolved later */ }
-    this.panel = vscode.window.createWebviewPanel('svnwt.review', `Review #${taskId}`, { viewColumn: vscode.ViewColumn.Active, preserveFocus },
+    let title = `#${taskId}`; // until the first read (a cold start takes seconds): the task's own name, not its id
+    try {
+      const r = ctx.service.resolveTask(taskId);
+      roots = [vscode.Uri.file(r.scope.home)];
+      title = `#${r.task.no} ${r.task.title}`;
+    } catch (_) { /* resolved later */ }
+    this.panel = restored || vscode.window.createWebviewPanel('svnwt.review', title, { viewColumn: vscode.ViewColumn.Active, preserveFocus },
       { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: roots });
+    if (restored) restored.webview.options = { enableScripts: true, localResourceRoots: roots };
     this.panel.iconPath = new vscode.ThemeIcon('git-pull-request');
     this.panel.onDidDispose(() => {
       this.disposed = true;
@@ -108,7 +126,7 @@ class ReviewPanel {
         case 'cancelCommit': return vscode.commands.executeCommand('svnwt.cancelCommit', this.taskId);
         case 'refreshPrepare': return vscode.commands.executeCommand('svnwt.refreshPrepare', this.taskId);
         case 'openChanges': return vscode.commands.executeCommand('svnwt.openChanges', this.taskId);
-        case 'openDiff': return vscode.commands.executeCommand('svnwt.openFileDiff', this.taskId, m.file, { beside: true });
+        case 'openDiff': return vscode.commands.executeCommand('svnwt.openFileDiff', this.taskId, m.file, { beside: true, width: m.width });
         case 'openCommit': return vscode.commands.executeCommand('svnwt.openCommit', this.taskId, m.sha);
         case 'openFile': return c.openTaskFile(this.taskId, m.file, m.line, { beside: true });
         case 'askCopilot': return vscode.commands.executeCommand('svnwt.askCopilotReview', this.taskId);
@@ -561,7 +579,7 @@ class ReviewPanel {
     else if ((x = hit(e, 'button[data-cmd]'))) post({ cmd: x.dataset.cmd });
     else if (hit(e, '#agentSend')) send();
     else if ((x = hit(e, 'figure.shot'))) { if (e.target.tagName !== 'VIDEO') post({ cmd: 'openArtifact', file: x.dataset.file }); }
-    else if ((x = hit(e, 'tr.file'))) post({ cmd: 'openDiff', file: JSON.parse(x.dataset.file) });
+    else if ((x = hit(e, 'tr.file'))) post({ cmd: 'openDiff', file: JSON.parse(x.dataset.file), width: window.innerWidth });
     else if ((x = hit(e, 'li.commit'))) post({ cmd: 'openCommit', sha: x.dataset.sha });
   });
   let msgTimer;
@@ -687,6 +705,8 @@ class ReviewPanel {
   window.addEventListener('focus', restoreNav);
   for (const el of root.children) initPart(el);
   if (document.hasFocus()) restoreNav();
+  // which task this tab shows, for VS Code to restore the tab after a window reload (another task's scroll / draft is dropped)
+  if (state().task !== task) vscode.setState({ task, agentOpen: state().agentOpen });
   post({ cmd: 'ready', task }); // the extension now sends what changed since this page was built
 </script></body></html>`;
   }
