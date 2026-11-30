@@ -2721,6 +2721,27 @@ class Service {
     return { scope: scope.id, task: m.task, no, title, sha: m.sha, at: m.at, phase: m.phase, ready, building: !!item && item.status === 'building', svnPath: scope.svnPath, item: item ? item.id : null, by: item ? item.by : 'user' };
   }
 
+  /** The commit being prepared in a scope's working copy (not a local apply: that is testState), for the task tree. Reads one small file. */
+  commitState(scopeRef) {
+    const scope = this.resolveScope(scopeRef);
+    const m = this._commitMarker(scope);
+    if (!m || m.kind === 'test') return null;
+    return { scope: scope.id, task: m.task, phase: m.phase, external: !!m.external };
+  }
+
+  /**
+   * true only when it is certain, without starting git, that an active task has no commit yet: its branch still
+   * points at the commit it was created from or at the current SVN base (rebased with nothing on it).
+   * false also when it cannot be told (packed refs): the tree then shows the task like one with changes.
+   */
+  taskHasNoCommits(scope, task) {
+    try {
+      if (!scope || !scope.gitDir || !task || task.status !== 'active' || !task.branch) return false;
+      const tip = fs.readFileSync(path.join(scope.gitDir, 'refs', 'heads', ...String(task.branch).split('/')), 'utf8').trim();
+      return !!tip && (tip === task.baseCommit || tip === scope.baseCommit);
+    } catch (_) { return false; }
+  }
+
   /** Put the task (as of `at`) on the working copy for a test. */
   async applyTest(ref, { at = null, token } = {}) {
     this._assertNoUnsavedWcOfTask(ref, '로컬 반영을 하지');
@@ -3537,7 +3558,10 @@ class Service {
       } catch (_) { /* ignore */ }
     }
     const lines = [task.title];
-    if (task.description) lines.push('', task.description.trim());
+    // an agent task has its request as title and description: once is enough
+    const desc = String(task.description || '').trim();
+    const same = (a, b) => a.replace(/\s+/g, ' ') === b.replace(/\s+/g, ' ');
+    if (desc && !same(desc, String(task.title || '').trim())) lines.push('', desc);
     if (subjects.length > 1 || (subjects.length === 1 && subjects[0] !== task.title)) {
       lines.push('');
       for (const s of subjects) lines.push(`- ${s}`);

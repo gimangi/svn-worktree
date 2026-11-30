@@ -139,7 +139,13 @@ class AgentRunner {
       newFileEol: this.opts.newFileEol || '\r\n',
       approveCommand: async (cmd) => {
         this.service.setAgentState(task.id, 'waiting', { waitingFor: cmd });
-        try { return await this.opts.approveCommand(task, cmd); } finally { this.service.setAgentState(task.id, 'running', { waitingFor: null }); }
+        // the question is not modal: a stop while it is open answers it with "no"
+        let sub = null;
+        const stopped = new Promise((resolve) => { if (cts.token.onCancellationRequested) sub = cts.token.onCancellationRequested(() => resolve(false)); });
+        try { return await Promise.race([this.opts.approveCommand(task, cmd, cts.token), stopped]); } finally {
+          if (sub && sub.dispose) sub.dispose();
+          this.service.setAgentState(task.id, 'running', { waitingFor: null });
+        }
       },
     };
 
