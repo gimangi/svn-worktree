@@ -6,7 +6,6 @@
 const vscode = require('vscode');
 const { AgentRunner, pickModel } = require('../agent/runner');
 const { registerParticipant, titleFrom } = require('../agent/participant');
-const { registerChatSessions } = require('../agent/chatSessions');
 const env = require('../core/env');
 
 /**
@@ -120,11 +119,6 @@ async function setupAgent(ctx, d) {
   try {
     registerParticipant(ctx, { service, runner, pickScopeFor: d.pickScopeFor, afterCreate });
   } catch (e) { log(`chat participant: ${e.message}`); }
-
-  // stage 3 (opt-in, proposed API): tasks in the Chat sessions list
-  try {
-    if (cfg().get('agent.chatSessions')) registerChatSessions(ctx, { service, runner, log, handlerFor: ctx.svnwtHandlerFor });
-  } catch (e) { log(`chat sessions: ${e.message}`); }
 
   return { runner, runBackground };
 }

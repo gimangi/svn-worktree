@@ -281,11 +281,6 @@
         "icon": "$(comment)"
       },
       {
-        "command": "svnwt.agent.enableChatSessions",
-        "title": "Chat 세션 목록에 작업 표시 (실험)",
-        "category": "SVN Worktree"
-      },
-      {
         "command": "svnwt.locks",
         "title": "잠금 상태 확인/해제",
         "category": "SVN Worktree"
@@ -462,11 +457,6 @@
           "command": "svnwt.exportVisualStudio",
           "when": "view == svnwt.tasks",
           "group": "z@3"
-        },
-        {
-          "command": "svnwt.agent.enableChatSessions",
-          "when": "view == svnwt.tasks",
-          "group": "z@4"
         },
         {
           "command": "svnwt.locks",
@@ -927,11 +917,6 @@
           "default": "crlf",
           "description": "에이전트가 새로 만드는 파일의 줄바꿈 (기존 파일은 원래 형식 유지)"
         },
-        "svnwt.agent.chatSessions": {
-          "type": "boolean",
-          "default": false,
-          "description": "(실험) VS Code Chat 세션 목록에 svnwt 작업을 표시. VS Code 제안 API 가 필요해 \"SVN Worktree: Chat 세션 목록에 작업 표시 (실험)\" 명령으로 켭니다."
-        },
         "svnwt.reviewAskTarget": {
           "type": "string",
           "enum": [
@@ -1019,14 +1004,6 @@
         ]
       }
     ],
-    "chatSessions": [
-      {
-        "type": "svnwt-session",
-        "name": "svnwt",
-        "displayName": "SVN Worktree 작업",
-        "description": "svnwt 작업별 에이전트 세션"
-      }
-    ],
     "keybindings": [
       {
         "command": "svnwt.renameTask",
@@ -1065,9 +1042,6 @@
       }
     ]
   },
-  "enabledApiProposals": [
-    "chatSessionsProvider"
-  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/gimangi/svn-worktree"

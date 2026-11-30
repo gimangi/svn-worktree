@@ -242,7 +242,7 @@ async function setup() {
     'workbench.startupEditor': 'none', 'security.workspace.trust.enabled': false, 'telemetry.telemetryLevel': 'off',
     'update.mode': 'none', 'extensions.autoCheckUpdates': false, 'workbench.tips.enabled': false, 'window.restoreWindows': 'none',
     'workbench.colorTheme': 'Default Dark Modern', 'window.titleBarStyle': 'custom', 'chat.commandCenter.enabled': false,
-    'workbench.secondarySideBar.defaultVisibility': 'hidden', 'files.hotExit': 'off', 'window.dialogStyle': 'custom', 'svnwt.agent.chatSessions': true, 'svnwt.svnWatch': false,
+    'workbench.secondarySideBar.defaultVisibility': 'hidden', 'files.hotExit': 'off', 'window.dialogStyle': 'custom', 'svnwt.svnWatch': false,
     'extensions.ignoreRecommendations': true, 'git.openRepositoryInParentFolders': 'never',
   }, null, 2));
   return { demo, wc: path.join(demo, 'wc'), svc, report };

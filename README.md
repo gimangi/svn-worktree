@@ -83,7 +83,6 @@ Git/SVN이 없으면 확장이 설치 안내를 띄웁니다. 다른 위치에 �
 - **인코딩**: CP949·UTF-8(BOM)·CRLF 를 파일별로 보존합니다.
 - **모델**: 채팅은 채팅 창에서 고른 모델, 백그라운드는 `svnwt.agent.model` (비우면 자동).
 - **커스텀 에이전트**: Chat 의 에이전트 선택에서 *SVN Task* (작업 진행) / *SVN Review* (리뷰만) 를 쓸 수도 있습니다 (Copilot 기본 에이전트 + svnwt MCP 도구).
-- **Chat 세션 목록 (실험)**: 명령 *SVN Worktree: Chat 세션 목록에 작업 표시 (실험)* → VS Code 재시작. VS Code 제안 API 를 쓰므로 버전에 따라 동작하지 않을 수 있습니다.
 
 ## Copilot이 쓰는 MCP 도구
 

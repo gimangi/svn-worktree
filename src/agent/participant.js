@@ -38,8 +38,7 @@ function threadTask(service, context) {
  */
 function createHandler(deps) {
   const { service, runner } = deps;
-  /** forcedTaskId: requests coming from a chat session that belongs to one task (stage 3) */
-  return async (request, context, stream, token, forcedTaskId) => {
+  return async (request, context, stream, token) => {
     const cmd = request.command;
     if (cmd === 'tasks') {
       const tasks = service.listTasks();
@@ -57,8 +56,6 @@ function createHandler(deps) {
       task = service.listTasks().find((t) => String(t.no) === m[1]);
       if (!task) { stream.markdown(`작업 #${m[1]} 을 찾을 수 없습니다.`); return {}; }
       prompt = m[2] || '이어서 진행해줘.';
-    } else if (forcedTaskId) {
-      task = service.resolveTask(forcedTaskId).task;
     } else if (cmd !== 'new') {
       task = threadTask(service, context);
     }
@@ -104,8 +101,6 @@ function registerParticipant(ctx, deps) {
   if (!vscode.chat || typeof vscode.chat.createChatParticipant !== 'function') return null;
   const handler = createHandler(deps);
   const p = vscode.chat.createChatParticipant('svnwt.agent', (req, c, s, t) => handler(req, c, s, t));
-  ctx.svnwtParticipant = p;
-  ctx.svnwtHandlerFor = (taskId) => (req, c, s, t) => handler(req, c, s, t, taskId);
   p.iconPath = vscode.Uri.joinPath(ctx.extensionUri, 'media', 'icon.png');
   p.followupProvider = {
     provideFollowups(result) {

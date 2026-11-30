@@ -1649,36 +1649,6 @@ function registerAgentCommands(ctx) {
     const r = service.releaseLock(pick.l.lockDir, { force });
     vscode.window.showInformationMessage(r.released ? '잠금을 해제했습니다.' : r.reason);
   }));
-
-  ctx.subscriptions.push(vscode.commands.registerCommand('svnwt.agent.enableChatSessions', async () => {
-    const argv = path.join(os.homedir(), '.vscode', 'argv.json');
-    const id = ctx.extension.id;
-    const ok = await vscode.window.showWarningMessage('Chat 세션 목록에 svnwt 작업을 표시합니다 (실험 기능).', {
-      modal: true,
-      detail: `VS Code 제안 API(chatSessionsProvider)를 이 확장에 허용하도록 ${argv} 에 "enable-proposed-api": ["${id}"] 를 추가하고, 설정 svnwt.agent.chatSessions 를 켭니다. 기존 파일은 argv.json.svnwt-backup 으로 보관합니다. 적용하려면 VS Code 를 완전히 종료 후 다시 시작해야 합니다. VS Code 버전에 따라 동작하지 않을 수 있습니다.`,
-    }, '켜기');
-    if (ok !== '켜기') return;
-    let text = fs.existsSync(argv) ? fs.readFileSync(argv, 'utf8') : '{\n}\n';
-    if (fs.existsSync(argv)) fs.copyFileSync(argv, argv + '.svnwt-backup');
-    if (!text.includes(`"${id}"`)) {
-      const m = /"enable-proposed-api"\s*:\s*\[/.exec(text);
-      if (m) {
-        const at = m.index + m[0].length;
-        const empty = /^\s*\]/.test(text.slice(at));
-        text = text.slice(0, at) + `"${id}"` + (empty ? '' : ', ') + text.slice(at);
-      } else {
-        const end = text.lastIndexOf('}');
-        if (end < 0) throw new Error(`${argv} 형식을 알 수 없습니다.`);
-        const body = text.slice(0, end).replace(/\s+$/, '');
-        const needsComma = /[^{,\s]$/.test(body.replace(/\/\/[^\n]*$/gm, '').replace(/\s+$/, ''));
-        text = `${body}${needsComma ? ',' : ''}\n\t"enable-proposed-api": ["${id}"]\n}\n`;
-      }
-      fs.mkdirSync(path.dirname(argv), { recursive: true });
-      fs.writeFileSync(argv, text, 'utf8');
-    }
-    await vscode.workspace.getConfiguration('svnwt').update('agent.chatSessions', true, vscode.ConfigurationTarget.Global);
-    vscode.window.showInformationMessage('적용하려면 VS Code 를 모두 닫고 다시 실행하세요.', '파일 열기').then((a) => { if (a) vscode.window.showTextDocument(vscode.Uri.file(argv)); });
-  }));
 }
 
 // ------------------------------------------------------------------ MCP
