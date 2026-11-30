@@ -43,7 +43,7 @@ the same way an agent works on a git branch/worktree and opens a pull request.
    at commit time the human presses "커밋 준비", which puts only this task on the working copy. Tell the user
    the task is ready for review.
 8. NEVER run \`svn commit\`, \`svn revert\`, \`svn update\` or \`svn switch\` yourself. The human reviews the change
-   in the "SVN Worktree" view (PR-like review) and commits there ("커밋 준비" / "SVN 커밋…"), which makes
+   in the "SVN Worktree" view (PR-like review) and commits there ("커밋 준비"), which makes
    sure only this task's changes are committed. Tell the user the task is ready and where to commit it.
 9. If the SVN base moved (other commits), call \`svnwt_task_sync\` to rebase the task on the latest SVN state;
    resolve conflicts inside the worktree, then \`svnwt_task_sync\` with cont=true.

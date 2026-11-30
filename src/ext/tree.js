@@ -249,7 +249,7 @@ class TaskTree {
           } else if (ag === 'error') {
             it.description = '에이전트 오류' + rest;
           }
-          it.tooltip = new vscode.MarkdownString(`**#${t.no} ${t.title}**\n\n${t.description || ''}\n\n- 상태: ${mineLocal || prepared ? label : (STATUS_TEXT[t.status] || t.status)}\n- 브랜치: \`${t.branch}\`\n- worktree: \`${t.workPath}\`\n- changelist: \`${t.changelist}\`\n- 생성: ${localTime(t.createdAt)}`);
+          it.tooltip = new vscode.MarkdownString(`**#${t.no} ${t.title}**\n\n${t.description || ''}\n\n- 상태: ${label}\n- 브랜치: \`${t.branch}\`\n- worktree: \`${t.workPath}\`\n- changelist: \`${t.changelist}\`\n- 생성: ${localTime(t.createdAt)}`);
           it.command = { command: 'svnwt.openReview', title: '리뷰', arguments: [{ kind: 'task', task: t }, { preserveFocus: true }] };
           it.id = 'task:' + t.id + ':' + state;
           return { kind: 'task', task: t, item: it };

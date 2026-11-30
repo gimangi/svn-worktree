@@ -23,7 +23,7 @@ You turn each user request into one svnwt task and finish it like a pull request
 3. Work ONLY inside the task \`workPath\`. Explore and edit there. Never touch the SVN working copy. Build, test or review only when the user asks for it.
 4. \`svnwt_task_commit\` after each logical step.
 5. When done: \`svnwt_task_changelist\` (dryRun first).
-6. Report: what changed and the changelist name. The user commits from the SVN Worktree panel ("커밋 준비" / "SVN 커밋…").
+6. Report: what changed and the changelist name. The user commits from the SVN Worktree panel ("커밋 준비").
 
 ${AGENT_INSTRUCTIONS}`;
 

@@ -7,6 +7,7 @@ const { spawnSync } = require('child_process');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const REPO = path.resolve(__dirname, '..', '..');
+const PORT = Number(process.env.SVNWT_UI_PORT) || 9333; // as in run.js
 
 function assert(cond, msg) { if (!cond) throw new Error(msg); }
 
@@ -220,7 +221,7 @@ async function scenarios(d, ctx) {
   });
   const settingsFile = path.join(path.dirname(ctx.demo), 'ud', 'User', 'settings.json');
   const readSettings = () => { try { return JSON.parse(require('fs').readFileSync(settingsFile, 'utf8')); } catch (_) { return {}; } };
-  const pages = async () => (await (await fetch('http://127.0.0.1:9333/json/list')).json()).filter((t) => t.type === 'page').map((t) => t.title || t.url);
+  const pages = async () => (await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json()).filter((t) => t.type === 'page').map((t) => t.title || t.url);
   await step({ scenario: S2, action: 'diff 제목줄 "새 창으로 분리" → 리뷰 화면에서 다른 파일 클릭', expect: 'diff 가 별도 창으로 옮겨지고 다음 diff 도 그 창에 열림. 방식이 설정에 저장됨' }, async () => {
     await clickTitleButton('/새 창으로 분리/');
     let p = [];
@@ -240,7 +241,7 @@ async function scenarios(d, ctx) {
   });
   await step({ scenario: S2, action: '분리한 diff 창에서 Alt+Shift+← → Alt+Shift+→ → Alt+←', expect: '새 창에서도 svnwt 단축키: 이전 파일, 다음 파일, 이전 변경 (VS Code 기본 동작이 아님)' }, async () => {
     // the separate window is its own page: attach to it and send the keys there
-    const list = await (await fetch('http://127.0.0.1:9333/json/list')).json();
+    const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
     const win = list.find((x) => x.type === 'page' && /mathutil\.h/.test(x.title));
     assert(win, 'diff window: ' + list.map((x) => x.title).join(' | '));
     const { sessionId } = await d.cdp.send('Target.attachToTarget', { targetId: win.id, flatten: true });
@@ -251,7 +252,7 @@ async function scenarios(d, ctx) {
       await d.cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...base }, sessionId);
       await d.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base }, sessionId);
     };
-    const title = async () => (await (await fetch('http://127.0.0.1:9333/json/list')).json()).find((x) => x.id === win.id).title;
+    const title = async () => (await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json()).find((x) => x.id === win.id).title;
     const waitTitle = async (re) => { let t = ''; for (let i = 0; i < 30 && !re.test(t); i++) { await sleep(300); t = await title(); } return t; };
     // a real click into the editor of a focused window (with only textarea.focus() VS Code's own state differs:
     // the main window's group stays the active one and the shortcuts fell through to VS Code)

@@ -3528,7 +3528,7 @@ class Service {
       targetsFile,
       // Explicit targets (not --changelist) so that newly added parent directories are committed too.
       shared,
-      note2: shared.length ? `다른 작업과 같이 고친 파일 ${shared.length}개가 있습니다. 이 작업의 변경만 커밋하려면 SVN Worktree 화면의 "SVN 커밋…"(TortoiseSVN 또는 VS Code 에서 커밋)을 사용하세요. 아래 명령은 파일 전체를 커밋합니다.` : undefined,
+      note2: shared.length ? `다른 작업과 같이 고친 파일 ${shared.length}개가 있습니다. 이 작업의 변경만 커밋하려면 SVN Worktree 화면의 "커밋 준비" 를 사용하세요 (이 작업 파일만 남긴 뒤 TortoiseSVN 으로 커밋). 아래 명령은 파일 전체를 커밋합니다.` : undefined,
       cli: dirs.length || shared.length
         ? `svn commit --depth empty --encoding UTF-8 -F "${msgFile}" --targets "${targetsFile}"`
         : `svn commit --changelist ${task.changelist} --encoding UTF-8 -F "${msgFile}" "${scope.svnPath}"`,
