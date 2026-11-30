@@ -17,6 +17,11 @@ const { createLocalApply } = require('./localApply');
 const { createCappedOutput } = require('./output');
 const { createMemoryGuard } = require('./memoryGuard');
 const unsaved = require('./unsaved');
+const { createNotify, createTaskStates } = require('./notify');
+const { shortStep, shortCommand } = require('./steps');
+
+const { unlessStale } = createNotify(vscode);
+let taskState = null; // why a late answer no longer applies (src/ext/notify.js), set in activate
 
 let service;
 let svnWatch = null;
@@ -80,6 +85,21 @@ async function pickScope(arg) {
 function refreshAll() {
   if (tree) tree.refresh();
   ReviewPanel.refreshAll();
+  syncWelcome();
+}
+
+/**
+ * The tree's welcome text ("폴더를 scope로 등록") is shown on the context key svnwt.noScope, which only this code
+ * sets. An empty tree alone showed it too: while the extension was still starting (a window start, the extension
+ * host restarting when the window becomes a workspace) it looked as if every scope and task was gone.
+ */
+let noScope = null;
+function syncWelcome() {
+  let none = false;
+  try { none = !service.listScopes().length; } catch (_) { /* unreadable: not "no scope" */ }
+  if (none === noScope) return;
+  noScope = none;
+  vscode.commands.executeCommand('setContext', 'svnwt.noScope', none);
 }
 
 async function withProgress(title, fn) {
@@ -93,7 +113,7 @@ async function withCancel(title, fn) {
 
 /**
  * Progress notification that shows the current step and, when one runs over 2 s, the svn/git command it waits on
- * ("svn status … 12초째"). Steps come from service._step; commands from proc.inFlight.
+ * ("svn status 12초째"). Steps come from service._step; commands from proc.inFlight.
  */
 function withSteps(title, cancellable, fn) {
   return vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title, cancellable }, (progress, ct) => {
@@ -101,10 +121,11 @@ function withSteps(title, cancellable, fn) {
     const t0 = Date.now();
     let step = '';
     const prev = service.onProgress;
-    service.onProgress = (m) => { step = String(m).replace(/^\[[^\]]+\]\s*/, '').replace(/\s*\(\+[\d.]+s\)$/, ''); show(); };
+    // the step's name only (src/ext/steps.js): counts, file lists and folders are in the output panel
+    service.onProgress = (m) => { step = shortStep(m) || step; show(); };
     const show = () => {
       const slow = proc.inFlight().sort((a, b) => b.ms - a.ms)[0];
-      const cmd = slow && slow.ms > 2000 ? ` — ${slow.line.length > 70 ? `${slow.line.slice(0, 70)}…` : slow.line} ${Math.round(slow.ms / 1000)}초째` : '';
+      const cmd = slow && slow.ms > 2000 ? ` — ${shortCommand(slow.line)} ${Math.round(slow.ms / 1000)}초째` : '';
       progress.report({ message: `${Math.round((Date.now() - t0) / 1000)}초 · ${step || '시작'}${cmd}` });
     };
     const tick = setInterval(show, 1000);
@@ -128,6 +149,81 @@ function addToWorkspace(task) {
   if (workspaceHas(task.workPath) >= 0) return false;
   const n = (vscode.workspace.workspaceFolders || []).length;
   return vscode.workspace.updateWorkspaceFolders(n, 0, { uri: vscode.Uri.file(task.workPath), name: `[svnwt] #${task.no} ${task.title}` });
+}
+
+/**
+ * Adding a folder to a window that has a single folder (or none) open turns the window into an "Untitled (Workspace)"
+ * and VS Code restarts the extension host for it: whatever this code was about to do next (open the review, ask
+ * "Copilot으로 진행", start the agent) never happens, and notifications already shown lose their buttons.
+ * A window that already is a workspace (workspaceFile set) just gets the folder.
+ */
+const RESUME_KEY = 'svnwt.resumeAfterRestart';
+const RESUME_MAX_MS = 2 * 60 * 1000;
+const addRestartsHost = () => !vscode.workspace.workspaceFile;
+
+/**
+ * Add the task's worktree folder. `then` says what follows ({ kind: 'created' | 'agent' | 'chat', prompt?, ... });
+ * when the extension host restarts, the new one finds it and carries on (resumeAfterRestart).
+ * @returns {Promise<boolean>} added (when this returns at all: not when the host restarts)
+ */
+async function addToWorkspaceThen(task, then) {
+  if (workspaceHas(task.workPath) >= 0) return true;
+  if (!then || !extCtx || !addRestartsHost()) return !!addToWorkspace(task);
+  const rec = Object.assign({ task: task.id, workPath: task.workPath, at: Date.now() }, then);
+  const fresh = () => extCtx.globalState.get(RESUME_KEY, []).filter((r) => Date.now() - r.at < RESUME_MAX_MS);
+  await extCtx.globalState.update(RESUME_KEY, [...fresh(), rec]);
+  const forget = () => extCtx.globalState.update(RESUME_KEY, fresh().filter((r) => !(r.task === rec.task && r.at === rec.at)));
+  if (!addToWorkspace(task)) { await forget(); return false; }
+  // The host that restarts never sees the folder arrive (it is stopped first). Seeing it: no restart, go on here.
+  const here = await new Promise((r) => {
+    const d = vscode.workspace.onDidChangeWorkspaceFolders(() => { d.dispose(); r(true); });
+    setTimeout(() => { d.dispose(); r(workspaceHas(task.workPath) >= 0); }, 15000);
+  });
+  await forget();
+  return here;
+}
+
+/** "작업 #N 을 만들었습니다" with what to do next (also shown again after the restart above). */
+function offerCreated(t, { added, title, description }) {
+  const actions = ['Copilot으로 진행', ...(added ? [] : ['작업 영역에 추가']), '새 창에서 열기'];
+  unlessStale(vscode.window.showInformationMessage(
+    `작업 #${t.no} "${t.title}"을(를) 만들었습니다.${added ? ' worktree 를 작업 영역에 추가했습니다.' : ''}`, ...actions), () => taskState.open(t)).then(async (a) => {
+    if (a === '작업 영역에 추가') addToWorkspace(t);
+    if (a === '새 창에서 열기') vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(t.workPath), { forceNewWindow: true });
+    if (a === 'Copilot으로 진행') {
+      // the chat needs the folder; in a single-folder window that restarts the host, and the request follows then
+      const q = `svnwt 작업 ${t.id} (worktree: ${t.workPath}) 를 진행해줘. 목표: ${title || t.title}${description ? ' — ' + description : ''}`;
+      if (!added && !(await addToWorkspaceThen(t, { kind: 'copilot', query: q }))) return;
+      await openChat(q);
+    }
+  }, (e) => log(`새 작업 알림: ${e.message}`));
+}
+
+/** After a restart caused by addToWorkspaceThen: do what was about to follow. */
+async function resumeAfterRestart(ctx, agentReady) {
+  const all = ctx.globalState.get(RESUME_KEY, []);
+  if (!all.length) return;
+  const live = all.filter((r) => Date.now() - r.at < RESUME_MAX_MS);
+  const mine = live.filter((r) => workspaceHas(r.workPath) >= 0); // this is the window the folder was added to
+  await ctx.globalState.update(RESUME_KEY, live.filter((r) => !mine.includes(r)));
+  for (const r of mine) {
+    let t;
+    try { t = service.resolveTask(r.task).task; } catch (_) { continue; }
+    log(`#${t.no}: 창이 작업 영역으로 바뀌어 확장이 다시 시작됨 → 이어서 진행 (${r.kind})`);
+    try {
+      ReviewPanel.show(ctxApi, t.id, { preserveFocus: r.kind !== 'agent' });
+      if (r.kind === 'created') offerCreated(t, { added: true, title: r.title, description: r.description });
+      else if (r.kind === 'copilot') await openChat(r.query);
+      else if (r.kind === 'agent') { const a = await agentReady; if (a) await a.runBackground(t.id, r.prompt); }
+      else if (r.kind === 'chat') {
+        // the chat request was cut off by the restart: it cannot be continued from here, only asked again
+        const a = await unlessStale(vscode.window.showInformationMessage(
+          `작업 #${t.no} 을(를) 만들면서 창이 작업 영역으로 바뀌어 채팅 요청이 중단됐습니다. 같은 요청으로 이어서 진행할까요?`, '채팅에서 이어가기', '백그라운드로 진행'), () => taskState.open(t));
+        if (a === '채팅에서 이어가기') await vscode.commands.executeCommand('workbench.action.chat.open', { query: `@svnwt /continue ${t.no} ${r.prompt}` });
+        if (a === '백그라운드로 진행') { const ag = await agentReady; if (ag) await ag.runBackground(t.id, r.prompt); }
+      }
+    } catch (e) { log(`이어서 진행 실패 #${t.no}: ${e.message}`); }
+  }
 }
 
 async function removeFromWorkspace(task) {
@@ -189,11 +285,11 @@ async function autoAddWorktrees(ctx) {
     const related = folders.some((f) => isInside(f, scope.svnPath) || isInside(scope.svnPath, f) || isInside(f, scope.worktreeRoot));
     if (!related || workspaceHas(t.workPath) >= 0) continue;
     if (mode === 'ask') {
-      const a = await vscode.window.showInformationMessage(`새 작업 #${t.no} "${t.title}" 의 worktree를 작업 영역에 추가할까요?`, '추가', '건너뛰기');
+      const a = await unlessStale(vscode.window.showInformationMessage(`새 작업 #${t.no} "${t.title}" 의 worktree를 작업 영역에 추가할까요?`, '추가', '건너뛰기'), (x) => (x === '추가' ? taskState.open(t) : null));
       if (a !== '추가') continue;
     }
-    if (addToWorkspace(t)) await nextFolderChange();
     log(`worktree 추가: ${t.workPath}`);
+    if (addToWorkspace(t)) await nextFolderChange();
   }
   await ctx.workspaceState.update('svnwt.seenTasks', [...seen].slice(-500));
 }
@@ -246,16 +342,20 @@ async function showOptions(taskId) {
 
 let extCtx = null;
 /**
- * In a narrow editor VS Code merges the two sides into one column (diffEditor.useInlineViewWhenSpaceIsLimited).
- * Asked once, on the first task diff: keep the two sides always. It is the user's own editor setting, so it is
- * only changed on their yes.
+ * In a narrow editor VS Code merges the two sides into one column (diffEditor.useInlineViewWhenSpaceIsLimited,
+ * at or below diffEditor.renderSideBySideInlineBreakpoint pixels). Asked once, and only when a task diff really
+ * was that narrow: keep the two sides always. It is the user's own editor setting, so it is only changed on
+ * their yes. `width`: pixels of the editor the diff opened in (the review panel reports its own width, the diff
+ * replaces it in the same group); unknown (opened from the tree, a separate window) = not asked.
  */
-async function offerSideBySide() {
+async function offerSideBySide(width) {
   try {
     if (!extCtx || extCtx.globalState.get('diffSideBySideAsked')) return;
     const cfg = vscode.workspace.getConfiguration('diffEditor');
+    if (cfg.get('useInlineViewWhenSpaceIsLimited') === false || cfg.get('renderSideBySide') === false) return;
+    const limit = Number(cfg.get('renderSideBySideInlineBreakpoint')) || 900;
+    if (!(width > 0) || width > limit) return;
     await extCtx.globalState.update('diffSideBySideAsked', true);
-    if (cfg.get('useInlineViewWhenSpaceIsLimited') === false) return;
     const a = await vscode.window.showInformationMessage('편집기 칸이 좁으면 VS Code 가 diff 를 한 줄로 합쳐 보여 줍니다. 좁아도 항상 좌우로 볼까요? (VS Code 설정 diffEditor.useInlineViewWhenSpaceIsLimited 를 끕니다)', '항상 좌우로', '그대로');
     if (a === '항상 좌우로') await cfg.update('useInlineViewWhenSpaceIsLimited', false, vscode.ConfigurationTarget.Global);
   } catch (_) { /* optional */ }
@@ -380,7 +480,40 @@ function updateDiffNavContext() {
   const inp = tab && tab.input;
   // any task diff tab counts, not only the last one opened (an older tab, a tab restored after a reload)
   const on = !!((diffNav && inp instanceof vscode.TabInputTextDiff && inp.modified.toString() === diffNav.right) || taskDiffOf(tab));
-  vscode.commands.executeCommand('setContext', 'svnwt.diffNav', on);}
+  vscode.commands.executeCommand('setContext', 'svnwt.diffNav', on);
+  vscode.commands.executeCommand('setContext', 'svnwt.changesNav', !on && !!changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab));
+}
+// multi-file diff tabs opened by openChanges / openCommit: tab label -> task id (Esc goes back to that task's review)
+const changesTabs = new Map();
+/** The task of a multi-file diff tab of ours ("#no title — 변경 사항 (n)", "#no sha subject (n)"), else null. */
+function changesTaskOf(tab) {
+  if (!tab || tab.input instanceof vscode.TabInputTextDiff || tab.input instanceof vscode.TabInputText || tab.input instanceof vscode.TabInputWebview) return null;
+  const label = String(tab.label || '');
+  // VS Code appends the number of files to the label once the diff is loaded ("… (3 files)", in the display language)
+  for (const [k, id] of changesTabs) if (label === k || label.startsWith(k + ' ')) return id;
+  // a tab restored after a reload: by its task number
+  const m = /^#(\d+) .*\(\d+\)/.exec(label);
+  if (!m) return null;
+  try {
+    const hit = service.listTasks({ includeArchived: true }).filter((t) => String(t.no) === m[1]);
+    return hit.length === 1 ? hit[0].id : null;
+  } catch (_) { return null; }
+}
+/**
+ * One row of the multi-file diff: [the file, original, modified]. The original gets the path of the modified one
+ * (GitFs.uriBeside), an added / deleted file has no original / modified: the editor then shows one name per file with
+ * A / D, instead of two full paths and "R" on every file.
+ */
+function changesRow(scope, f, leftRev, right) {
+  return [right, f.status === 'A' ? undefined : GitFs.uriBeside(scope.id, leftRev, f.from || f.path, right), f.status === 'D' ? undefined : right];
+}
+async function showChanges(taskId, label, resources) {
+  changesTabs.set(label, taskId);
+  if (changesTabs.size > 200) changesTabs.delete(changesTabs.keys().next().value);
+  await focusReviewOf(taskId); // vscode.changes opens in the active group: the review's
+  await vscode.commands.executeCommand('vscode.changes', label, resources);
+  updateDiffNavContext();
+}
 /** Make diffNav the diff of the active tab (the user may have switched to another diff tab). */
 async function syncDiffNav() {
   const k = taskDiffOf(activeTab());
@@ -417,7 +550,8 @@ async function openFileDiff(taskId, f, opts = {}) {
   if (right.scheme === 'file') unsaved.warnStale({ uri: right }, { force: true });
   if (detach) await moveDiffToNewWindow();
   updateDiffNavContext();
-  offerSideBySide();
+  const place = diffPlacement();
+  offerSideBySide(detach || own ? 0 : place === 'beside' ? (opts.width || 0) / 2 : opts.width);
   offerNavKeys();
 }
 
@@ -431,6 +565,8 @@ async function moveDiffToNewWindow() {
 
 /** 이전/다음 파일. edge: put the cursor on that file's 'first' / 'last' change (change walking across files). */
 async function stepDiff(delta, edge) {
+  // in a multi-file diff every file is on the page: never jump from it to the single diff that was open before
+  if (changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab)) return;
   await syncDiffNav();
   if (!diffNav || !diffNav.files.length) return;
   const n = diffNav.files.length;
@@ -497,12 +633,9 @@ async function openChanges(taskId) {
   const { scope, task } = service.resolveTask(taskId);
   const info = await service.taskInfo(task.id, { checkSvn: false });
   if (!info.files.length) { vscode.window.showInformationMessage('커밋된 변경 사항이 없습니다.'); return; }
-  const resources = info.files.map((f) => {
-    const { left, right } = diffUris(scope, task, info.base, f, info.tip);
-    return [task.status === 'archived' ? GitFs.uri(scope.id, info.tip, f.path) : vscode.Uri.file(path.join(task.workPath, ...f.path.split('/'))), left, right];
-  });
-  await focusReviewOf(task.id); // vscode.changes opens in the active group: the review's
-  await vscode.commands.executeCommand('vscode.changes', `#${task.no} ${task.title} — 변경 사항 (${info.files.length})`, resources);
+  const resources = info.files.map((f) => changesRow(scope, f, info.base,
+    task.status === 'archived' ? GitFs.uriNamed(scope.id, info.tip, f.path) : vscode.Uri.file(path.join(task.workPath, ...f.path.split('/')))));
+  await showChanges(task.id, `#${task.no} ${task.title} — 변경 사항 (${info.files.length})`, resources);
 }
 
 /** One git commit of a task as a multi-file diff (its parent ↔ the commit). */
@@ -510,13 +643,8 @@ async function openCommit(taskId, sha) {
   const { scope, task } = service.resolveTask(taskId);
   const c = await service.commitFiles(task.id, sha);
   if (!c.files.length) { vscode.window.showInformationMessage(`${c.sha.slice(0, 8)}: 바뀐 파일이 없습니다.`); return; }
-  const resources = c.files.map((f) => {
-    const left = f.status === 'A' ? GitFs.uri(scope.id, 'empty', f.path) : GitFs.uri(scope.id, c.parent, f.from || f.path);
-    const right = f.status === 'D' ? GitFs.uri(scope.id, 'empty', f.path) : GitFs.uri(scope.id, c.sha, f.path);
-    return [GitFs.uri(scope.id, c.sha, f.path), left, right];
-  });
-  await focusReviewOf(task.id);
-  await vscode.commands.executeCommand('vscode.changes', `#${task.no} ${c.sha.slice(0, 8)} ${c.subject} (${c.files.length})`, resources);
+  const resources = c.files.map((f) => changesRow(scope, f, c.parent, GitFs.uriNamed(scope.id, c.sha, f.path)));
+  await showChanges(task.id, `#${task.no} ${c.sha.slice(0, 8)} ${c.subject} (${c.files.length})`, resources);
 }
 
 // ------------------------------------------------------------------ ask about a selection (review → agent)
@@ -535,9 +663,8 @@ async function taskOfEditor(editor) {
     return null;
   }
   if (uri.scheme === SCHEME) {
-    const parts = uri.path.replace(/^\//, '').split('/');
-    const rel = parts.slice(2).join('/');
-    const cands = service.listTasks({ scope: parts[0] }).filter((t) => ['active', 'landed'].includes(t.status));
+    const { scopeId, rel } = GitFs.parse(uri);
+    const cands = service.listTasks({ scope: scopeId }).filter((t) => ['active', 'landed'].includes(t.status));
     const active = vscode.window.tabGroups.activeTabGroup.activeTab;
     const label = active && active.label ? String(active.label) : '';
     const byTitle = cands.find((t) => label.includes(`#${t.no})`) || label.includes(`#${t.no} `));
@@ -710,9 +837,9 @@ function registerCommands(ctx) {
       folder = pick[0].fsPath;
     }
     const link = await vscode.window.showQuickPick([
-      { label: '기본', description: 'scope 폴더만 worktree로 복제', v: false },
-      { label: '바깥 폴더 연결', description: '../common 같은 상대 경로 참조가 필요할 때: scope 밖 형제 폴더를 junction으로 연결', v: true },
-    ], { placeHolder: 'worktree 구성 방식' });
+      { label: '이 폴더만', description: '보통은 이것으로 충분합니다', detail: '작업마다 이 폴더의 복사본(worktree)을 만들어 그 안에서 고칩니다.', v: false },
+      { label: '이 폴더 + 옆 폴더 연결', description: '빌드가 이 폴더 밖을 참조할 때', detail: '예: ..\\common 을 include 하는 프로젝트. 옆 폴더들은 복사하지 않고 원본을 연결만 해서(junction) 빌드가 찾을 수 있게 합니다.', v: true },
+    ], { title: `scope 등록: ${path.basename(folder)}`, placeHolder: '작업 폴더(worktree)에 무엇을 넣을까요? (모르겠으면 "이 폴더만")' });
     if (!link) return;
     const res = await withProgress(`scope 등록 중: ${folder}`, () => service.initScope(folder, { linkOutside: link.v }));
     syncCopilotInstructions(ctx).then(() => tree && tree.refresh()).catch((e) => log(`지침 위치: ${e.message}`));
@@ -759,18 +886,12 @@ function registerCommands(ctx) {
     const seen = ctx.workspaceState.get('svnwt.seenTasks', []);
     await ctx.workspaceState.update('svnwt.seenTasks', [...seen, t.id]);
     refreshAll();
-    // same rule as tasks created by Copilot: follow svnwt.addWorktreeToWorkspace
+    // same rule as tasks created by Copilot: follow svnwt.addWorktreeToWorkspace. In a single-folder window adding
+    // the folder restarts the extension host: the review and the notification below then come from resumeAfterRestart
     const mode = vscode.workspace.getConfiguration('svnwt').get('addWorktreeToWorkspace');
-    const added = workspaceHas(t.workPath) >= 0 || (mode !== 'never' && addToWorkspace(t));
-    const actions = ['Copilot으로 진행', ...(added ? [] : ['작업 영역에 추가']), '새 창에서 열기'];
-    const a = await vscode.window.showInformationMessage(
-      `작업 #${t.no} "${t.title}"을(를) 만들었습니다.${added ? ' worktree 를 작업 영역에 추가했습니다.' : ''}`, ...actions);
-    if (a === '작업 영역에 추가') addToWorkspace(t);
-    if (a === '새 창에서 열기') vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(t.workPath), { forceNewWindow: true });
-    if (a === 'Copilot으로 진행') {
-      if (!added) addToWorkspace(t);
-      await openChat(`svnwt 작업 ${t.id} (worktree: ${t.workPath}) 를 진행해줘. 목표: ${title}${description ? ' — ' + description : ''}`);
-    }
+    const added = workspaceHas(t.workPath) >= 0 || (mode !== 'never' && await addToWorkspaceThen(t, { kind: 'created', title, description: description || '' }));
+    ReviewPanel.show(ctxApi, t.id, { preserveFocus: true });
+    offerCreated(t, { added, title, description });
   });
 
   reg('svnwt.openReview', async (arg, opts) => {
@@ -806,7 +927,11 @@ function registerCommands(ctx) {
   reg('svnwt.prevFile', () => stepDiff(-1));
   reg('svnwt.nextChange', () => stepChange(1));
   reg('svnwt.prevChange', () => stepChange(-1));
-  reg('svnwt.backToReview', async () => { if (await syncDiffNav()) ReviewPanel.show(ctxApi, diffNav.taskId, {}); });
+  reg('svnwt.backToReview', async () => {
+    const changes = changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab); // a multi-file diff of a task
+    if (changes) ReviewPanel.show(ctxApi, changes, {});
+    else if (await syncDiffNav()) ReviewPanel.show(ctxApi, diffNav.taskId, {});
+  });
   // Keyboard Shortcuts filtered to this extension: shows the keys as the user has them (bound ones first) and lets them change one
   reg('svnwt.showShortcuts', () => vscode.commands.executeCommand('workbench.action.openGlobalKeybindings', `@ext:${ctx.extension.id}`));
   // the choice is saved in the setting: the next diff opens the same way
@@ -971,9 +1096,27 @@ function registerCommands(ctx) {
     if (!pending.length) { vscode.window.showInformationMessage('준비된 커밋이 없습니다.'); return; }
     const id = taskIdOf(arg) || pending[0].task;
     const t = service.resolveTask(id).task;
+    // asked for a task that is not the prepared one (an old notification, a stale tree row): nothing to undo
+    if (!pending.some((m) => m.task === t.id)) { vscode.window.showInformationMessage(taskState.prepared(t) || `#${t.no} 은(는) 지금 커밋 준비된 상태가 아닙니다.`); return; }
     if (watching && watching.task === t.id) stopWatching();
     const res = await withSteps(`#${t.no} 커밋 준비를 되돌리는 중…`, false, () => service.endCommit(t.id));
     await afterCommit(t, res, '');
+  });
+
+  // The status bar item "#N 커밋 준비됨". A click used to cancel at once: one stray click put every set-aside change
+  // back into the working copy, under a TortoiseSVN commit dialog that may be open.
+  reg('svnwt.preparedMenu', async (arg) => {
+    const id = taskIdOf(arg);
+    const m = service.pendingCommits().find((x) => x.kind !== 'test' && (!id || x.task === id));
+    if (!m) { vscode.window.showInformationMessage('준비된 커밋이 없습니다.'); return; }
+    const t = service.resolveTask(m.task).task;
+    const p = await vscode.window.showQuickPick([
+      { label: '$(git-pull-request) 리뷰 열기', v: 'review' },
+      { label: '$(discard) 커밋 취소', description: '이 작업을 working copy 에서 빼고, 빼 둔 다른 변경을 되돌려 놓음', v: 'cancel' },
+    ], { title: `#${t.no} ${t.title} — 커밋 준비됨`, placeHolder: 'TortoiseSVN 커밋 창에서 커밋하면 알아서 정리합니다' });
+    if (!p) return;
+    if (p.v === 'review') await vscode.commands.executeCommand('svnwt.openReview', t.id);
+    else await vscode.commands.executeCommand('svnwt.cancelCommit', t.id);
   });
 
   reg('svnwt.discardLeftovers', async (arg) => {
@@ -1369,9 +1512,9 @@ function watchExternalCommit(t) {
   stopWatching();
   const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   item.text = `$(sync~spin) #${t.no} 커밋 준비됨`;
-  item.tooltip = `"${t.title}" — TortoiseSVN 커밋 창을 열어 커밋하세요. 이 작업의 파일만 체크돼 있습니다.\n클릭: 커밋 취소(되돌리기)`;
+  item.tooltip = `"${t.title}" — TortoiseSVN 커밋 창을 열어 커밋하세요. 이 작업의 파일만 체크돼 있습니다.\n클릭: 리뷰 열기 / 커밋 취소`;
   item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
-  item.command = { command: 'svnwt.cancelCommit', title: '커밋 취소', arguments: [t.id] };
+  item.command = { command: 'svnwt.preparedMenu', title: '커밋 준비됨', arguments: [t.id] };
   item.show();
   let busy = false;
   const timer = setInterval(async () => {
@@ -1385,7 +1528,7 @@ function watchExternalCommit(t) {
         if (staleNotified !== k) {
           staleNotified = k;
           refreshAll();
-          vscode.window.showWarningMessage(`#${t.no} 에 커밋 준비 후 새 git 커밋이 생겼습니다. working copy 에는 아직 이전 내용입니다.`, '커밋 준비 갱신')
+          unlessStale(vscode.window.showWarningMessage(`#${t.no} 에 커밋 준비 후 새 git 커밋이 생겼습니다. working copy 에는 아직 이전 내용입니다.`, '커밋 준비 갱신'), () => taskState.prepared(t))
             .then((a) => { if (a) vscode.commands.executeCommand('svnwt.refreshPrepare', t.id); });
         }
       }
@@ -1412,8 +1555,8 @@ async function offerUnblocked(t) {
   try { list = service.unblockedBy(t.id); } catch (_) { return; }
   if (!list.length) return;
   const names = list.map((x) => `#${x.no} "${x.title}"`).join(', ');
-  const a = await vscode.window.showInformationMessage(`#${t.no} 가 커밋되어 ${names} 를 이어서 진행할 수 있습니다 (rebase 후 changelist 만들기).`,
-    list.length === 1 ? `#${list[0].no} rebase 후 changelist 만들기` : '리뷰 열기');
+  const a = await unlessStale(vscode.window.showInformationMessage(`#${t.no} 가 커밋되어 ${names} 를 이어서 진행할 수 있습니다 (rebase 후 changelist 만들기).`,
+    list.length === 1 ? `#${list[0].no} rebase 후 changelist 만들기` : '리뷰 열기'), () => (list.length === 1 ? taskState.open(list[0]) : null));
   if (!a) return;
   if (list.length === 1) vscode.commands.executeCommand('svnwt.rebaseAndLand', list[0].id);
   else vscode.commands.executeCommand('svnwt.openReview', list[0].id);
@@ -1571,10 +1714,10 @@ async function prepareCommit(t, opts = {}) {
   if (!r.ok) return explainBlocked(t, r, opts);
   try { await vscode.env.clipboard.writeText(fs.readFileSync(r.messageFile, 'utf8').trim()); } catch (_) { /* no message file */ }
   watchExternalCommit(t);
-  vscode.window.showInformationMessage(
+  unlessStale(vscode.window.showInformationMessage(
     `#${t.no} 커밋 준비 완료. TortoiseSVN 커밋 창에는 이 작업 파일 ${r.files.length}개만 changelist "${t.changelist}" 로 묶여 있습니다. 커밋 메시지는 클립보드에 있습니다.` +
     (r.setAside ? ` 다른 로컬 변경 ${r.setAside}개는 커밋이 끝나면 돌아옵니다.` : ''),
-    '커밋 취소').then((a) => { if (a) vscode.commands.executeCommand('svnwt.cancelCommit', t.id); });
+    '커밋 취소'), () => taskState.prepared(t)).then((a) => { if (a) vscode.commands.executeCommand('svnwt.cancelCommit', t.id); });
   return undefined;
 }
 
@@ -1589,17 +1732,21 @@ async function afterCommit(t, res, output) {
     const m = /Committed revision (\d+)/i.exec(output || '') || /revision (\d+)/i.exec(output || '');
     const left = (res.leftovers || []).length;
     if (left) {
-      const a = await vscode.window.showInformationMessage(`#${t.no} "${t.title}" SVN 커밋 완료${m ? ` (r${m[1]})` : ''}. 커밋에서 빠진 변경 ${left}개가 changelist 에 남아 있습니다.`, '남은 변경 버리기', '나중에');
+      const a = await unlessStale(vscode.window.showInformationMessage(`#${t.no} "${t.title}" SVN 커밋 완료${m ? ` (r${m[1]})` : ''}. 커밋에서 빠진 변경 ${left}개가 changelist 에 남아 있습니다.`, '남은 변경 버리기', '나중에'),
+        (x) => (x === '남은 변경 버리기' ? taskState.committed(t) : null));
       if (a === '남은 변경 버리기') vscode.commands.executeCommand('svnwt.discardLeftovers', t.id);
       return;
     }
     // what else is still modified in the scope folder (set-aside edits put back, other changelists)
     const rest = await service.scopeChanges(service.resolveTask(t.id).scope.id).then((x) => x.changes.filter((c) => !c.locked && c.item !== 'unversioned').length).catch(() => 0);
-    const a = await vscode.window.showInformationMessage(
-      `#${t.no} "${t.title}" SVN 커밋 완료${m ? ` (r${m[1]})` : ''}.${rest ? ` scope 폴더에 다른 SVN 변경 ${rest}개가 남아 있습니다.` : ''} 작업을 보관할까요? (커밋 기록은 남습니다)`,
-      ...(rest ? ['남은 SVN 변경 정리…'] : []), '보관', '나중에');
+    // 보관 first: what else is modified in the scope folder is the user's other work (put back after the commit),
+    // not something this task left behind
+    const a = await unlessStale(vscode.window.showInformationMessage(
+      `#${t.no} "${t.title}" SVN 커밋 완료${m ? ` (r${m[1]})` : ''}. 작업을 보관할까요? (커밋 기록은 남습니다)${rest ? ` scope 폴더의 다른 로컬 변경 ${rest}개는 그대로 있습니다.` : ''}`,
+      '보관', ...(rest ? ['다른 로컬 변경 정리…'] : []), '나중에'),
+    (x) => (x === '보관' ? taskState.committed(t) : null));
     if (a === '보관') vscode.commands.executeCommand('svnwt.removeTask', t.id);
-    if (a === '남은 SVN 변경 정리…') vscode.commands.executeCommand('svnwt.discardScopeChanges', t.id);
+    if (a === '다른 로컬 변경 정리…') vscode.commands.executeCommand('svnwt.discardScopeChanges', t.id);
   } else if (output) {
     vscode.window.showErrorMessage(`#${t.no} SVN 커밋 실패 — 파일은 원래대로 되돌렸습니다.\n${output.slice(-600)}`);
   } else {
@@ -1931,6 +2078,18 @@ async function activate(ctx) {
   service = new Service();
   service.onLog = log;
   proc.setLogger(log);
+  taskState = createTaskStates(service);
+  syncWelcome();
+  // review tabs kept over a window reload (and the extension host restart of a window that becomes a workspace)
+  ctx.subscriptions.push(vscode.window.registerWebviewPanelSerializer('svnwt.review', {
+    async deserializeWebviewPanel(panel, state) {
+      const id = state && state.task;
+      let known = false;
+      try { known = !!(id && service.resolveTask(id)); } catch (_) { /* task gone */ }
+      if (!known) { panel.dispose(); return; }
+      ReviewPanel.revive(ctxApi, panel, id);
+    },
+  }));
 
   tree = new TaskTree(service);
   tree.instructionFiles = () => {
@@ -1955,7 +2114,7 @@ async function activate(ctx) {
   watchEvents(ctx);
   svnWatch = createSvnWatch({ vscode, service, refreshAll, log });
   if (!process.env.SVNWT_NO_SVN_WATCH) svnWatch.start(ctx);
-  localApply = createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch: watchExternalCommit, explainBlocked, openChat, saveUnsavedFor });
+  localApply = createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch: watchExternalCommit, explainBlocked, openChat, saveUnsavedFor, unlessStale, taskState });
   localApply.start(ctx);
   memoryGuard = createMemoryGuard({ vscode, log });
   if (!process.env.SVNWT_NO_MEMORY_GUARD) memoryGuard.start(ctx);
@@ -2007,7 +2166,7 @@ async function activate(ctx) {
   // svnwt agent: background runs, @svnwt chat participant, optional chat sessions list
   const agentReady = setupAgent(ctx, {
     service, log, refreshAll,
-    addToWorkspace: (t) => (workspaceHas(t.workPath) >= 0 ? false : addToWorkspace(t)),
+    addToWorkspace: (t, then) => addToWorkspaceThen(t, then),
     pickTask,
     pickScopeFor: async () => {
       const scopes = service.listScopes();
@@ -2017,6 +2176,7 @@ async function activate(ctx) {
     openReview: (id) => ReviewPanel.show(ctxApi, id),
   }).then((a) => { agent = a; return a; }, (e) => { log(`agent: ${e && e.stack}`); return null; });
   registerAgentCommands(ctx);
+  resumeAfterRestart(ctx, agentReady).catch((e) => log(`이어서 진행: ${e.message}`));
 
   log(`활성화됨 (MCP: ${path.join(ctx.extensionPath, 'src', 'mcp', 'server.js')})`);
   return { service, tree, mcpRegistered, agentReady };

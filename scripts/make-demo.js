@@ -42,14 +42,14 @@ const GUIDE = `# SVN Worktree 데모
 1. 활동 표시줄 **SVN Worktree** → 작업 #1 클릭 → PR 형태 리뷰 화면
    - *모든 변경 사항 보기* → 다중 diff
    - *Copilot 리뷰 요청* → Copilot이 리뷰 후 결과가 이 화면에 표시됨
-   - *SVN changelist 만들기* → \`wc\`에 반영되고 \`svnwt-1-main-mul\` changelist 생성 (\`svn status\`로 확인)
-   - *SVN 커밋…* → TortoiseSVN 커밋 창 또는 터미널 명령 (커밋은 직접)
+   - *로컬에 반영* → \`wc\`에 이 작업만 올리고 빌드 (다른 로컬 변경은 잠시 빼 둠)
+   - *커밋 준비* → \`svnwt-1-main-mul\` changelist 로 묶임 (\`svn status\`로 확인) → TortoiseSVN 커밋 창에서 커밋 (커밋은 직접)
 2. Copilot Chat을 **Agent 모드**로 열고 요청 (처음엔 svnwt 도구 승인 → *항상 허용*):
    - "report.cpp 에 mul 결과도 출력하도록 추가해줘"
    - 같은 대화나 새 대화에서 다른 요청: "mathutil 에 sub 함수를 추가해줘"
    → 요청마다 작업이 따로 생기고 worktree가 작업 영역에 추가되는지 확인
-3. 두 작업이 같은 파일을 건드리면 changelist 만들기에서 충돌로 멈추는지 확인
-   → 먼저 만든 작업을 SVN 커밋 → 나머지 작업에서 *최신 SVN 기준으로 rebase* → 다시 changelist
+3. 두 작업이 같은 줄을 고치면 뒤 작업의 커밋 준비가 "먼저 커밋할 작업" 을 알려 주는지 확인
+   → 먼저 만든 작업을 SVN 커밋 → 나머지 작업에서 *rebase 후 커밋 준비*
 
 처음부터 다시: \`scripts\\make-demo.cmd\` 를 다시 실행 (기존 폴더를 지웁니다).
 `;

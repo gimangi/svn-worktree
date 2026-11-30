@@ -71,7 +71,7 @@ function createHandler(deps) {
         return {};
       }
       task = await service.createTask(scope.id, { title: titleFrom(prompt), description: prompt });
-      await deps.afterCreate(task);
+      await deps.afterCreate(task, { kind: 'chat', prompt });
       stream.markdown(`**작업 #${task.no} ${task.title}** 을(를) 만들었습니다.\nworktree: \`${task.workPath}\`\n\n`);
     } else if (cmd === 'continue' || context.history.length === 0) {
       stream.markdown(`**작업 #${task.no} ${task.title}** 을(를) 이어서 진행합니다.\n\n`);

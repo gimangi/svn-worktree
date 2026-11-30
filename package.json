@@ -23,7 +23,9 @@
   "main": "./src/ext/extension.js",
   "icon": "media/icon.png",
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onWebviewPanel:svnwt.review",
+    "onFileSystem:svnwt-git"
   ],
   "contributes": {
     "mcpServerDefinitionProviders": [
@@ -53,6 +55,7 @@
     "viewsWelcome": [
       {
         "view": "svnwt.tasks",
+        "when": "svnwt.noScope",
         "contents": "SVN working copy 안의 폴더를 scope로 등록하면 작업(task)마다 별도 worktree에서 작업할 수 있습니다.\n[폴더를 scope로 등록](command:svnwt.initScope)\n[환경 점검 (Git / SVN)](command:svnwt.checkEnvironment)"
       }
     ],
@@ -174,7 +177,7 @@
       },
       {
         "command": "svnwt.rebaseAndLand",
-        "title": "최신 SVN 기준으로 rebase 후 changelist 만들기",
+        "title": "최신 SVN 기준으로 rebase 후 커밋 준비",
         "category": "SVN Worktree"
       },
       {
@@ -184,7 +187,7 @@
       },
       {
         "command": "svnwt.commitSvn",
-        "title": "SVN 커밋…",
+        "title": "커밋 준비",
         "category": "SVN Worktree",
         "icon": "$(repo-push)"
       },
@@ -196,7 +199,8 @@
       {
         "command": "svnwt.cancelCommit",
         "title": "커밋 준비 취소 (되돌리기)",
-        "category": "SVN Worktree"
+        "category": "SVN Worktree",
+        "icon": "$(discard)"
       },
       {
         "command": "svnwt.discardLeftovers",
@@ -267,6 +271,12 @@
         "title": "에이전트에게 지시…",
         "category": "SVN Worktree",
         "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "svnwt.agent.approve",
+        "title": "에이전트 명령 승인…",
+        "category": "SVN Worktree",
+        "icon": "$(check)"
       },
       {
         "command": "svnwt.agent.stop",
@@ -481,11 +491,6 @@
       ],
       "view/item/context": [
         {
-          "command": "svnwt.renameTask",
-          "when": "view == svnwt.tasks && viewItem =~ /^task[.]/",
-          "group": "8@1"
-        },
-        {
           "command": "svnwt.addRule",
           "when": "view == svnwt.tasks && viewItem == rules",
           "group": "inline@0"
@@ -521,26 +526,6 @@
           "group": "1@0"
         },
         {
-          "command": "svnwt.agent.stop",
-          "when": "view == svnwt.tasks && viewItem =~ /\\.running$/",
-          "group": "inline@0"
-        },
-        {
-          "command": "svnwt.agent.instruct",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed)$/",
-          "group": "0@1"
-        },
-        {
-          "command": "svnwt.agent.openChat",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed)/",
-          "group": "0@2"
-        },
-        {
-          "command": "svnwt.agent.stop",
-          "when": "view == svnwt.tasks && viewItem =~ /\\.running$/",
-          "group": "0@3"
-        },
-        {
           "command": "svnwt.createTask",
           "when": "view == svnwt.tasks && viewItem == scope",
           "group": "inline@1"
@@ -561,74 +546,9 @@
           "group": "9@1"
         },
         {
-          "command": "svnwt.land",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.active/",
-          "group": "inline@1"
-        },
-        {
-          "command": "svnwt.commitSvn",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.landed/",
-          "group": "inline@1"
-        },
-        {
-          "command": "svnwt.removeTask",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.committed/",
-          "group": "inline@1"
-        },
-        {
-          "command": "svnwt.openReview",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\./",
-          "group": "1@1"
-        },
-        {
-          "command": "svnwt.openChanges",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\./",
-          "group": "1@2"
-        },
-        {
-          "command": "svnwt.askCopilotReview",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed)/",
-          "group": "1@3"
-        },
-        {
-          "command": "svnwt.land",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed)/",
-          "group": "2@1"
-        },
-        {
-          "command": "svnwt.commitSvn",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.landed/",
-          "group": "2@2"
-        },
-        {
-          "command": "svnwt.unland",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.landed/",
-          "group": "2@4"
-        },
-        {
-          "command": "svnwt.discardLeftovers",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.committed\\.leftovers/",
-          "group": "2@5"
-        },
-        {
-          "command": "svnwt.openWorktree",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed|committed)/",
-          "group": "3@1"
-        },
-        {
-          "command": "svnwt.removeTask",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed|committed)/",
-          "group": "9@1"
-        },
-        {
           "command": "svnwt.discardScopeChanges",
           "when": "view == svnwt.tasks && viewItem == scope",
           "group": "1@4"
-        },
-        {
-          "command": "svnwt.discardScopeChanges",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.committed/",
-          "group": "2@6"
         },
         {
           "command": "svnwt.showArchived",
@@ -636,54 +556,9 @@
           "group": "inline@0"
         },
         {
-          "command": "svnwt.purgeTask",
-          "when": "view == svnwt.tasks && viewItem == task.archived",
-          "group": "9@1"
-        },
-        {
-          "command": "svnwt.applyLocal",
-          "when": "view == svnwt.tasks && viewItem =~ /^task.active/",
-          "group": "inline@0"
-        },
-        {
-          "command": "svnwt.applyLocal",
-          "when": "view == svnwt.tasks && viewItem =~ /^task.(active|landed)/",
-          "group": "2@0"
-        },
-        {
-          "command": "svnwt.commitSvn",
-          "when": "view == svnwt.tasks && viewItem =~ /^task.local/",
-          "group": "inline@1"
-        },
-        {
-          "command": "svnwt.endLocal",
-          "when": "view == svnwt.tasks && viewItem =~ /^task.local/",
-          "group": "inline@2"
-        },
-        {
-          "command": "svnwt.commitSvn",
-          "when": "view == svnwt.tasks && viewItem =~ /^task.local/",
-          "group": "2@1"
-        },
-        {
-          "command": "svnwt.rebuildLocal",
-          "when": "view == svnwt.tasks && viewItem =~ /^task.local/",
-          "group": "2@2"
-        },
-        {
-          "command": "svnwt.endLocal",
-          "when": "view == svnwt.tasks && viewItem =~ /^task.local/",
-          "group": "2@3"
-        },
-        {
           "command": "svnwt.setLocalBuild",
           "when": "view == svnwt.tasks && viewItem == scope",
           "group": "5@9"
-        },
-        {
-          "command": "svnwt.reopenTask",
-          "when": "view == svnwt.tasks && viewItem =~ /^task.committed/",
-          "group": "8@2"
         },
         {
           "command": "svnwt.commitWorktree",
@@ -694,6 +569,131 @@
           "command": "svnwt.setInstructionsFolder",
           "when": "view == svnwt.tasks && viewItem == scope",
           "group": "5@8"
+        },
+        {
+          "command": "svnwt.agent.approve",
+          "when": "view == svnwt.tasks && viewItem =~ /\\.waiting/",
+          "group": "inline@0"
+        },
+        {
+          "command": "svnwt.agent.stop",
+          "when": "view == svnwt.tasks && viewItem =~ /\\.running$/",
+          "group": "inline@1"
+        },
+        {
+          "command": "svnwt.applyLocal",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.active(?!.*\\.(empty|busy))/",
+          "group": "inline@0"
+        },
+        {
+          "command": "svnwt.commitSvn",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(landed|local)(?!.*\\.busy)/",
+          "group": "inline@1"
+        },
+        {
+          "command": "svnwt.endLocal",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.local/",
+          "group": "inline@2"
+        },
+        {
+          "command": "svnwt.cancelCommit",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.prepared/",
+          "group": "inline@1"
+        },
+        {
+          "command": "svnwt.removeTask",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.committed/",
+          "group": "inline@1"
+        },
+        {
+          "command": "svnwt.agent.instruct",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed|local)(?!.*\\.running)/",
+          "group": "0@1"
+        },
+        {
+          "command": "svnwt.agent.openChat",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed|local)/",
+          "group": "0@2"
+        },
+        {
+          "command": "svnwt.agent.approve",
+          "when": "view == svnwt.tasks && viewItem =~ /\\.waiting/",
+          "group": "0@3"
+        },
+        {
+          "command": "svnwt.agent.stop",
+          "when": "view == svnwt.tasks && viewItem =~ /\\.running$/",
+          "group": "0@4"
+        },
+        {
+          "command": "svnwt.openChanges",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(?!.*\\.empty)/",
+          "group": "1@2"
+        },
+        {
+          "command": "svnwt.askCopilotReview",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed|local)(?!.*\\.empty)/",
+          "group": "1@3"
+        },
+        {
+          "command": "svnwt.applyLocal",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed)(?!.*\\.empty)/",
+          "group": "2@0"
+        },
+        {
+          "command": "svnwt.commitSvn",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed|local)(?!.*\\.empty)/",
+          "group": "2@1"
+        },
+        {
+          "command": "svnwt.rebuildLocal",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.local/",
+          "group": "2@2"
+        },
+        {
+          "command": "svnwt.endLocal",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.local/",
+          "group": "2@3"
+        },
+        {
+          "command": "svnwt.cancelCommit",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.prepared/",
+          "group": "2@4"
+        },
+        {
+          "command": "svnwt.discardLeftovers",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.committed.*\\.leftovers/",
+          "group": "2@5"
+        },
+        {
+          "command": "svnwt.discardScopeChanges",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.committed/",
+          "group": "2@6"
+        },
+        {
+          "command": "svnwt.openWorktree",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed|local|prepared|committed)/",
+          "group": "3@1"
+        },
+        {
+          "command": "svnwt.renameTask",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\./",
+          "group": "8@1"
+        },
+        {
+          "command": "svnwt.reopenTask",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.committed/",
+          "group": "8@2"
+        },
+        {
+          "command": "svnwt.removeTask",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed|committed)/",
+          "group": "9@1"
+        },
+        {
+          "command": "svnwt.purgeTask",
+          "when": "view == svnwt.tasks && viewItem == task.archived",
+          "group": "9@1"
         }
       ],
       "explorer/context": [
@@ -766,7 +766,7 @@
         },
         {
           "command": "svnwt.backToReview",
-          "when": "svnwt.diffNav"
+          "when": "svnwt.diffNav || svnwt.changesNav"
         },
         {
           "command": "svnwt.diffToWindow",
@@ -786,6 +786,54 @@
         },
         {
           "command": "svnwt.localApplyMenu",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.openChanges",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.askCopilotReview",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.land",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.rebaseAndLand",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.discardLeftovers",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.agent.openChat",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.agent.approve",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.refreshPrepare",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.purgeTask",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.rebuildLocal",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.reopenTask",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.commitWorktree",
           "when": "false"
         }
       ],
@@ -845,6 +893,16 @@
         {
           "command": "svnwt.showShortcuts",
           "when": "svnwt.diffNav",
+          "group": "svnwt@1"
+        },
+        {
+          "command": "svnwt.backToReview",
+          "when": "svnwt.changesNav",
+          "group": "navigation@-1"
+        },
+        {
+          "command": "svnwt.showShortcuts",
+          "when": "svnwt.changesNav",
           "group": "svnwt@1"
         }
       ]
@@ -1062,6 +1120,31 @@
         "command": "svnwt.askAboutSelection",
         "key": "alt+q",
         "when": "svnwt.inTask && editorTextFocus"
+      },
+      {
+        "command": "multiDiffEditor.goToNextChange",
+        "key": "alt+right",
+        "when": "svnwt.changesNav && editorFocus"
+      },
+      {
+        "command": "multiDiffEditor.goToPreviousChange",
+        "key": "alt+left",
+        "when": "svnwt.changesNav && editorFocus"
+      },
+      {
+        "command": "multiDiffEditor.goToNextChange",
+        "key": "shift+alt+right",
+        "when": "svnwt.changesNav && editorFocus"
+      },
+      {
+        "command": "multiDiffEditor.goToPreviousChange",
+        "key": "shift+alt+left",
+        "when": "svnwt.changesNav && editorFocus"
+      },
+      {
+        "command": "svnwt.backToReview",
+        "key": "escape",
+        "when": "svnwt.changesNav && editorTextFocus && !findWidgetVisible && !suggestWidgetVisible && !editorHasSelection && !editorHasMultipleSelections && !parameterHintsVisible && !renameInputVisible && !inSnippetMode && !inlineChatVisible && !inlineSuggestionVisible && !markersNavigationVisible && !codeActionMenuVisible && !isComposing"
       }
     ]
   },

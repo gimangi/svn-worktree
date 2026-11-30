@@ -12,12 +12,16 @@ const { spawn, spawnSync, execFileSync } = require('child_process');
 const { Cdp } = require('./cdp');
 
 const REPO = path.resolve(__dirname, '..', '..');
-const ROOT = path.join(fs.realpathSync.native(os.tmpdir()), 'svnwt-ui');
+// Two runs at once (another checkout of this repository, another session) need their own folder and port:
+//   set SVNWT_UI_ROOT=<a name without "svnwt-ui" in it> & set SVNWT_UI_PORT=<port>
+// A run deletes its folder and stops every VS Code started from it before it begins.
+const ROOT_NAME = process.env.SVNWT_UI_ROOT || 'svnwt-ui';
+const ROOT = path.join(fs.realpathSync.native(os.tmpdir()), ROOT_NAME);
 const OUT = path.join(REPO, 'docs', 'ui-test');
 const SHOTS = path.join(OUT, 'shots');
 const CODE_DIR = path.dirname(process.execPath);
 const CODE = fs.existsSync(path.join(path.dirname(CODE_DIR), 'Code.exe')) && /^[0-9a-f]{6,}$/i.test(path.basename(CODE_DIR)) ? path.join(path.dirname(CODE_DIR), 'Code.exe') : process.execPath;
-const PORT = 9333;
+const PORT = Number(process.env.SVNWT_UI_PORT) || 9333;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 process.env.SVNWT_HOME = path.join(ROOT, 'home');
@@ -284,7 +288,7 @@ async function launch(folder) {
     '--disable-workspace-trust', '--skip-welcome', '--skip-release-notes', '--enable-proposed-api', 'svnwt.svn-worktree', '--new-window', folder];
   if (process.env.SVNWT_UI_VISIBLE) return spawn(CODE, args, { env, detached: false, stdio: 'ignore' });
   // default: on a separate desktop, so the test window never pops up or takes the user's focus
-  const { pid, holder } = await require("./hidden-desktop").startHidden(CODE, args, env);
+  const { pid, holder } = await require("./hidden-desktop").startHidden(CODE, args, env, ROOT_NAME + '-test');
   return { pid, kill: () => { spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" }); try { holder.kill(); } catch (_) { /* ignore */ } } };
 }
 
@@ -293,7 +297,8 @@ const { scenarios } = require('./scenarios');
 
 function killIsolated() {
   spawnSync('powershell.exe', ['-NoProfile', '-Command',
-    "Get-CimInstance Win32_Process -Filter \"Name='Code.exe'\" | Where-Object { $_.CommandLine -like '*svnwt-ui*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"], { stdio: 'ignore' });
+    "Get-CimInstance Win32_Process -Filter \"Name='Code.exe'\" | Where-Object { $_.CommandLine -like ('*' + $env:SVNWT_KILL + '*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"],
+  { stdio: 'ignore', env: { ...process.env, SVNWT_KILL: ROOT_NAME } });
 }
 
 async function main() {
@@ -315,6 +320,6 @@ async function main() {
   console.log(`\n${d.steps.filter((s) => s.result === 'pass').length}/${d.steps.length} steps passed → ${require('./report').build()}`);
 }
 
-module.exports = { Driver, sleep, ROOT };
+module.exports = { Driver, sleep, ROOT, PORT };
 
 if (require.main === module) main().catch((e) => { console.error('FAILED', e && e.stack); process.exit(1); });
