@@ -1,5 +1,11 @@
 # 변경 이력
 
+## 0.5.11
+- **0.5.10 으로 올린 뒤에도 `PrecompiledWeb/…` 가 계속 커밋되던 문제**: 0.5.10 의 제외 목록은 SVN 기준을 다시 읽을 때만 쓰여서, 이미 쓰던 scope 에는 그 전까지 적용되지 않았음. 또 이전 버전이 한 번 커밋한 파일은 제외 목록과 상관없이 git 이 계속 추적해서, 다시 빌드하면 변경으로 또 커밋됐고 로컬 반영·커밋 준비·changelist 에도 그대로 들어갔음
+  - 제외 목록이 이전 버전이 쓴 것이면 처음 쓸 때(작업 목록·작업 화면을 읽을 때, 커밋할 때) 바로 다시 씀. SVN 기준을 다시 읽을 필요 없음
+  - 작업에 이미 커밋된 빌드 산출물(SVN 에는 없고 작업이 추가한 `PrecompiledWeb/`, .sln 의 `AspNetCompiler.TargetPath` 폴더 안 파일)은 다음 git 커밋 때 작업에서 뺌. 커밋할 다른 변경이 없어도 로컬 반영·커밋 준비·커밋 준비 갱신·changelist 만들기 전에 "(빌드 산출물 제외)" 커밋으로 뺌. worktree 의 파일은 지우지 않고 그대로 둠
+  - 작업 화면에서 파일을 일부만 골라 커밋할 때는 빼지 않음 (모두 고른 커밋, 자동 커밋, 에이전트 커밋에서 뺌)
+
 ## 0.5.10
 - **worktree 에서 .sln 을 빌드하면 `PrecompiledWeb/localhost_<포트>/…` 가 작업에 커밋되던 문제**: Web Site 프로젝트는 .sln 을 빌드할 때 사이트를 .sln 옆 `PrecompiledWeb\localhost_<포트>\` 로 미리 컴파일함 (.sln 의 `AspNetCompiler.TargetPath`). SVN 에서는 보통 무시 설정 없이 버전 관리 밖 파일로 두기 때문에 git 에서도 제외되지 않았고, 에이전트나 Visual Studio 가 worktree 에서 빌드한 뒤의 자동 커밋(changelist 만들기·로컬 반영·커밋 준비·보관 전, `svnwt_task_commit`)에 모두 들어가 로컬 반영·커밋 준비 때 working copy 에 `svn add` 까지 됐음
   - 이제 `PrecompiledWeb/` 은 어느 위치든 작업 커밋에서 제외. SVN 에 있는 .sln 의 `AspNetCompiler.TargetPath` 를 다른 폴더로 바꾼 경우 그 폴더도 제외 (scope 밖, .sln 폴더 자체나 그 위, SVN 파일이 들어 있는 폴더를 가리키면 제외하지 않음)
