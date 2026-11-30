@@ -1,12 +1,17 @@
 'use strict';
 const vscode = require('vscode');
-const { STATUS_LABEL, STATUS_TEXT, UI_WT_MAX_AGE_MS } = require('./tree');
+const { STATUS_TEXT, UI_WT_MAX_AGE_MS, stateLabel } = require('./tree');
 
 const esc = (s) => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const VERDICT = { approve: ['승인', 'ok'], request_changes: ['변경 요청', 'bad'], comment: ['코멘트', 'info'] };
 const CHECK = { ok: ['통과', 'ok'], violation: ['위반', 'bad'], not_applicable: ['해당 없음', 'muted'] };
 const CHECK_KIND = { rule: '규칙', instruction: 'instructions', checklist: '점검', other: '기타' };
 const STATUS_CLASS = { active: 'info', landed: 'warn', committed: 'ok', archived: 'muted' };
+// shown as the tooltip of the small "단축키" link next to the file list
+const KEYS_TIP = '리뷰 화면: ↑↓ 이동 · Enter 열기\ndiff: Alt+→ / Alt+← 다음·이전 변경 (파일 끝에서 다음 파일로)\nAlt+Shift+→ / Alt+Shift+← 다음·이전 파일 · Esc 리뷰 화면\n누르면 단축키 보기·바꾸기';
+const PV_TIP = '미리보기 탭입니다. 다른 작업을 열면 이 탭에 그 작업이 표시됩니다. 누르면 이 탭을 그대로 둡니다.';
+/** "#6" of a task id like "6-readme" (what the tree shows). */
+const taskNo = (id) => { const m = /^(\d+)-/.exec(String(id || '')); return m ? '#' + m[1] : String(id || ''); };
 const FILE_ROWS_MAX = 300; // changed files listed in the review until "모두 표시"
 
 /**
@@ -154,6 +159,8 @@ class ReviewPanel {
         case 'refresh': c.service.worktreeTouched(this.taskId); return this.update();
         case 'showAllFiles': this.allFiles = true; return this.update();
         case 'checkSvn': return vscode.commands.executeCommand('svnwt.checkSvn', this.taskId);
+        case 'instruct': return vscode.commands.executeCommand('svnwt.agent.instruct', this.taskId);
+        case 'startChat': return vscode.commands.executeCommand('svnwt.agent.openChat', this.taskId);
         case 'openArtifact': return vscode.commands.executeCommand('vscode.open', vscode.Uri.file(m.file), { preview: true, viewColumn: vscode.ViewColumn.Beside });
         case 'saveMessage':
           await c.service.saveCommitMessage(this.taskId, m.text);
@@ -244,10 +251,14 @@ class ReviewPanel {
     this.push();
   }
 
+  /** Small link in the header of a preview tab (opening another task reuses the tab): keeps the tab for this task. */
+  pvLink() { return this.isPreview ? ` · <a href="#" data-cmd="keep" class="pv" title="${esc(PV_TIP)}">탭 유지</a>` : ''; }
+
+  /** Small link next to the file list: the keys as its tooltip, the keyboard shortcuts editor on click. */
+  keysLink() { return ` <a href="#" data-cmd="shortcuts" class="keys" title="${esc(KEYS_TIP)}">단축키</a>`; }
+
   renderRuns(runs, tip) {
-    if (!runs.length) {
-      return '<p class="muted">첨부된 테스트 화면이 없습니다. UI 테스트(Playwright 등)를 실행한 에이전트가 <code>svnwt_task_attach_screenshots</code> 로 첨부하면 여기에 표시됩니다.</p>';
-    }
+    if (!runs.length) return '';
     const wv = this.panel.webview;
     const pretty = (caption) => {
       // "report-shows-add-and-mul-chromium · test-failed-1.png" -> name "report shows add and mul", browser, failed?
@@ -273,24 +284,28 @@ class ReviewPanel {
     }).join('');
   }
 
-  /** "Merge box": what happens next for this task, with the one primary action for its state. */
+  /**
+   * Status box: the task's state under the one name the tree and the header use (stateLabel), what happens next,
+   * the one primary action of that state and the few others that belong to it. Rare ones are links under the buttons.
+   */
   renderNext(info, files) {
     const t = info.task;
     const dirty = (info.worktree && info.worktree.dirty) || [];
     const notes = [];
     if (info.worktree && (info.worktree.rebasing || info.worktree.merging)) notes.push(['warn', 'rebase 충돌을 정리하는 중입니다. 에이전트에게 맡기거나 worktree 에서 충돌을 정리한 뒤 다시 시도하세요.']);
     if (dirty.length && t.status !== 'committed') notes.push(['warn', `worktree 에 커밋되지 않은 변경 ${dirty.length}개가 있습니다. changelist 에는 커밋된 내용만 들어갑니다.`]);
-    let title = '';
+    const local = info.testInProgress;
+    const mineLocal = local && local.mine ? local : null;
+    const prepared = !!(info.commitInProgress && info.commitInProgress.mine);
+    let title = stateLabel(t, { local: mineLocal, prepared });
     let text = '';
     let buttons = [];
-    const local = info.testInProgress;
-    if (local && !local.mine && ['active', 'landed'].includes(t.status)) notes.push(['warn', `다른 작업(${local.task})이 로컬에 반영돼 있습니다. 이 작업을 반영하거나 커밋 준비하면 그 작업은 먼저 되돌립니다.`]);
-    if (local && local.mine && !local.ready) {
-      title = local.building ? '로컬에 반영됨 · 빌드 중' : '로컬에 반영하는 중';
+    const links = []; // [cmd, label, class]
+    if (local && !local.mine && ['active', 'landed'].includes(t.status)) notes.push(['warn', `다른 작업(${taskNo(local.task)})이 로컬에 반영돼 있습니다. 이 작업을 반영하거나 커밋 준비하면 그 작업은 먼저 되돌립니다.`]);
+    if (mineLocal && !local.ready) {
       text = local.building ? '빌드 출력은 출력 패널(SVN Worktree)에 나옵니다. 끝나면 커밋 준비 / 되돌리기를 할 수 있습니다.' : '다른 로컬 변경을 빼 두고 이 작업을 올리는 중입니다.';
       buttons = [['openChanges', '모든 변경 사항 보기']];
-    } else if (local && local.mine) {
-      title = '로컬에 반영됨';
+    } else if (mineLocal) {
       text = 'SVN working copy 에 이 작업만 올라가 있습니다. 로컬 사이트에서 확인한 뒤 커밋 준비를 누르면 changelist 를 만듭니다. TortoiseSVN 으로 바로 커밋해도 알아서 정리합니다. 되돌리면 빼 둔 다른 변경이 돌아옵니다.';
       buttons = [['commitSvn', '커밋 준비', 'primary'], ['rebuildLocal', '다시 빌드'], ['endLocal', '되돌리기'], ['openChanges', '모든 변경 사항 보기']];
       if (local.sha && info.tip !== local.sha) {
@@ -298,11 +313,12 @@ class ReviewPanel {
         buttons.splice(1, 0, ['applyLocal', '새 커밋으로 다시 반영']);
       }
     } else if (t.status === 'active') {
+      const agentBusy = t.agent && (t.agent.state === 'running' || t.agent.state === 'waiting');
       if (!files.length) {
-        title = '작업 중';
-        text = '아직 커밋된 변경이 없습니다. Copilot 이 worktree 에서 작업하고 커밋하면 여기에 표시됩니다.';
+        text = agentBusy ? '에이전트가 작업하고 있습니다. 커밋한 변경이 여기에 표시됩니다.'
+          : '아직 커밋된 변경이 없습니다. 채팅이나 에이전트에게 할 일을 맡기면 이 작업의 worktree 에서 진행하고, 커밋한 변경이 여기에 표시됩니다.';
+        if (!agentBusy) buttons = [['startChat', '채팅에서 진행 (@svnwt)', 'primary'], ['instruct', '에이전트에게 지시…']];
       } else {
-        title = t.readyAt ? '리뷰 대기' : '로컬에서 확인 후 커밋 준비';
         text = '로컬에 반영하면 SVN working copy 에 이 작업만 올리고 빌드까지 합니다. 확인한 뒤 커밋 준비로 changelist 를 만듭니다. 다른 로컬 변경은 잠시 빼 두었다가 되돌립니다.';
         buttons = [['applyLocal', '로컬에 반영', 'primary'], ['commitSvn', '커밋 준비'], ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];
       }
@@ -310,19 +326,18 @@ class ReviewPanel {
       if (files.length && waitFor.length && !info.waitReady) {
         const pending = waitFor.filter((w) => !w.ready);
         title = `#${pending.map((w) => w.no).join(', #')} 커밋 후 진행`;
-        text = `${pending.map((w) => `#${w.no} "${w.title}"`).join(', ')} 와 같은 부분(${[...new Set(pending.flatMap((w) => w.files))].join(', ')})을 고쳤습니다. 그 작업을 먼저 SVN 커밋하면, 이 작업을 rebase 해서 changelist 를 만들 수 있습니다.`;
-        buttons = [...pending.slice(0, 2).map((w) => [`openTask:${w.id}`, `#${w.no} 리뷰 열기`, 'primary']), ['land', 'SVN changelist 만들기'], ['openChanges', '모든 변경 사항 보기']];
+        text = `${pending.map((w) => `#${w.no} "${w.title}"`).join(', ')} 와 같은 부분(${[...new Set(pending.flatMap((w) => w.files))].join(', ')})을 고쳤습니다. 그 작업을 먼저 SVN 커밋하면, 이 작업을 rebase 해서 커밋 준비할 수 있습니다.`;
+        buttons = [...pending.slice(0, 2).map((w) => [`openTask:${w.id}`, `#${w.no} 리뷰 열기`, 'primary']), ['commitSvn', '커밋 준비'], ['openChanges', '모든 변경 사항 보기']];
       } else if (files.length && waitFor.length) {
-        title = 'rebase 후 SVN changelist 만들기';
-        text = `기다리던 작업(${waitFor.map((w) => `#${w.no}`).join(', ')})이 ${waitFor.every((w) => w.status === 'committed') ? '커밋되었습니다' : '정리되었습니다'}. 최신 SVN 기준으로 rebase 한 뒤 changelist 를 만듭니다. 같은 줄을 고친 부분은 rebase 할 때 worktree 에서 정리해야 할 수 있습니다.`;
-        buttons = [['rebaseLand', 'rebase 후 changelist 만들기', 'primary'], ['openChanges', '모든 변경 사항 보기']];
+        title = 'rebase 후 커밋 준비';
+        text = `기다리던 작업(${waitFor.map((w) => `#${w.no}`).join(', ')})이 ${waitFor.every((w) => w.status === 'committed') ? '커밋되었습니다' : '정리되었습니다'}. 최신 SVN 기준으로 rebase 한 뒤 커밋 준비합니다. 같은 줄을 고친 부분은 rebase 할 때 worktree 에서 정리해야 할 수 있습니다.`;
+        buttons = [['rebaseLand', 'rebase 후 커밋 준비', 'primary'], ['openChanges', '모든 변경 사항 보기']];
       }
       if (!info.baseIsLatest && !waitFor.length) {
         notes.push(['info', `이 작업을 시작한 뒤 SVN 기준이 ${info.svnBaseCommitsBehind}번 갱신되었습니다. 충돌이 걱정되면 먼저 최신 기준으로 rebase 하세요.`]);
-        buttons.push(['sync', '최신 SVN 기준으로 rebase']);
+        links.push(['sync', '최신 SVN 기준으로 rebase']);
       }
-    } else if (t.status === 'landed' && info.commitInProgress && info.commitInProgress.mine) {
-      title = '커밋 준비됨';
+    } else if (t.status === 'landed' && prepared) {
       text = info.commitInProgress.external
         ? 'TortoiseSVN 커밋 창을 열어 커밋하세요. 이 작업의 파일만 있고, 커밋 메시지는 클립보드에 있습니다. 빼 둔 다른 변경은 커밋이 끝나면 돌아옵니다.'
         : '커밋 진행 중입니다.';
@@ -332,39 +347,34 @@ class ReviewPanel {
         buttons = [['refreshPrepare', '커밋 준비 갱신', 'primary'], ['cancelCommit', '커밋 취소 (되돌리기)']];
       }
     } else if (t.status === 'landed') {
-      const external = ['prepare', 'external', undefined, ''].includes(vscode.workspace.getConfiguration('svnwt').get('commitTool'));
       const shared = Object.keys((t.landed && t.landed.shared) || {});
-      title = 'SVN 커밋 대기';
-      text = `changelist ${t.changelist} · 파일 ${(t.landed && t.landed.files.length) || 0}개가 SVN working copy 에 반영되어 있습니다.`;
+      text = `changelist ${t.changelist} · 파일 ${(t.landed && t.landed.files.length) || 0}개가 SVN working copy 에 반영되어 있습니다. 커밋 준비를 누르면 이 작업 파일만 남기고 다른 로컬 변경은 잠시 빼 둡니다.`;
       if (shared.length) notes.push(['info', `다른 작업과 같이 고친 파일 ${shared.length}개 (${shared.join(', ')}) — 커밋할 때 이 작업의 변경만 들어갑니다.`]);
-      if (info.commitInProgress && !info.commitInProgress.mine) notes.push(['warn', `다른 작업(${info.commitInProgress.task})의 커밋이 준비 중입니다. 그 커밋이 끝난 뒤 진행하세요.`]);
+      if (info.commitInProgress && !info.commitInProgress.mine) notes.push(['warn', `다른 작업(${taskNo(info.commitInProgress.task)})의 커밋이 준비 중입니다. 그 커밋이 끝나거나 취소된 뒤 진행하세요.`]);
       if ((info.waitingOnMe || []).length) notes.push(['info', `${info.waitingOnMe.map((w) => `#${w.no} "${w.title}"`).join(', ')} 가 이 작업의 커밋을 기다립니다 (같은 부분 수정). 이 작업을 먼저 커밋하세요.`]);
-      buttons = [['commitSvn', external ? '커밋 준비' : 'SVN 커밋…', 'primary'], ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];
-      if (t.landed && info.tip !== t.landed.commit) {
-        notes.push(['warn', 'changelist 를 만든 뒤 새 커밋이 생겼습니다. 갱신해야 SVN working copy 에 반영됩니다.']);
-        buttons = [['land', 'changelist 갱신', 'primary'], ['commitSvn', 'SVN 커밋…'], ['openChanges', '모든 변경 사항 보기']];
-      }
+      // "커밋 준비" puts the task on the working copy anew from its git commits, newer ones included
+      if (t.landed && info.tip !== t.landed.commit) notes.push(['warn', 'changelist 를 만든 뒤 새 git 커밋이 생겼습니다. 커밋 준비를 누르면 새 커밋까지 반영합니다.']);
+      buttons = [['commitSvn', '커밋 준비', 'primary'], ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];
+      if (info.commit) links.push(['commitChoose', '다른 방법으로 커밋…']);
     } else if (t.status === 'committed') {
       const left = info.leftovers || [];
-      title = 'SVN 커밋 완료';
       text = '이 작업은 SVN 에 커밋되었습니다. 보관하면 worktree 를 지우고 커밋 기록·리뷰·대화는 "보관된 작업"에 남깁니다.';
-      buttons = [['remove', '보관 (worktree 정리)', 'primary'], ['discardScope', 'SVN 남은 변경 정리…'], ['openChanges', '변경 사항 보기']];
+      buttons = [['remove', '보관 (worktree 정리)', 'primary'], ['openChanges', '변경 사항 보기']];
       if (left.length) {
         notes.push(['warn', `커밋에서 빠진 파일 ${left.length}개가 남아 있습니다: ${left.join(', ')}`]);
-        buttons = [['discardLeftovers', '남은 변경 버리기', 'primary'], ['remove', '보관 (worktree 정리)'], ['discardScope', 'SVN 남은 변경 정리…'], ['openChanges', '변경 사항 보기']];
+        buttons = [['discardLeftovers', '남은 변경 버리기', 'primary'], ['remove', '보관 (worktree 정리)'], ['openChanges', '변경 사항 보기']];
       }
-      buttons.push(['reopen', '커밋 완료 취소 (진행 중으로)']);
+      links.push(['discardScope', 'SVN 남은 변경 정리…'], ['reopen', '커밋 완료 취소 (진행 중으로)']);
     }
-    if (['landed', 'committed'].includes(t.status) && !(info.commitInProgress && info.commitInProgress.mine)) buttons.push(['checkSvn', 'SVN 상태 확인']);
     if (dirty.length && ['active', 'landed'].includes(t.status) && !(info.worktree.rebasing || info.worktree.merging)) {
       buttons = [['commitWorktree', `변경 ${dirty.length}개 git 커밋…`, 'primary'], ...buttons.map(([c, l]) => [c, l])];
     }
     if (info.worktree && (info.worktree.rebasing || info.worktree.merging)) buttons = [['agentRebase', '에이전트에게 맡기기', 'primary'], ...buttons.map(([c, l]) => [c, l])];
-    const cmd = t.status === 'landed' && info.commit && !(info.commitInProgress && info.commitInProgress.mine) && !(local && local.mine)
-      ? `<div class="sub"><a href="#" data-cmd="commitChoose">다른 방법으로 커밋…</a></div>` : '';
-    return `<div class="next next-${esc(t.status)}"><div class="next-title">${esc(title)}</div><div class="next-text">${esc(text)}</div>
+    const sub = links.length ? `<div class="sub">${links.map(([c, l, k]) => `<a href="#" data-cmd="${c}"${k ? ` class="${k}"` : ''}>${esc(l)}</a>`).join(' · ')}</div>` : '';
+    const state = mineLocal ? 'local' : prepared ? 'prepared' : t.status;
+    return `<div class="next next-${esc(state)}"><div class="next-title">${esc(title)}</div><div class="next-text">${esc(text)}</div>
       ${notes.map(([k, n]) => `<div class="note note-${k}">${esc(n)}</div>`).join('')}
-      <div class="actions">${buttons.map(([c, l, k]) => `<button data-cmd="${c}" class="${k || ''}">${esc(l)}</button>`).join('')}</div>${cmd}</div>`;
+      ${buttons.length ? `<div class="actions">${buttons.map(([c, l, k]) => `<button data-cmd="${c}" class="${k || ''}">${esc(l)}</button>`).join('')}</div>` : ''}${sub}</div>`;
   }
 
   renderAgent(t) {
@@ -400,18 +410,17 @@ class ReviewPanel {
     const a = t.archive || null;
     const svn = a && a.statusBefore === 'committed' ? `SVN 커밋 ${d(t.committedAt)}` : 'SVN 커밋 안 함';
     return [
-      ['pv', this.isPreview ? '<div class="pv muted">미리보기 탭 — 다른 작업을 열면 이 탭에 표시됩니다 · <a href="#" data-cmd="keep">탭 유지</a></div>' : ''],
       ['header', `<header>
         <h1>#${t.no} ${esc(t.title)} <a href="#" data-cmd="rename" class="rename" title="이름 변경">✎</a> <span class="badge muted" title="${esc(STATUS_TEXT.archived)}">보관됨</span></h1>
         <div class="meta">생성 ${d(t.createdAt)} · ${svn} · 보관 ${d(t.archivedAt)}</div>
         <div class="meta">${info.history ? `커밋 ${info.commits.length}개 · 파일 ${files.length}개 <span class="plus">+${add}</span> <span class="minus">-${del}</span>` : '<span class="muted">0.4.7 이하 버전에서 정리되어 git 커밋 기록이 없습니다. 리뷰와 에이전트 대화만 남아 있습니다.</span>'}</div>
-        <div class="meta muted">worktree 는 삭제되었습니다 · <a href="#" data-cmd="purge" class="danger">기록 삭제</a></div>
+        <div class="meta muted">worktree 는 삭제되었습니다 · <a href="#" data-cmd="purge" class="danger">기록 삭제</a>${this.pvLink()}</div>
       </header>`],
       ['desc', t.description ? `<section><h2>설명</h2><div class="body">${esc(t.description)}</div></section>` : ''],
-      ['files', info.history ? `<section><h2>변경된 파일 <span class="muted">(${files.length})</span></h2>${files.length ? `<div class="muted keys">↑↓ 이동 · Enter 열기 · diff 에서 Alt+→ / Alt+← 다음·이전 변경 (파일 끝에서 다음 파일로) · Alt+Shift+→ / Alt+Shift+← 파일 · Esc 리뷰 화면 · <a href="#" data-cmd="shortcuts">단축키 보기·바꾸기</a></div><table class="files">${fileRows}</table>` : '<p class="muted">없음</p>'}</section>` : ''],
+      ['files', info.history ? `<section><h2>변경된 파일 <span class="muted">(${files.length})</span>${files.length ? this.keysLink() : ''}</h2>${files.length ? `<table class="files">${fileRows}</table>` : '<p class="muted">없음</p>'}</section>` : ''],
       ['commits', info.history ? `<section><h2>커밋 <span class="muted">(${info.commits.length})</span></h2>${commitRows ? `<ol class="commits" reversed>${commitRows}</ol>` : '<p class="muted">없음</p>'}</section>` : ''],
       ['agent', (this.session || []).length ? this.renderAgent(t) : ''],
-      ['reviews', `<section><h2>리뷰</h2>${reviewHtml}</section>`],
+      ['reviews', reviewHtml ? `<section><h2>리뷰</h2>${reviewHtml}</section>` : ''],
       ['runs', runs.length ? `<section><h2>테스트 화면 <span class="muted">(${runs.length}회)</span></h2>${this.renderRuns(runs, info.tip)}</section>` : ''],
       ['message', message && message.trim() ? `<section><h2>SVN 커밋 메시지</h2><pre class="cmd">${esc(message)}</pre></section>` : ''],
     ].filter(([, html]) => html);
@@ -459,30 +468,37 @@ class ReviewPanel {
         : '';
       return `<div class="review"><div class="rh"><span class="badge ${cls}">${esc(label)}</span> <b>${esc(r.reviewer)}</b> <span class="muted">${esc(new Date(r.at).toLocaleString())}</span> ${stale}</div>
         <div class="body">${esc(r.summary)}</div>${cm ? `<ul class="comments">${cm}</ul>` : ''}${checkHtml}</div>`;
-    }).join('') || '<p class="muted">아직 리뷰가 없습니다. "Copilot 리뷰 요청"으로 에이전트 리뷰를 받을 수 있습니다.</p>';
+    }).join('');
 
     if (t.status === 'archived') return this.renderArchived(info, { files, add, del, fileRows, commitRows, reviewHtml, runs, message });
 
+    const local = info.testInProgress && info.testInProgress.mine ? info.testInProgress : null;
+    const prepared = !!(info.commitInProgress && info.commitInProgress.mine);
+    // the commit message: editable while it can still be used, read-only once committed, not shown before there is anything to commit
+    const messageHtml = t.status === 'committed'
+      ? (message && message.trim() ? `<section><h2>SVN 커밋 메시지</h2><pre class="cmd">${esc(message)}</pre></section>` : '')
+      : files.length ? `<section><h2>SVN 커밋 메시지</h2>
+        <textarea id="msg" rows="7">${esc(message)}</textarea>
+        <div class="muted" id="msgState">SVN 커밋 시 이 메시지를 사용합니다. 수정하면 자동 저장됩니다.</div>
+      </section>` : '';
+
     return [
-      ['pv', this.isPreview ? '<div class="pv muted">미리보기 탭 — 다른 작업을 열면 이 탭에 표시됩니다 · <a href="#" data-cmd="keep">탭 유지</a></div>' : ''],
       ['header', `<header>
-        <h1>#${t.no} ${esc(t.title)} <a href="#" data-cmd="rename" class="rename" title="이름 변경">✎</a> <span class="badge ${STATUS_CLASS[t.status]}" title="${esc(STATUS_TEXT[t.status] || '')}">${esc(t.status === 'active' && t.readyAt ? '리뷰 대기' : (STATUS_LABEL[t.status] || t.status))}</span>
+        <h1>#${t.no} ${esc(t.title)} <a href="#" data-cmd="rename" class="rename" title="이름 변경">✎</a> <span class="badge ${local || prepared ? 'warn' : STATUS_CLASS[t.status]}" title="${esc(local || prepared ? '' : (STATUS_TEXT[t.status] || ''))}">${esc(stateLabel(t, { local, prepared }))}</span>
           ${lastRun && lastRun.status ? `<span class="badge ${lastRun.status === 'passed' ? 'ok' : 'bad'}">테스트 ${lastRun.status === 'passed' ? '통과' : '실패'}</span>` : ''}
           ${latest ? `<span class="badge ${(VERDICT[latest.verdict] || [])[1] || 'info'}">리뷰: ${esc((VERDICT[latest.verdict] || [latest.verdict])[0])}</span>` : ''}</h1>
         <div class="meta">SVN r${esc(info.scope.revision)} 기준 · 커밋 ${info.commits.length}개 · 파일 ${files.length}개 <span class="plus">+${add}</span> <span class="minus">-${del}</span></div>
-        <div class="meta muted" title="${esc(t.workPath)}">worktree <code>${esc(t.branch)}</code> · <a href="#" data-cmd="worktree">열기</a> · <a href="#" data-cmd="terminal">터미널</a>${t.status === 'landed' ? ' · <a href="#" data-cmd="unland" class="danger">SVN 반영 되돌리기</a>' : ''}</div>
+        <div class="meta muted" title="${esc(t.workPath)}">worktree <code>${esc(t.branch)}</code> · <a href="#" data-cmd="worktree">열기</a> · <a href="#" data-cmd="terminal">터미널</a>${t.status === 'landed' && !local && !prepared ? ' · <a href="#" data-cmd="unland" class="danger">SVN 반영 되돌리기</a>' : ''}${this.pvLink()}</div>
       </header>`],
       ['next', this.renderNext(info, files)],
       ['agent', this.renderAgent(t)],
       ['desc', t.description ? `<section><h2>설명</h2><div class="body">${esc(t.description)}</div></section>` : ''],
-      ['files', `<section><h2>변경된 파일 <span class="muted">(${files.length})</span></h2>${files.length ? `<div class="muted keys">↑↓ 이동 · Enter 열기 · diff 에서 Alt+→ / Alt+← 다음·이전 변경 (파일 끝에서 다음 파일로) · Alt+Shift+→ / Alt+Shift+← 파일 · Esc 리뷰 화면 · <a href="#" data-cmd="shortcuts">단축키 보기·바꾸기</a></div><table class="files">${fileRows}</table>` : '<p class="muted">아직 커밋된 변경이 없습니다.</p>'}</section>`],
-      ['commits', `<section><h2>커밋 <span class="muted">(${info.commits.length})</span></h2>${commitRows ? `<ol class="commits" reversed>${commitRows}</ol>` : '<p class="muted">없음</p>'}</section>`],
-      ['runs', `<section><h2>테스트 화면${runs.length ? ` <span class="muted">(${runs.length}회)</span>` : ''}</h2>${this.renderRuns(runs, info.tip)}</section>`],
-      ['reviews', `<section><h2>리뷰</h2>${reviewHtml}</section>`],
-      ['message', `<section><h2>SVN 커밋 메시지</h2>
-        <textarea id="msg" rows="7">${esc(message)}</textarea>
-        <div class="muted" id="msgState">SVN 커밋 시 이 메시지를 사용합니다. 수정하면 자동 저장됩니다.</div>
-      </section>`],
+      // sections with nothing in them are left out: the status box already says what is missing
+      ['files', files.length ? `<section><h2>변경된 파일 <span class="muted">(${files.length})</span>${this.keysLink()}</h2><table class="files">${fileRows}</table></section>` : ''],
+      ['commits', commitRows ? `<section><h2>커밋 <span class="muted">(${info.commits.length})</span></h2><ol class="commits" reversed>${commitRows}</ol></section>` : ''],
+      ['runs', runs.length ? `<section><h2>테스트 화면 <span class="muted">(${runs.length}회)</span></h2>${this.renderRuns(runs, info.tip)}</section>` : ''],
+      ['reviews', reviews.length ? `<section><h2>리뷰</h2>${reviewHtml}</section>` : ''],
+      ['message', messageHtml],
     ].filter(([, html]) => html);
   }
 
@@ -509,7 +525,7 @@ class ReviewPanel {
   a { color: var(--vscode-textLink-foreground); text-decoration: none; } a:hover { text-decoration: underline; }
   a.danger { color: var(--vscode-errorForeground); }
   .next { border: 1px solid var(--vscode-panel-border); border-left: 4px solid var(--vscode-focusBorder); border-radius: 4px; padding: 10px 14px; margin: 16px 0 8px; }
-  .next-landed { border-left-color: var(--vscode-editorWarning-foreground); } .next-committed { border-left-color: var(--vscode-testing-iconPassed, #2ea043); }
+  .next-landed, .next-local, .next-prepared { border-left-color: var(--vscode-editorWarning-foreground); } .next-committed { border-left-color: var(--vscode-testing-iconPassed, #2ea043); }
   .next-title { font-weight: 600; font-size: 1.05em; margin-bottom: 3px; }
   .note { margin: 6px 0; padding: 4px 8px; border-radius: 3px; }
   .note-warn { background: var(--vscode-inputValidation-warningBackground); } .note-info { background: var(--vscode-textCodeBlock-background); }
@@ -523,7 +539,7 @@ class ReviewPanel {
   #agentBox > summary { cursor: pointer; margin-top: 20px; padding-bottom: 4px; border-bottom: 1px solid var(--vscode-panel-border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #agentBox > summary h2 { display: inline; margin: 0; padding: 0; border: none; } #agentBox > summary .last { font-size: 0.9em; margin-left: 6px; }
   section.agent { margin-bottom: 6px; }
-  .pv { font-size: 0.85em; margin-top: 8px; } .sub { margin-top: 6px; font-size: 0.92em; }
+  h2 a.keys { float: right; font-size: 0.8em; font-weight: normal; } .sub { margin-top: 6px; font-size: 0.92em; }
   details.cmd summary { cursor: pointer; color: var(--vscode-textLink-foreground); margin-top: 6px; }
   figure.shot.failed { border-color: var(--vscode-errorForeground); }
   button { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border: none; padding: 5px 11px; border-radius: 2px; cursor: pointer; font-family: inherit; }
@@ -534,12 +550,12 @@ class ReviewPanel {
   .error { color: var(--vscode-errorForeground); margin-top: 20px; white-space: pre-wrap; }
   table.files { width: 100%; border-collapse: collapse; }
   table.files td { padding: 4px 6px; border-bottom: 1px solid var(--vscode-panel-border); }
+  table.files td:first-child { width: 20px; padding-right: 0; }
   tr.file { cursor: pointer; }
   tr.file:hover { background: var(--vscode-list-hoverBackground); }
   .nav:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
-  .keys { font-size: 0.88em; margin: 2px 0 6px; }
   td.path { font-family: var(--vscode-editor-font-family); }
-  td.num { text-align: right; white-space: nowrap; }
+  td.num { text-align: right; white-space: nowrap; width: 1%; }
   .plus { color: var(--vscode-gitDecoration-addedResourceForeground, #2ea043); }
   .minus { color: var(--vscode-gitDecoration-deletedResourceForeground, #d73a49); }
   .st { display: inline-block; width: 18px; text-align: center; font-weight: bold; border-radius: 3px; }

@@ -6,6 +6,8 @@ const SCHEME = 'svnwt-git';
 /**
  * Read-only file system exposing git blobs: svnwt-git:/<scopeId>/<rev>/<rel path>
  * rev "empty" => empty file (added/deleted side of a diff).
+ * Second form (uriBeside): the path of the file on the other side of a diff, the blob in the query. The multi-file
+ * diff editor compares the two paths: different ones are shown as a rename ("R", both paths, the old one struck out).
  * Using a FileSystemProvider (bytes) lets VS Code apply its own encoding detection (CP949/UTF-8).
  */
 class GitFs {
@@ -21,10 +23,26 @@ class GitFs {
     return vscode.Uri.from({ scheme: SCHEME, path: `/${scopeId}/${rev}/${rel}` });
   }
 
-  _parse(uri) {
+  /** The blob (scope, rev, rel) with the path of `other`, the URI it is compared with. */
+  static uriBeside(scopeId, rev, rel, other) {
+    return vscode.Uri.from({ scheme: SCHEME, path: other.path, query: JSON.stringify({ s: scopeId, r: rev, p: rel }) });
+  }
+
+  /** The blob under its own path ("/app/src/main.cpp"): a multi-file diff of git history shows that folder next to the name, not "/<scope>/<sha>/…". */
+  static uriNamed(scopeId, rev, rel) {
+    return vscode.Uri.from({ scheme: SCHEME, path: '/' + rel, query: JSON.stringify({ s: scopeId, r: rev, p: rel }) });
+  }
+
+  /** { scopeId, rev, rel } of either URI form. */
+  static parse(uri) {
+    if (uri.query) {
+      try { const q = JSON.parse(uri.query); if (q && q.s && q.r) return { scopeId: q.s, rev: q.r, rel: q.p || '' }; } catch (_) { /* first form */ }
+    }
     const parts = uri.path.replace(/^\//, '').split('/');
     return { scopeId: parts[0], rev: parts[1], rel: parts.slice(2).join('/') };
   }
+
+  _parse(uri) { return GitFs.parse(uri); }
 
   async _read(uri) {
     const k = uri.toString();

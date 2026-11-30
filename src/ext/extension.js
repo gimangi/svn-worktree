@@ -480,7 +480,40 @@ function updateDiffNavContext() {
   const inp = tab && tab.input;
   // any task diff tab counts, not only the last one opened (an older tab, a tab restored after a reload)
   const on = !!((diffNav && inp instanceof vscode.TabInputTextDiff && inp.modified.toString() === diffNav.right) || taskDiffOf(tab));
-  vscode.commands.executeCommand('setContext', 'svnwt.diffNav', on);}
+  vscode.commands.executeCommand('setContext', 'svnwt.diffNav', on);
+  vscode.commands.executeCommand('setContext', 'svnwt.changesNav', !on && !!changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab));
+}
+// multi-file diff tabs opened by openChanges / openCommit: tab label -> task id (Esc goes back to that task's review)
+const changesTabs = new Map();
+/** The task of a multi-file diff tab of ours ("#no title — 변경 사항 (n)", "#no sha subject (n)"), else null. */
+function changesTaskOf(tab) {
+  if (!tab || tab.input instanceof vscode.TabInputTextDiff || tab.input instanceof vscode.TabInputText || tab.input instanceof vscode.TabInputWebview) return null;
+  const label = String(tab.label || '');
+  // VS Code appends the number of files to the label once the diff is loaded ("… (3 files)", in the display language)
+  for (const [k, id] of changesTabs) if (label === k || label.startsWith(k + ' ')) return id;
+  // a tab restored after a reload: by its task number
+  const m = /^#(\d+) .*\(\d+\)/.exec(label);
+  if (!m) return null;
+  try {
+    const hit = service.listTasks({ includeArchived: true }).filter((t) => String(t.no) === m[1]);
+    return hit.length === 1 ? hit[0].id : null;
+  } catch (_) { return null; }
+}
+/**
+ * One row of the multi-file diff: [the file, original, modified]. The original gets the path of the modified one
+ * (GitFs.uriBeside), an added / deleted file has no original / modified: the editor then shows one name per file with
+ * A / D, instead of two full paths and "R" on every file.
+ */
+function changesRow(scope, f, leftRev, right) {
+  return [right, f.status === 'A' ? undefined : GitFs.uriBeside(scope.id, leftRev, f.from || f.path, right), f.status === 'D' ? undefined : right];
+}
+async function showChanges(taskId, label, resources) {
+  changesTabs.set(label, taskId);
+  if (changesTabs.size > 200) changesTabs.delete(changesTabs.keys().next().value);
+  await focusReviewOf(taskId); // vscode.changes opens in the active group: the review's
+  await vscode.commands.executeCommand('vscode.changes', label, resources);
+  updateDiffNavContext();
+}
 /** Make diffNav the diff of the active tab (the user may have switched to another diff tab). */
 async function syncDiffNav() {
   const k = taskDiffOf(activeTab());
@@ -532,6 +565,8 @@ async function moveDiffToNewWindow() {
 
 /** 이전/다음 파일. edge: put the cursor on that file's 'first' / 'last' change (change walking across files). */
 async function stepDiff(delta, edge) {
+  // in a multi-file diff every file is on the page: never jump from it to the single diff that was open before
+  if (changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab)) return;
   await syncDiffNav();
   if (!diffNav || !diffNav.files.length) return;
   const n = diffNav.files.length;
@@ -598,12 +633,9 @@ async function openChanges(taskId) {
   const { scope, task } = service.resolveTask(taskId);
   const info = await service.taskInfo(task.id, { checkSvn: false });
   if (!info.files.length) { vscode.window.showInformationMessage('커밋된 변경 사항이 없습니다.'); return; }
-  const resources = info.files.map((f) => {
-    const { left, right } = diffUris(scope, task, info.base, f, info.tip);
-    return [task.status === 'archived' ? GitFs.uri(scope.id, info.tip, f.path) : vscode.Uri.file(path.join(task.workPath, ...f.path.split('/'))), left, right];
-  });
-  await focusReviewOf(task.id); // vscode.changes opens in the active group: the review's
-  await vscode.commands.executeCommand('vscode.changes', `#${task.no} ${task.title} — 변경 사항 (${info.files.length})`, resources);
+  const resources = info.files.map((f) => changesRow(scope, f, info.base,
+    task.status === 'archived' ? GitFs.uriNamed(scope.id, info.tip, f.path) : vscode.Uri.file(path.join(task.workPath, ...f.path.split('/')))));
+  await showChanges(task.id, `#${task.no} ${task.title} — 변경 사항 (${info.files.length})`, resources);
 }
 
 /** One git commit of a task as a multi-file diff (its parent ↔ the commit). */
@@ -611,13 +643,8 @@ async function openCommit(taskId, sha) {
   const { scope, task } = service.resolveTask(taskId);
   const c = await service.commitFiles(task.id, sha);
   if (!c.files.length) { vscode.window.showInformationMessage(`${c.sha.slice(0, 8)}: 바뀐 파일이 없습니다.`); return; }
-  const resources = c.files.map((f) => {
-    const left = f.status === 'A' ? GitFs.uri(scope.id, 'empty', f.path) : GitFs.uri(scope.id, c.parent, f.from || f.path);
-    const right = f.status === 'D' ? GitFs.uri(scope.id, 'empty', f.path) : GitFs.uri(scope.id, c.sha, f.path);
-    return [GitFs.uri(scope.id, c.sha, f.path), left, right];
-  });
-  await focusReviewOf(task.id);
-  await vscode.commands.executeCommand('vscode.changes', `#${task.no} ${c.sha.slice(0, 8)} ${c.subject} (${c.files.length})`, resources);
+  const resources = c.files.map((f) => changesRow(scope, f, c.parent, GitFs.uriNamed(scope.id, c.sha, f.path)));
+  await showChanges(task.id, `#${task.no} ${c.sha.slice(0, 8)} ${c.subject} (${c.files.length})`, resources);
 }
 
 // ------------------------------------------------------------------ ask about a selection (review → agent)
@@ -636,9 +663,8 @@ async function taskOfEditor(editor) {
     return null;
   }
   if (uri.scheme === SCHEME) {
-    const parts = uri.path.replace(/^\//, '').split('/');
-    const rel = parts.slice(2).join('/');
-    const cands = service.listTasks({ scope: parts[0] }).filter((t) => ['active', 'landed'].includes(t.status));
+    const { scopeId, rel } = GitFs.parse(uri);
+    const cands = service.listTasks({ scope: scopeId }).filter((t) => ['active', 'landed'].includes(t.status));
     const active = vscode.window.tabGroups.activeTabGroup.activeTab;
     const label = active && active.label ? String(active.label) : '';
     const byTitle = cands.find((t) => label.includes(`#${t.no})`) || label.includes(`#${t.no} `));
@@ -811,9 +837,9 @@ function registerCommands(ctx) {
       folder = pick[0].fsPath;
     }
     const link = await vscode.window.showQuickPick([
-      { label: '기본', description: 'scope 폴더만 worktree로 복제', v: false },
-      { label: '바깥 폴더 연결', description: '../common 같은 상대 경로 참조가 필요할 때: scope 밖 형제 폴더를 junction으로 연결', v: true },
-    ], { placeHolder: 'worktree 구성 방식' });
+      { label: '이 폴더만', description: '보통은 이것으로 충분합니다', detail: '작업마다 이 폴더의 복사본(worktree)을 만들어 그 안에서 고칩니다.', v: false },
+      { label: '이 폴더 + 옆 폴더 연결', description: '빌드가 이 폴더 밖을 참조할 때', detail: '예: ..\\common 을 include 하는 프로젝트. 옆 폴더들은 복사하지 않고 원본을 연결만 해서(junction) 빌드가 찾을 수 있게 합니다.', v: true },
+    ], { title: `scope 등록: ${path.basename(folder)}`, placeHolder: '작업 폴더(worktree)에 무엇을 넣을까요? (모르겠으면 "이 폴더만")' });
     if (!link) return;
     const res = await withProgress(`scope 등록 중: ${folder}`, () => service.initScope(folder, { linkOutside: link.v }));
     syncCopilotInstructions(ctx).then(() => tree && tree.refresh()).catch((e) => log(`지침 위치: ${e.message}`));
@@ -901,7 +927,11 @@ function registerCommands(ctx) {
   reg('svnwt.prevFile', () => stepDiff(-1));
   reg('svnwt.nextChange', () => stepChange(1));
   reg('svnwt.prevChange', () => stepChange(-1));
-  reg('svnwt.backToReview', async () => { if (await syncDiffNav()) ReviewPanel.show(ctxApi, diffNav.taskId, {}); });
+  reg('svnwt.backToReview', async () => {
+    const changes = changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab); // a multi-file diff of a task
+    if (changes) ReviewPanel.show(ctxApi, changes, {});
+    else if (await syncDiffNav()) ReviewPanel.show(ctxApi, diffNav.taskId, {});
+  });
   // Keyboard Shortcuts filtered to this extension: shows the keys as the user has them (bound ones first) and lets them change one
   reg('svnwt.showShortcuts', () => vscode.commands.executeCommand('workbench.action.openGlobalKeybindings', `@ext:${ctx.extension.id}`));
   // the choice is saved in the setting: the next diff opens the same way

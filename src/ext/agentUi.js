@@ -19,12 +19,33 @@ async function setupAgent(ctx, d) {
   const tools = await env.detect();
   const alwaysAllow = new Set(); // task ids whose commands are auto-approved for this VS Code session
 
-  const approveCommand = async (task, cmd) => {
-    if (cfg().get('agent.commandApproval') === 'auto' || alwaysAllow.has(task.id)) return true;
-    const a = await vscode.window.showWarningMessage(`작업 #${task.no} 에이전트가 명령을 실행하려고 합니다.`,
-      { modal: true, detail: `${cmd}\n\n실행 위치: ${task.workPath}` }, '실행', '이 작업에서 항상 허용');
-    if (a === '이 작업에서 항상 허용') alwaysAllow.add(task.id);
-    return !!a;
+  // Commands waiting for the user's answer: task id -> { task, cmd, done(ok, always) }.
+  // The question is a notification, not a modal dialog: a modal one blocked the whole window, so nothing else (another
+  // task's review, a diff) could be looked at while one agent waited. The notification hides after a while; the answer
+  // can be given any time from the task's row in the tree (svnwt.agent.approve), where the task shows "명령 승인 대기".
+  const pendingApprovals = new Map();
+  const ANSWERS = ['실행', '이 작업에서 항상 허용', '거부'];
+  const oneLine = (cmd) => { const s = String(cmd).replace(/\s+/g, ' ').trim(); return s.length > 160 ? s.slice(0, 158) + '…' : s; };
+  const approveCommand = (task, cmd, token) => {
+    if (cfg().get('agent.commandApproval') === 'auto' || alwaysAllow.has(task.id)) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      const entry = { task, cmd };
+      entry.done = (ok, always) => {
+        if (settled) return;
+        settled = true;
+        if (pendingApprovals.get(task.id) === entry) pendingApprovals.delete(task.id);
+        if (ok && always) alwaysAllow.add(task.id);
+        resolve(!!ok);
+      };
+      const prev = pendingApprovals.get(task.id);
+      if (prev) prev.done(false);
+      pendingApprovals.set(task.id, entry);
+      // the agent was stopped while the question was open
+      if (token && token.onCancellationRequested) token.onCancellationRequested(() => entry.done(false));
+      vscode.window.showWarningMessage(`작업 #${task.no} 에이전트가 명령을 실행하려고 합니다: ${oneLine(cmd)}`, ...ANSWERS)
+        .then((a) => { if (a) entry.done(a !== '거부', a === '이 작업에서 항상 허용'); }, () => {}); // closed without an answer: still waiting
+    });
   };
 
   const runner = new AgentRunner(vscode, service, {
@@ -108,6 +129,19 @@ async function setupAgent(ctx, d) {
   reg('svnwt.agent.stop', async (arg) => {
     const t = await d.pickTask(arg, (x) => runner.isRunning(x.id));
     if (!runner.stop(t.id)) vscode.window.showInformationMessage(`작업 #${t.no} 에이전트는 실행 중이 아닙니다.`);
+  });
+
+  // answer a waiting command from the tree row (the notification may be gone, or another one is in front of it)
+  reg('svnwt.agent.approve', async (arg) => {
+    const t = await d.pickTask(arg, (x) => pendingApprovals.has(x.id));
+    const p = pendingApprovals.get(t.id);
+    if (!p) { vscode.window.showInformationMessage(`작업 #${t.no} 에이전트가 승인을 기다리는 명령이 없습니다.`); return; }
+    const pick = await vscode.window.showQuickPick([
+      { label: '$(play) 실행', description: '이번 한 번', v: ANSWERS[0] },
+      { label: '$(check-all) 이 작업에서 항상 허용', description: '이 VS Code 창을 닫을 때까지 이 작업의 명령은 묻지 않음', v: ANSWERS[1] },
+      { label: '$(close) 거부', description: '실행하지 않음 (에이전트는 다른 방법을 찾거나 멈춤)', v: ANSWERS[2] },
+    ], { title: `작업 #${t.no} ${t.title} — 에이전트 명령 승인`, placeHolder: `${oneLine(p.cmd)}   (실행 위치: ${t.workPath})`, ignoreFocusOut: true });
+    if (pick) p.done(pick.v !== ANSWERS[2], pick.v === ANSWERS[1]);
   });
 
   reg('svnwt.agent.openChat', async (arg) => {

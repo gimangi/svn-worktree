@@ -7,6 +7,7 @@ const { spawnSync } = require('child_process');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const REPO = path.resolve(__dirname, '..', '..');
+const PORT = Number(process.env.SVNWT_UI_PORT) || 9333; // as in run.js
 
 function assert(cond, msg) { if (!cond) throw new Error(msg); }
 
@@ -62,9 +63,10 @@ async function scenarios(d, ctx) {
     assert(treeFocus, 'focus moved away from the tree');
     return { note: `제목: ${title}` };
   });
-  await step({ scenario: S2, action: '리뷰 화면 상단 — 상태 상자', expect: '상태에 맞는 다음 단계와 주 버튼 1개 (커밋 대기 → "SVN 커밋…")' }, async () => {
+  await step({ scenario: S2, action: '리뷰 화면 상단 — 상태 상자', expect: '상태 이름(트리·헤더와 같음)과 다음 단계, 주 버튼 1개 (커밋 대기 → "커밋 준비"), "SVN 상태 확인" 버튼 없음' }, async () => {
     const r = await d.webview(`(doc) => ({ title: doc.querySelector('.next-title').textContent, buttons: [...doc.querySelectorAll('.next .actions button')].map((b) => b.textContent + (b.classList.contains('primary') ? '*' : '')), h2: [...doc.querySelectorAll('h2')].map((h) => h.textContent.replace(/\\s*\\(.*$/, '').trim()) })`, 8000, P.report);
     assert(r.buttons.filter((b) => b.endsWith('*')).length === 1, 'primary buttons: ' + r.buttons.join(','));
+    assert(r.title === '커밋 대기' && r.buttons[0] === '커밋 준비*' && !r.buttons.some((b) => /SVN 상태 확인|SVN 커밋…/.test(b)), JSON.stringify(r));
     const at = (name) => r.h2.findIndex((x) => x.startsWith(name));
     assert(at('변경된 파일') >= 0 && at('변경된 파일') + 1 === at('커밋') && at('커밋') + 1 === at('테스트 화면'), 'section order: ' + r.h2.join(', '));
     return { note: `${r.title} · 버튼: ${r.buttons.join(', ')} (*=주 버튼) · 섹션: ${r.h2.join(', ')}` };
@@ -91,6 +93,21 @@ async function scenarios(d, ctx) {
     const tabs = await d.tabs();
     assert(tabs.some((t) => /변경 사항/.test(t)), tabs.join(' | '));
     return { note: tabs.join(' | ') };
+  });
+  await step({ scenario: S2, action: '"모든 변경 사항 보기" 에서 Alt+→ → Esc', expect: '파일 머리줄에 이름 한 번 (SVN 기준 쪽 경로·"R" 없음), 단일 diff 와 같은 키: Esc 로 리뷰 화면' }, async () => {
+    const heads = await d.eval(`[...document.querySelectorAll('.multiDiffEntry .header-content')].map((e) => e.textContent.replace(/\\s+/g, ' ').trim())`);
+    assert(heads.length >= 1 && !heads.some((x) => /[0-9a-f]{40}/.test(x)), 'file headers: ' + heads.join(' | '));
+    const back = await d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].some((a) => /리뷰 화면으로/.test(a.getAttribute('aria-label') || ''))`);
+    assert(back, 'no "리뷰 화면으로" button in the title bar');
+    const p = await d.rect('.multiDiffEntry .monaco-editor .view-lines');
+    assert(p, 'no editor in the multi-file diff');
+    await d.mouse('mousePressed', p.x, p.y); await d.mouse('mouseReleased', p.x, p.y);
+    await sleep(300);
+    await d.key('ArrowRight', { alt: true });
+    await sleep(400);
+    await d.key('Escape');
+    await d.waitFor(`[...document.querySelectorAll('.editor-group-container .tab.active')].some((a) => /^#\\d+ report mul output/.test(a.getAttribute('aria-label') || '') && !/변경 사항/.test(a.getAttribute('aria-label') || ''))`, 8000, 'back on the review');
+    return { note: heads.slice(0, 2).join(' | ') };
   });
   await step({ scenario: S2, action: '트리에서 "add sub function" 펼치기 → 변경 파일 클릭', expect: '파일별 diff (SVN 기준 ↔ worktree)' }, async () => {
     const tw = await d.eval(`(() => { const r = [...document.querySelectorAll('.monaco-list-row')].find((x) => (x.getAttribute('aria-label') || '').includes('add sub function')); const t = r && r.querySelector('.monaco-tl-twistie'); if (!t) return null; const b = t.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2, expanded: r.getAttribute('aria-expanded') }; })()`);
@@ -191,7 +208,7 @@ async function scenarios(d, ctx) {
     assert(now.some((x) => /add sub function/.test(x.active) && !/↔/.test(x.active)), 'review not active: ' + JSON.stringify(now.map((x) => x.active)));
     return { note: `${g.active} → Esc → ${now.find((x) => /add sub function/.test(x.active)).active}` };
   });
-  await step({ scenario: S2, action: '리뷰 화면 안내 줄의 "단축키 보기·바꾸기" (제목줄 키보드 버튼과 같음)', expect: '바로 가기 키 화면이 svnwt 명령으로 걸러져 열리고 Alt+→ 등이 보임' }, async () => {
+  await step({ scenario: S2, action: '리뷰 화면 "변경된 파일" 옆 "단축키" 링크 (제목줄 키보드 버튼과 같음)', expect: '바로 가기 키 화면이 svnwt 명령으로 걸러져 열리고 Alt+→ 등이 보임' }, async () => {
     const hasBtn = await d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].some((a) => /단축키 보기/.test(a.getAttribute('aria-label') || ''))`);
     assert(hasBtn, 'no keyboard button in the review title bar');
     await d.webview(`(doc) => { const a = doc.querySelector('a[data-cmd="shortcuts"]'); if (!a) return null; a.click(); return true; }`, 8000, P.sub);
@@ -211,7 +228,7 @@ async function scenarios(d, ctx) {
   });
   const settingsFile = path.join(path.dirname(ctx.demo), 'ud', 'User', 'settings.json');
   const readSettings = () => { try { return JSON.parse(require('fs').readFileSync(settingsFile, 'utf8')); } catch (_) { return {}; } };
-  const pages = async () => (await (await fetch('http://127.0.0.1:9333/json/list')).json()).filter((t) => t.type === 'page').map((t) => t.title || t.url);
+  const pages = async () => (await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json()).filter((t) => t.type === 'page').map((t) => t.title || t.url);
   await step({ scenario: S2, action: 'diff 제목줄 "새 창으로 분리" → 리뷰 화면에서 다른 파일 클릭', expect: 'diff 가 별도 창으로 옮겨지고 다음 diff 도 그 창에 열림. 방식이 설정에 저장됨' }, async () => {
     await clickTitleButton('/새 창으로 분리/');
     let p = [];
@@ -231,7 +248,7 @@ async function scenarios(d, ctx) {
   });
   await step({ scenario: S2, action: '분리한 diff 창에서 Alt+Shift+← → Alt+Shift+→ → Alt+←', expect: '새 창에서도 svnwt 단축키: 이전 파일, 다음 파일, 이전 변경 (VS Code 기본 동작이 아님)' }, async () => {
     // the separate window is its own page: attach to it and send the keys there
-    const list = await (await fetch('http://127.0.0.1:9333/json/list')).json();
+    const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
     const win = list.find((x) => x.type === 'page' && /mathutil\.h/.test(x.title));
     assert(win, 'diff window: ' + list.map((x) => x.title).join(' | '));
     const { sessionId } = await d.cdp.send('Target.attachToTarget', { targetId: win.id, flatten: true });
@@ -242,7 +259,7 @@ async function scenarios(d, ctx) {
       await d.cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...base }, sessionId);
       await d.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base }, sessionId);
     };
-    const title = async () => (await (await fetch('http://127.0.0.1:9333/json/list')).json()).find((x) => x.id === win.id).title;
+    const title = async () => (await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json()).find((x) => x.id === win.id).title;
     const waitTitle = async (re) => { let t = ''; for (let i = 0; i < 30 && !re.test(t); i++) { await sleep(300); t = await title(); } return t; };
     // a real click into the editor of a focused window (with only textarea.focus() VS Code's own state differs:
     // the main window's group stays the active one and the shortcuts fell through to VS Code)
@@ -320,13 +337,14 @@ async function scenarios(d, ctx) {
 
   // ---------------------------------------------------------------- 3
   const S3 = '3. 메뉴';
-  await step({ scenario: S3, action: '커밋 대기 작업(#4) 우클릭', expect: '상태에 맞는 메뉴만 (worktree 관련은 하나로 묶음)' }, async () => {
+  await step({ scenario: S3, action: '커밋 대기 작업(#4) 우클릭', expect: '상태에 맞는 메뉴만: 커밋 준비 (리뷰 화면 버튼과 같은 이름), changelist 만들기·되돌리기 없음' }, async () => {
     const p = await d.hover('.monaco-list-row', 'docs usage');
     await d.mouse('mousePressed', p.x, p.y, 'right');
     await d.mouse('mouseReleased', p.x, p.y, 'right');
     await sleep(800);
     const items = await d.eval(`[...document.querySelectorAll('.context-view .action-label, .monaco-menu .action-label')].map((e) => e.textContent.trim()).filter(Boolean)`);
-    assert(items.length > 0 && items.length <= 12, 'menu items: ' + items.length);
+    assert(items.length > 0 && items.length <= 10, 'menu items: ' + items.length);
+    assert(items.includes('커밋 준비') && !items.some((i) => /changelist|working copy에서 되돌리기|SVN 커밋…/.test(i)), items.join(', '));
     return { note: `${items.length}개: ${items.join(', ')}` };
   });
   await d.key('Escape');
@@ -336,6 +354,7 @@ async function scenarios(d, ctx) {
     await d.type('SVN Worktree:');
     await sleep(900);
     const items = await quickPickItems();
+    assert(!items.some((i) => /changelist 만들기|보관 기록 삭제|커밋 준비 갱신/.test(i)), items.join(' | '));
     return { note: `${items.length}개: ${items.map((i) => i.replace(/^SVN Worktree: /, '').split(',')[0]).join(', ')}` };
   });
   await d.key('Escape');
@@ -519,11 +538,12 @@ async function scenarios(d, ctx) {
     assert(b[0] === PRIMARY, b.join(', '));
     return { note: `changelist 비움, 알림: ${(await d.notifications()).join(' | ').slice(0, 160)}` };
   });
-  await step({ scenario: S7, action: '커밋 완료된 작업(#1) 리뷰 화면', expect: '"보관 (worktree 정리)" 주 버튼, "SVN 남은 변경 정리…"' }, async () => {
+  await step({ scenario: S7, action: '커밋 완료된 작업(#1) 리뷰 화면', expect: '"보관 (worktree 정리)" 주 버튼과 "변경 사항 보기"만, 드문 것("SVN 남은 변경 정리…", "커밋 완료 취소")은 링크' }, async () => {
     await d.click('.monaco-list-row', 'main에서 mul');
     const r = await d.webview(`(doc) => ({ title: doc.querySelector('.next-title').textContent, buttons: [...doc.querySelectorAll('.next .actions button')].map((b) => b.textContent) })`, 8000, P.sample);
-    assert(/커밋 완료/.test(r.title) && r.buttons.includes('SVN 남은 변경 정리…'), JSON.stringify(r));
-    return { note: `${r.title} · ${r.buttons.join(', ')}` };
+    const links = await d.webview(`(doc) => [...doc.querySelectorAll('.next .sub a')].map((a) => a.textContent)`, 8000, P.sample);
+    assert(r.title === '커밋 완료' && r.buttons[0] === '보관 (worktree 정리)' && r.buttons.length <= 2 && links.includes('SVN 남은 변경 정리…'), JSON.stringify({ r, links }));
+    return { note: `${r.title} · ${r.buttons.join(', ')} · 링크: ${links.join(', ')}` };
   });
   await step({ scenario: S7, action: '"보관 (worktree 정리)" 클릭', expect: '확인 창: 커밋 기록·리뷰·대화는 "보관된 작업"에 남음' }, async () => {
     await d.webview(`(doc) => { doc.querySelector('.next button[data-cmd="remove"]').click(); return true; }`, 8000, P.sample);
@@ -592,14 +612,26 @@ async function scenarios(d, ctx) {
     agentTaskNo = (/#(\d+)/.exec(row) || [])[1];
     return { note: row.replace(/, has actions/, '') };
   });
-  await step({ scenario: S8, action: '에이전트가 run_command 를 요청', expect: '명령과 실행 위치가 보이는 승인 창 (실행 / 이 작업에서 항상 허용)' }, async () => {
-    await d.waitFor(`!!document.querySelector('.monaco-dialog-box')`, 30000, 'approval dialog');
-    const msg = await dialog();
-    assert(/명령을 실행하려고/.test(msg) && /build-ok/.test(msg), msg);
-    return { note: `${msg.slice(0, 160)} [버튼: ${(await dialogButtons()).join(', ')}]` };
+  await step({ scenario: S8, action: '에이전트가 run_command 를 요청', expect: '창을 막지 않는 알림 (실행 / 이 작업에서 항상 허용 / 거부), 트리에 "명령 승인 대기"' }, async () => {
+    await d.waitFor(`[...document.querySelectorAll('.notifications-toasts .notification-list-item-message')].some((e) => /명령을 실행하려고/.test(e.textContent))`, 30000, 'approval notification');
+    const msg = (await d.notifications()).find((m) => /명령을 실행하려고/.test(m)) || '';
+    assert(/build-ok/.test(msg), msg);
+    assert(!(await d.eval(`!!document.querySelector('.monaco-dialog-box')`)), 'a modal dialog blocks the window');
+    const buttons = await d.eval(`[...document.querySelectorAll('.notifications-toasts .notification-list-item')].filter((e) => /명령을 실행하려고/.test(e.textContent)).flatMap((e) => [...e.querySelectorAll('.monaco-button')].map((b) => b.textContent.trim()))`);
+    assert(['실행', '이 작업에서 항상 허용', '거부'].every((b) => buttons.includes(b)), buttons.join(', '));
+    await d.waitFor(`[...document.querySelectorAll('.monaco-list-row')].some((r) => /명령 승인 대기/.test(r.getAttribute('aria-label') || ''))`, 10000, 'waiting row');
+    return { note: `${msg.slice(0, 160)} [버튼: ${buttons.join(', ')}]` };
   });
-  await step({ scenario: S8, action: '"실행" 승인 → 완료까지 대기', expect: '완료 알림, 세션에 도구 실행 기록(✓)과 최종 답변, 작업 커밋' }, async () => {
-    await d.click('.monaco-dialog-box .dialog-buttons .monaco-button', '실행');
+  await step({ scenario: S8, action: '알림을 닫고 트리의 작업 행 ✓ (에이전트 명령 승인…) → "실행" → 완료까지 대기', expect: '알림이 없어도 트리에서 승인, 완료 알림, 세션에 도구 실행 기록(✓)과 최종 답변, 작업 커밋' }, async () => {
+    await d.eval(`[...document.querySelectorAll('.notifications-toasts .codicon-notifications-clear')].forEach((x) => x.click())`);
+    await sleep(500);
+    await d.hover('.monaco-list-row', '명령 승인 대기');
+    const at = await d.eval(`(() => { const r = [...document.querySelectorAll('.monaco-list-row')].find((x) => /명령 승인 대기/.test(x.getAttribute('aria-label') || '')); const a = r && [...r.querySelectorAll('.actions .action-label')].find((x) => /명령 승인/.test(x.getAttribute('aria-label') || '')); if (!a) return null; const b = a.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`);
+    assert(at, 'no approve button on the waiting row');
+    await d.mouse('mouseMoved', at.x, at.y); await sleep(100);
+    await d.mouse('mousePressed', at.x, at.y); await d.mouse('mouseReleased', at.x, at.y);
+    await d.waitFor(`[...document.querySelectorAll('.quick-input-widget .quick-input-list .monaco-list-row')].some((r) => /실행/.test(r.getAttribute('aria-label') || ''))`, 8000, 'approve pick');
+    await d.key('Enter');
     await d.waitFor(`[...document.querySelectorAll('.notifications-toasts .notification-list-item-message')].some((e) => /에이전트 완료/.test(e.textContent))`, 30000, 'done notification');
     await sleep(1200);
     const prefix = agentTaskNo + '-';
@@ -656,18 +688,18 @@ async function scenarios(d, ctx) {
     assert(r.title === '리뷰 대기' && r.buttons[0] === '로컬에 반영' && r.buttons[1] === '커밋 준비', JSON.stringify(r));
     return { note: `${row.replace(/, has actions/, '')} / ${r.title} [${r.buttons.join(', ')}]` };
   });
-  await step({ scenario: S9, action: '"로컬에 반영" 클릭 (빌드 명령: echo)', expect: 'working copy 에는 B 만, changelist 없음, 빌드 출력, 상태 표시줄 "#N 로컬 반영됨", 상태 상자 "로컬에 반영됨"' }, async () => {
+  await step({ scenario: S9, action: '"로컬에 반영" 클릭 (빌드 명령: echo)', expect: 'working copy 에는 B 만, changelist 없음, 빌드 출력, 상태 표시줄 "#N 로컬 반영됨", 상태 상자·헤더·트리 모두 "로컬 반영됨", 되돌리기는 상자의 하나만' }, async () => {
     ctx.svc.setLocalBuild(scopeId, 'echo svnwt-local-build-ok');
     await d.webview(`(doc) => { doc.querySelector('.next button[data-cmd="applyLocal"]').click(); return true; }`, 15000, String(OB.no) + '-');
     await d.waitFor(`[...document.querySelectorAll('.statusbar-item')].some((e) => /로컬 반영됨/.test(e.textContent))`, 90000, 'status bar');
     const readme = fsx.readFileSync(readmeWc, 'utf8');
     assert(/\(B\)/.test(readme) && !/\(A\)/.test(readme) && !/Changelist/.test(svnSt()), readme + svnSt());
     let r = {};
-    for (let i = 0; i < 120 && r.title !== '로컬에 반영됨'; i++) { // the review refreshes after the status bar (slow git on a busy PC)
+    for (let i = 0; i < 120 && r.title !== '로컬 반영됨'; i++) { // the review refreshes after the status bar (slow git on a busy PC)
       await sleep(300);
       r = await d.webview(`(doc) => ({ title: doc.querySelector('.next-title').textContent, buttons: [...doc.querySelectorAll('.next .actions button')].map((b) => b.textContent) })`, 20000, String(OB.no) + '-').catch(() => r);
     }
-    assert(r.title === '로컬에 반영됨' && r.buttons[0] === '커밋 준비', JSON.stringify(r));
+    assert(r.title === '로컬 반영됨' && r.buttons[0] === '커밋 준비', JSON.stringify(r));
     return { note: `${r.title} [${r.buttons.join(', ')}] / ${svnSt().split(/\r?\n/).filter((l) => /^[MAD?]/.test(l)).join(' ')}` };
   });
   await step({ scenario: S9, action: '반영된 상태에서 "커밋 준비" 클릭', expect: 'working copy 에는 B 만 (A 의 changelist 는 잠시 빼 둠), changelist 는 B 이름 하나' }, async () => {

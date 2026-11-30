@@ -128,10 +128,11 @@ async function main() {
     const c = await until(`(doc) => /커밋 2개/.test(doc.querySelector('header').textContent) && doc.querySelectorAll('tr.file').length === 2 && doc.querySelectorAll('li.commit').length === 2 && { mark: ${marked}, parts: [...doc.querySelectorAll('#parts > .part')].map((p) => p.dataset.part).join(' ') }`, 15000);
     check('new commit: header, files and commits follow', !!c.v, `${c.ms} ms`);
     check('new commit: the page was not loaded again', !!c.v && c.v.mark, c.v ? c.v.parts : '');
-    check('sections in order', !!c.v && /^(pv )?header next agent desc files commits runs reviews message$/.test(c.v.parts), c.v ? c.v.parts : '');
+    // sections with nothing in them (no test run, no review yet) are not on the page
+    check('sections in order, empty ones left out', !!c.v && /^header next agent desc files commits message$/.test(c.v.parts), c.v ? c.v.parts : '');
 
     // ---- "탭 유지": the preview note goes, nothing else is touched
-    const pv = await page(`(doc) => { const a = doc.querySelector('.pv a[data-cmd="keep"]'); if (!a) return 'no note'; a.click(); return 'clicked'; }`);
+    const pv = await page(`(doc) => { const a = doc.querySelector('a.pv[data-cmd="keep"]'); if (!a) return 'no note'; a.click(); return 'clicked'; }`);
     const kept = await until(`(doc) => !doc.querySelector('.pv') && { mark: ${marked} }`, 8000);
     check('탭 유지: the preview note is removed in place', pv === 'clicked' && !!kept.v && kept.v.mark, pv);
 
