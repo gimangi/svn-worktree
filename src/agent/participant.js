@@ -112,7 +112,7 @@ function registerParticipant(ctx, deps) {
       if (!result || !result.metadata || !result.metadata.svnwtTask) return [];
       return [
         { prompt: '계속 진행해줘', label: '계속' },
-        { prompt: '지금까지 변경을 스스로 리뷰하고, 문제 없으면 커밋 후 svn_changelist 로 SVN 에 반영해줘', label: '마무리 (리뷰 → changelist)' },
+        { prompt: '지금까지 변경을 커밋하고 svn_changelist 로 커밋 준비 상태로 만들어줘', label: '마무리 (커밋 → changelist)' },
       ];
     },
   };

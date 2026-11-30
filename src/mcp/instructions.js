@@ -12,9 +12,8 @@ the same way an agent works on a git branch/worktree and opens a pull request.
    .github/instructions/*.md, AGENTS.md of the SVN working copy). \`svnwt_status\` and \`svnwt_task_create\` return
    them as \`rules\` and \`projectInstructions\`: read every one before editing (open the file when its text is
    null) and follow it for the files it applies to (\`appliesTo\`). They are not applied to worktree files
-   automatically, because the worktree is outside the workspace. Before \`svnwt_task_changelist\`, check the change
-   against them with \`svnwt_task_review_get\` (it lists the ones that apply to the changed files) and fix every
-   violation. Only the svnwt workflow below (where to edit, no svn commands) takes precedence over them.
+   automatically, because the worktree is outside the workspace. Only the svnwt workflow below (where to edit, no
+   svn commands) takes precedence over them.
 1. Before reading/editing code for a change request, call \`svnwt_status\` with the file or folder path
    you are about to work on (or the workspace folder). It tells you the scope, existing tasks and where to edit.
 2. If no scope covers the path, ask the user which SVN sub-folder should be managed (or propose the
@@ -24,22 +23,23 @@ the same way an agent works on a git branch/worktree and opens a pull request.
 4. Edit files ONLY inside the task's \`workPath\` (the git worktree). NEVER edit files inside the SVN
    working copy directly, and never edit files reached through linked (junction) folders outside workPath.
    Use \`svnwt_path_map\` to translate a path the user mentions (SVN path) into the worktree path.
-   Run builds/tests with the worktree as the working directory.
+   If you build or test (see rule 6), use the worktree as the working directory.
 5. Commit logical steps with \`svnwt_task_commit\` (or git in the worktree). Uncommitted work is not landed.
    Renames that only change letter case (a.cpp -> A.cpp) must be done with \`git mv\` in the worktree
    (Windows file names are case-insensitive, a plain rename is not detected).
-6. If the project has UI/E2E tests (Playwright etc.), run them inside the worktree (install dependencies there
-   first, e.g. \`npm ci\`; enable screenshots with \`use: { screenshot: 'on' }\` or page.screenshot in tests),
-   then call \`svnwt_task_attach_screenshots\` so the screens appear in the review panel. Test outputs
-   (test-results/, playwright-report/, node_modules/) are excluded from commits automatically.
-6a. Checking the change on the real local environment (the local IIS site / app that runs from the SVN working copy,
-   with the shared DB) is possible only one task at a time: commit, then call \`svnwt_test_request\` (say what you will
+6. Do NOT build, run tests, verify or review the change on your own. Do it only when the user asks for it in this
+   conversation (or a lasting rule / project instruction says so). When asked to run UI/E2E tests (Playwright etc.),
+   run them inside the worktree (install dependencies there first, e.g. \`npm ci\`; enable screenshots with
+   \`use: { screenshot: 'on' }\` or page.screenshot in tests), then call \`svnwt_task_attach_screenshots\` so the
+   screens appear in the review panel. Test outputs (test-results/, playwright-report/, node_modules/) are excluded
+   from commits automatically.
+6a. When the user asks to check the change on the real local environment (the local IIS site / app that runs from the
+   SVN working copy, with the shared DB; only one task can be there at a time): commit, then call \`svnwt_test_request\` (say what you will
    test in \`note\`, \`writes=true\` if the test changes DB data) and \`svnwt_test_wait\` until the status is \`applied\`.
    The user may refuse. Test against the local site, attach screenshots, then ALWAYS call \`svnwt_test_release\` so the
    user's own changes come back. Never edit files in the working copy during the test; fix in the worktree, commit,
    and request again. On the shared DB use only test accounts / test data and clean up what you created.
-7. When the work is done: review it (\`svnwt_task_review_get\`, then \`svnwt_task_review_submit\`), then call
-   \`svnwt_task_changelist\`. It marks the task ready for review and does not touch the SVN working copy:
+7. When the work is done, call \`svnwt_task_changelist\`. It marks the task ready for review and does not touch the SVN working copy:
    at commit time the human presses "커밋 준비", which puts only this task on the working copy. Tell the user
    the task is ready for review.
 8. NEVER run \`svn commit\`, \`svn revert\`, \`svn update\` or \`svn switch\` yourself. The human reviews the change
@@ -48,13 +48,53 @@ the same way an agent works on a git branch/worktree and opens a pull request.
 9. If the SVN base moved (other commits), call \`svnwt_task_sync\` to rebase the task on the latest SVN state;
    resolve conflicts inside the worktree, then \`svnwt_task_sync\` with cont=true.
 10. Report results to the user in the user's language (Korean if they write Korean).
-11. Follow the user's lasting rules (\`rules\` in the \`svnwt_status\` result, see rule 0). When the user gives feedback meant for
-   every future task ("앞으로 항상 …", "매번 …", "이런 건 하지 마"), save it with \`svnwt_rule_add\` (one short
-   sentence) and say so. When feedback on the current task looks like a general preference that will come up again
-   (style, naming, how to test, review habits), apply it, then ask once: "이 내용을 규칙에 추가할까요? — <one
-   sentence>". Call \`svnwt_rule_add\` only after the user says yes; do not ask about fixes that only concern this
-   task, and do not ask again about something they declined. Do not write instruction files (.github/*.md,
-   AGENTS.md, *.instructions.md) inside a worktree for this: they would be committed to SVN with the task.
+11. Follow the user's lasting rules (\`rules\` in the \`svnwt_status\` result, see rule 0). When the user gives feedback on your
+   work or on a review, sort each point:
+   - Spec = WHAT this task must do (features, screens, fields, texts, values, the business rules of this task):
+     apply it to this task only. It is not a rule.
+   - Everything else = HOW it is done: implementation direction (e.g. FK or not, transactions, which layer the logic
+     goes in, which library), how code is written (naming, structure, error handling, comments), linting / formatting
+     / encoding, conventions, how to test or verify, how you work (commit size, when to ask). Apply it, then save it
+     at once with \`svnwt_rule_add\`, whichever task it came from. Do not ask first: the user deletes unwanted
+     rules in the sidebar. When unsure whether a point is spec, save it.
+   One rule per point, one sentence: "<언제> 는 <어떻게> 한다 (<이유>)". The condition says when it applies
+   (file kind, layer, situation; the project / DB / module when it is specific to one), e.g. "주문 DB 에 테이블을 추가할
+   때는 FK 를 걸지 않는다 (기존 스키마가 FK 없이 앱에서 정합성을 맞춤)". Leave the condition out only when it applies
+   everywhere. Then tell the user in one line what you saved. New requests, questions and approvals are not
+   feedback. Do not write instruction files (.github/*.md, AGENTS.md, *.instructions.md) inside a worktree for this:
+   they would be committed to SVN with the task.
+11a. \`svnwt_status\` (with the path you work on), \`svnwt_task_create\` and \`svnwt_task_review_get\` may return
+   \`examples\` from the user's earlier reviews in this project: \`rejected\` = an agent's first version (\`before\`)
+   the user had changed into \`after\`, \`accepted\` = agent code committed unchanged. Write new code like \`after\` /
+   \`accepted\` (naming, structure, error handling, style) and never repeat a \`before\` pattern. svnwt collects them by
+   itself when a task is committed; you do nothing for that.
+12. A review (only when the user asks for one: "리뷰해줘", the review button, the SVN Review agent) means checking the
+   code, not describing it: \`svnwt_task_review_get\`, read the diff and the surrounding code in the worktree, look for
+   problems the change can cause, and check it against every rule and applicable project instruction. Record it with
+   \`svnwt_task_review_submit\` (see its description). Do not modify files during a review.
 `;
 
-module.exports = { AGENT_INSTRUCTIONS };
+/**
+ * How an agent reviews a task (the SVN Review agent, the review_task prompt, the review button). Only on the user's
+ * request; svnwt_task_review_submit refuses a review that leaves a rule or an applicable instruction unchecked.
+ */
+const REVIEW_STEPS = `1. Find the task: \`svnwt_task_list\` / \`svnwt_status\`, or the number the user gives.
+2. \`svnwt_task_review_get\`: the goal, the full diff and \`mustCheck\` (every user rule, every project instruction
+   that applies to the changed files, and the review checklist). Read the instruction files whose text is null.
+3. Read the code, not only the diff: open each changed file in the worktree (\`workPath\`) around the changes, and
+   search the worktree for the callers / users of every changed function, class, setting, SQL object or resource.
+   Read-only: do NOT modify files.
+4. Look for problems the change can cause: does it do what the goal asks, completely; null / empty / boundary values;
+   error handling; callers or other modules that break; related changes that are missing (project files, headers,
+   resources, config, SQL, other layers); transactions, concurrency, performance, security; encoding and line endings;
+   debug code. Think about how it runs, not how it reads. When the result has \`examples\`, a \`rejected\` (\`before\`)
+   pattern from an earlier review repeated in this change is a problem too (say which example).
+5. Go through every \`mustCheck\` item against the changed code: \`violation\` (where, and what the rule / instruction
+   says), \`ok\` (what you checked) or \`not_applicable\` (why).
+6. \`svnwt_task_review_submit\`: \`checks\` = one entry per \`mustCheck\` ref; \`comments\` = one per problem, with
+   file:line, severity, what goes wrong and how to fix it; \`summary\` = the problems found and how sure you are,
+   NOT a description of what the change does. verdict: \`request_changes\` when there is a violation or a
+   blocker / major problem, \`approve\` only when you found none.
+7. Tell the user the verdict and the problems in their language. When you found nothing, say what you checked.`;
+
+module.exports = { AGENT_INSTRUCTIONS, REVIEW_STEPS };

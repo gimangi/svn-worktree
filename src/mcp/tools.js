@@ -1,6 +1,8 @@
 'use strict';
 const path = require('path');
 const { summarizeDirty } = require('../core/service');
+const { REVIEW_STEPS } = require('./instructions');
+const examples = require('../core/examples');
 
 const str = (description) => ({ type: 'string', description });
 const bool = (description) => ({ type: 'boolean', description });
@@ -13,9 +15,62 @@ function safeInstructions(svc, scope, files = null) {
   try { return svc.projectInstructions(scope, { files }); } catch (_) { return []; }
 }
 
+/** `examples` field (good / bad examples from earlier reviews) for a result; {} when there is none. */
+async function examplesField(svc, opts) {
+  try {
+    const ex = examples.forTool(await svc.examplesFor(opts));
+    return ex ? { examples: ex } : {};
+  } catch (_) { return {}; }
+}
+
 /**
  * Tool table. handler(service, args, ctx) => result object (serialized as JSON text).
  */
+/** What a review checks besides the rules and instructions (refs C1…). */
+const REVIEW_CHECKLIST = [
+  'Goal: does the change do what the task description asks, completely?',
+  'Bugs: null / empty / boundary values, error handling, resource leaks, transactions, concurrency.',
+  'Callers and other modules: search the worktree for the users of every changed function, class, setting, SQL object or resource. Does anything break?',
+  'Missing related changes: project files (.csproj / .vcxproj / .sln), headers, resources, config, SQL, other layers.',
+  'Encoding and line endings kept (CP949 / UTF-8, CRLF), no unrelated reformatting, no debug code, secrets or generated files.',
+  'UI changes: if testRuns exist for the current commit, open the screenshots; otherwise read the UI code paths.',
+];
+
+/**
+ * Everything a review must go through, with refs for svnwt_task_review_submit's `checks`: every user rule (R1…),
+ * every project instruction that applies to the changed files (I1…) and the checklist (C1…).
+ */
+async function reviewItems(svc, ref) {
+  const info = await svc.taskInfo(ref, { checkSvn: false });
+  const instructions = safeInstructions(svc, info.task.scopeId, info.files.map((f) => f.path));
+  const items = [
+    ...svc.listRules().map((r, i) => ({ ref: `R${i + 1}`, kind: 'rule', text: r.text })),
+    ...instructions.map((x, i) => ({ ref: `I${i + 1}`, kind: 'instruction', text: x.file, appliesTo: x.appliesTo })),
+    ...REVIEW_CHECKLIST.map((text, i) => ({ ref: `C${i + 1}`, kind: 'checklist', text })),
+  ];
+  return { info, instructions, items };
+}
+
+/** Why a submitted review is not a review yet (empty = fine). */
+function reviewProblems(items, a) {
+  const checks = Array.isArray(a.checks) ? a.checks : [];
+  const key = (r) => String(r || '').trim().toUpperCase();
+  const byRef = new Map(checks.map((c) => [key(c.ref), c]));
+  const out = [];
+  const missing = items.filter((it) => !byRef.has(it.ref));
+  if (missing.length) out.push(`checks has no entry for ${missing.map((it) => `${it.ref} (${it.text})`).join('; ')}.`);
+  const noNote = items.filter((it) => byRef.has(it.ref) && !String(byRef.get(it.ref).note || '').trim());
+  if (noNote.length) out.push(`note (what you checked and where, or why it does not apply) is empty for ${noNote.map((it) => it.ref).join(', ')}.`);
+  const bad = checks.filter((c) => !['ok', 'violation', 'not_applicable'].includes(c.result));
+  if (bad.length) out.push(`result must be ok / violation / not_applicable (${bad.map((c) => c.ref).join(', ')}).`);
+  if (!String(a.summary || '').trim()) out.push('summary is empty.');
+  const serious = (a.comments || []).filter((c) => c.severity === 'blocker' || c.severity === 'major');
+  if (a.verdict === 'approve' && (checks.some((c) => c.result === 'violation') || serious.length)) {
+    out.push('verdict approve with a violation or a blocker / major comment: use request_changes.');
+  }
+  return out;
+}
+
 const TOOLS = [
   {
     name: 'svnwt_status',
@@ -31,10 +86,15 @@ const TOOLS = [
       const locks = svc.locks().map((l) => ({ scope: l.scope, lock: l.name, op: l.op, pid: l.pid, runningSec: Math.round(l.since / 1000), holderAlive: l.alive, stale: l.stale }));
       const touched = [...new Set(locations.map((l) => l.scope || (l.task ? svc.resolveTask(l.task).scope.id : null)).filter(Boolean))];
       const instructionScopes = touched.length ? touched : scopes.length === 1 ? [scopes[0].id] : [];
+      // examples for the path asked about: the task it is in, or the scope folder / file
+      const at = a.path ? locations[0] : null;
+      const ex = at && at.task ? await examplesField(svc, { task: at.task, files: at.rel ? [at.rel] : null })
+        : at && at.scope ? await examplesField(svc, { scope: at.scope, files: [at.rel || ''] }) : {};
       return {
         ok: true, git: envInfo.git.version, svn: envInfo.svn.version, locations, scopes, tasks, locks,
         rules: svc.listRules().map((r) => r.text),
         projectInstructions: instructionScopes.map((id) => ({ scope: id, files: safeInstructions(svc, id) })).filter((x) => x.files.length),
+        ...ex,
         mustFollow: MUST_FOLLOW,
         hint: scopes.length === 0
           ? 'No scope yet: ask the user which SVN folder to manage, then call svnwt_scope_init.'
@@ -62,7 +122,7 @@ const TOOLS = [
   },
   {
     name: 'svnwt_task_create',
-    description: 'Create an isolated task: a git branch + worktree from the latest SVN base. Returns workPath — do ALL edits, builds and tests there, never in the SVN working copy.',
+    description: 'Create an isolated task: a git branch + worktree from the latest SVN base. Returns workPath — do ALL edits there (and builds / tests, when the user asks for them), never in the SVN working copy.',
     inputSchema: {
       type: 'object', required: ['title'], properties: {
         scope: str('Scope id or any path inside the scope. Optional when only one scope exists.'),
@@ -76,8 +136,9 @@ const TOOLS = [
         ...t,
         rules: svc.listRules().map((r) => r.text),
         projectInstructions: safeInstructions(svc, t.scopeId),
+        ...(await examplesField(svc, { scope: t.scopeId, files: [] })),
         mustFollow: MUST_FOLLOW,
-        next: `Edit files only under ${t.workPath}, following every rule and project instruction above. Commit with svnwt_task_commit. When done: svnwt_task_review_get (check the change against rules / projectInstructions, fix violations) -> svnwt_task_changelist.`,
+        next: `Edit files only under ${t.workPath}, following every rule and project instruction above. Commit with svnwt_task_commit. When done: svnwt_task_changelist. Build, test or review only when the user asks.`,
       };
     },
   },
@@ -135,10 +196,10 @@ const TOOLS = [
   },
   {
     name: 'svnwt_rule_add',
-    description: 'Save a lasting rule the user gave ("앞으로 항상 …", "매번 …", "이런 건 하지 마"). For feedback that only looks general, ask the user "규칙에 추가할까요?" first and call this only after their yes. Rules apply to every later task and the user sees them in the SVN Worktree sidebar. Use this instead of writing instruction files (.github/*.md, AGENTS.md) inside a worktree: those would be committed to SVN with the task.',
+    description: 'Save a lasting rule from the user\'s feedback on your work or a review, on any task, without asking first. Every point that is not spec (spec = what this task must do: features, screens, fields, texts, values) is a rule: implementation direction (FK or not, transactions, layers, libraries), code writing, linting / formatting, conventions, testing, how you work. When unsure, save it. One point per call, as "<언제> 는 <어떻게> 한다 (<이유>)" (condition = file kind / layer / situation / project; omit only when it applies everywhere). Then tell the user what you saved. Rules apply to every later task; the user deletes unwanted ones in the SVN Worktree sidebar. Use this instead of writing instruction files (.github/*.md, AGENTS.md) inside a worktree: those would be committed to SVN with the task.',
     inputSchema: {
       type: 'object', required: ['text'], properties: {
-        text: str('The rule, one short sentence in the user\'s language.'), why: str('Optional: what the user said that led to it.'),
+        text: str('The rule, one sentence in the user\'s language: "<언제> 는 <어떻게> 한다 (<이유>)".'), why: str('Optional: what the user said that led to it.'),
         task: str('Task the feedback was given on (id or number).'),
       },
     },
@@ -169,10 +230,10 @@ const TOOLS = [
   },
   {
     name: 'svnwt_task_review_get',
-    description: 'Get everything needed to review a task like a pull request: task goal, commits, file list and full diff. Review for correctness, side effects on other code, missing changes, and coding style; then call svnwt_task_review_submit.',
+    description: 'Get everything needed to review a task like a pull request (only when the user asks for a review): goal, commits, files, full diff, project instructions, `mustCheck` (the items the review has to go through) and `howToReview`. A review looks for problems in the code (read the changed files and their callers in the worktree) and checks every mustCheck item; it does not describe the change. Then call svnwt_task_review_submit.',
     inputSchema: { type: 'object', required: ['task'], properties: { task: TASK, maxChars: { type: 'number', description: 'Diff truncation (default 80000).' } } },
     async handler(svc, a) {
-      const info = await svc.taskInfo(a.task, { checkSvn: false });
+      const { info, instructions, items } = await reviewItems(svc, a.task);
       const d = await svc.diffTask(a.task, { maxChars: a.maxChars || 80000 });
       const unc = summarizeDirty(info.worktree.dirty);
       const reviews = svc.listReviews(a.task);
@@ -185,40 +246,55 @@ const TOOLS = [
         // the last 3 runs, 10 screenshots each (all of them grew with every test round)
         testRuns: svc.listArtifacts(a.task).slice(-3).map((r) => ({ id: r.id, at: r.at, title: r.title, status: r.status, failedTests: r.failedTests, staleCommit: r.commit !== info.tip, files: r.items.slice(0, 10).map((x) => ({ caption: x.caption, path: x.file })), ...(r.items.length > 10 ? { moreFiles: r.items.length - 10 } : {}) })),
         diff: d.diff, truncated: d.truncated,
-        rules: svc.listRules().map((r) => r.text),
-        projectInstructions: safeInstructions(svc, info.task.scopeId, info.files.map((f) => f.path)),
-        checklist: [
-          'Every user rule (rules) and every project instruction that applies to the changed files (projectInstructions) is followed. Name each violation; fix it in the worktree (or say why it cannot be) before svnwt_task_changelist.',
-          'Does the change do what the task description asks, completely?',
-          'Bugs: null/edge cases, error handling, resource leaks, concurrency.',
-          'Impact on callers / other modules in the SVN tree (search outside the diff if needed).',
-          'Build/test: are project files, headers, resources updated together?',
-          'Encoding/line endings preserved (CP949/UTF-8, CRLF) and no unrelated reformatting.',
-          'No debug code, secrets, or generated files.',
-          'UI changes: are there test screenshots (testRuns) for the current commit? Open the image files to check the screens if needed.',
-        ],
+        // the instruction texts (mustCheck I… names their files); text null = open the file
+        projectInstructions: instructions,
+        // earlier corrections in the same files: the same mistake again is a problem to report
+        ...(await examplesField(svc, { task: a.task, files: info.files.map((f) => f.path) })),
+        mustCheck: items,
+        howToReview: REVIEW_STEPS,
       };
     },
   },
   {
     name: 'svnwt_task_review_submit',
-    description: 'Record a review result for a task (shown in the SVN Worktree review panel).',
+    description: 'Record a review (shown in the SVN Worktree review panel), after checking the code. `checks` needs one entry per `mustCheck` ref of svnwt_task_review_get, each with a note; a review that misses one is refused. `comments` = the problems found. `summary` = the findings, not a description of the change. approve is refused when there is a violation or a blocker / major comment.',
     inputSchema: {
-      type: 'object', required: ['task', 'verdict', 'summary'], properties: {
+      type: 'object', required: ['task', 'verdict', 'summary', 'checks'], properties: {
         task: TASK,
         verdict: { type: 'string', enum: ['approve', 'request_changes', 'comment'] },
-        summary: str('Overall review summary (markdown).'),
+        summary: str('The problems found and how sure you are (markdown). Not a description of what the change does.'),
+        checks: {
+          type: 'array', description: 'One entry per mustCheck ref (R… rules, I… project instructions, C… checklist).',
+          items: {
+            type: 'object', required: ['ref', 'result', 'note'], properties: {
+              ref: str('mustCheck ref, e.g. "R1", "I2", "C3".'),
+              result: { type: 'string', enum: ['ok', 'violation', 'not_applicable'] },
+              note: str('violation: where (file:line) and what the rule / instruction says. ok: what you checked. not_applicable: why.'),
+            },
+          },
+        },
         comments: {
           type: 'array', items: {
             type: 'object', required: ['file', 'body'], properties: {
               file: str('Path relative to scope.'), line: { type: 'number' },
-              severity: { type: 'string', enum: ['blocker', 'major', 'minor', 'info'] }, body: str('Comment (markdown).'),
+              severity: { type: 'string', enum: ['blocker', 'major', 'minor', 'info'] }, body: str('What goes wrong (when, with which input) and how to fix it (markdown).'),
             },
           },
         },
       },
     },
-    handler: (svc, a) => svc.submitReview(a.task, { verdict: a.verdict, summary: a.summary, comments: a.comments || [], reviewer: 'copilot' }),
+    async handler(svc, a) {
+      const { items } = await reviewItems(svc, a.task);
+      const problems = reviewProblems(items, a);
+      if (problems.length) throw new Error(`Review not recorded. ${problems.join(' ')} Check those items against the code (svnwt_task_review_get: mustCheck, howToReview) and submit again.`);
+      const byRef = new Map(items.map((it) => [it.ref, it]));
+      const checks = a.checks.map((c) => {
+        const ref = String(c.ref).trim().toUpperCase();
+        const it = byRef.get(ref);
+        return { ref, kind: it ? it.kind : 'other', item: it ? it.text : '', result: c.result, note: c.note };
+      });
+      return svc.submitReview(a.task, { verdict: a.verdict, summary: a.summary, comments: a.comments || [], checks, reviewer: 'copilot' });
+    },
   },
   {
     name: 'svnwt_task_attach_screenshots',
@@ -321,13 +397,13 @@ const PROMPTS = [
     name: 'start_task',
     description: 'Start an isolated svnwt task for a change request',
     arguments: [{ name: 'request', description: 'What to change', required: true }],
-    text: (a) => `Use the svnwt tools for this change request. First call svnwt_status for the relevant path, create (or reuse) a task with svnwt_task_create, then implement the change ONLY inside the task workPath, build/test there, and commit with svnwt_task_commit. Finally review it and produce the SVN changelist with svnwt_task_changelist.\n\nRequest: ${a.request || ''}`,
+    text: (a) => `Use the svnwt tools for this change request. First call svnwt_status for the relevant path, create (or reuse) a task with svnwt_task_create, then implement the change ONLY inside the task workPath and commit with svnwt_task_commit. Finally produce the SVN changelist with svnwt_task_changelist. Build, test or review only if the request asks for it.\n\nRequest: ${a.request || ''}`,
   },
   {
     name: 'review_task',
     description: 'Review an svnwt task like a pull request',
     arguments: [{ name: 'task', description: 'Task id', required: true }],
-    text: (a) => `Review svnwt task "${a.task}" like a GitHub pull request. Call svnwt_task_review_get, read surrounding code in the worktree when needed, then call svnwt_task_review_submit with a verdict, a summary and file/line comments. Do not modify files during the review.`,
+    text: (a) => `Review svnwt task "${a.task}" like a GitHub pull request: find the problems in the code, do not describe the change. Do not modify files during the review.\n\n${REVIEW_STEPS}`,
   },
   {
     name: 'finish_task',

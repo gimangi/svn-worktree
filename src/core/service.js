@@ -14,6 +14,7 @@ const os = require('os');
 const path = require('path');
 const proc = require('./proc');
 const rules = require('./rules');
+const examples = require('./examples');
 const projectInstructions = require('./instructions');
 const { decode } = proc;
 const { Git } = require('./git');
@@ -61,6 +62,10 @@ function summarizeDirty(dirty, max = 30) {
     dirtyMore: `${list.length - max} more not listed. Most are under: ${top.join(', ')}. Build output that SVN should ignore? Do not commit it; tell the user.`,
   };
 }
+/** "mtime:size" of a file or folder, "-" when it is not there: to tell whether it changed without reading it. */
+function statKey(p) {
+  try { const s = fs.statSync(p); return `${s.mtimeMs}:${s.size}`; } catch (_) { return '-'; }
+}
 const toPosix = (p) => p.split(path.sep).join('/');
 const relPosix = (base, p) => toPosix(path.relative(base, p));
 const fromPosix = (base, rel) => path.join(base, ...rel.split('/'));
@@ -80,6 +85,22 @@ function readFileOrNull(p) {
   } catch (_) {
     return null;
   }
+}
+
+/**
+ * Remove the empty folders under `dir` (deepest first) and `dir` itself when it ends up empty. Files are never
+ * removed: returns the ones left (what the user put in a folder the task added, build output, ...).
+ */
+function pruneEmptyDirs(dir) {
+  let ents;
+  try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return []; }
+  const left = [];
+  for (const e of ents) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) left.push(...pruneEmptyDirs(p)); else left.push(p);
+  }
+  if (!left.length) { try { fs.rmdirSync(dir); } catch (_) { /* in use: stays, empty */ } }
+  return left;
 }
 
 function now() { return new Date().toISOString(); }
@@ -126,14 +147,15 @@ class Service {
   }
 
   // ------------------------------------------------------------ scopes
+  // Looked up on every refresh, a dozen times each (resolveTask, findByPath …): one stat per file unless it changed.
   listScopes() {
-    const reg = store.loadRegistry();
-    return reg.scopes.map((s) => this._loadScope(s.home)).filter(Boolean);
+    const reg = store.readJsonCached(path.join(store.appHome(), 'registry.json'), null);
+    const scopes = reg && Array.isArray(reg.scopes) ? reg.scopes : [];
+    return scopes.map((s) => this._loadScope(s.home)).filter(Boolean);
   }
 
   _loadScope(home) {
-    const s = store.readJson(path.join(home, 'scope.json'), null);
-    return s;
+    return store.readJsonCached(path.join(home, 'scope.json'), null);
   }
 
   _saveScope(scope) {
@@ -266,6 +288,7 @@ class Service {
    */
   async refreshScope(ref, opts = {}) {
     const scope = this.resolveScope(ref);
+    if (opts.svnUpdate) this._assertNoUnsavedWc(scope, 'svn update 를 하지');
     return store.withLock(path.join(scope.home, 'lock'), () => this._snapshot(scope, opts), { op: `${scope.id}: SVN 기준 읽기 (snapshot${opts.svnUpdate ? ' + svn update' : ''})` });
   }
 
@@ -422,12 +445,14 @@ class Service {
 
   _listTaskFiles(scope) {
     const dir = path.join(scope.home, 'tasks');
-    let names = [];
-    try { names = fs.readdirSync(dir); } catch (_) { return []; }
-    // tasks/<id>.json only (not <id>.reviews.json / <id>.artifacts.json)
     // Every lookup (resolveTask, findByPath, listTasks …) lists all tasks, archived ones included, and a refresh does
     // a dozen lookups: reading and parsing every file each time (~1 ms per file with the virus scanner) blocked the
     // extension host for seconds. Parsed files are kept while their size and mtime stay the same; callers get copies.
+    // (The folder's modification time cannot stand in for the stat per file: replacing a file does not always
+    // change it, measured on NTFS.)
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch (_) { return []; }
+    // tasks/<id>.json only (not <id>.reviews.json / <id>.artifacts.json)
     const cache = this._taskCache || (this._taskCache = new Map());
     const out = [];
     for (const n of names) {
@@ -622,17 +647,134 @@ class Service {
     return task;
   }
 
-  async _worktreeState(scope, task) {
+  // ------------------------------------------------------------ reading git state without starting git
+  // Starting a process is the expensive part of a refresh: on a PC with a virus scanner about 100 ms per git
+  // command, some 35 ms of it inside spawn(), which blocks the calling process (the extension host, where Copilot
+  // runs too). A refresh of the review used 12 of them, changed or not. What the review and the tree show follows
+  // from a few files of the repository, so their stat tells whether anything has to be asked again.
+  /**
+   * Changes whenever one of the refs may have moved: stat of the loose ref files and of packed-refs.
+   * null = cannot tell (a ref storage that is not files): callers then ask git every time.
+   */
+  _refStamp(scope, refs) {
+    const gd = scope && scope.gitDir;
+    if (!gd) return null;
+    if (statKey(path.join(gd, 'reftable')) !== '-') return null;
+    return [statKey(path.join(gd, 'packed-refs')), ...refs.map((r) => statKey(path.join(gd, ...String(r).split('/'))))].join('|');
+  }
+
+  /** The git directory of a linked worktree (<repo>/worktrees/<name>), from its .git file. null = ask git. */
+  _wtGitDir(workPath) {
+    const dot = path.join(workPath, '.git');
+    try {
+      if (fs.statSync(dot).isDirectory()) return dot;
+      const m = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dot, 'utf8'));
+      return m ? path.resolve(workPath, m[1]) : null;
+    } catch (_) { return null; }
+  }
+
+  /**
+   * Uncommitted files, branch and rebase/merge state of the task's worktree.
+   * maxAgeMs > 0 (the review and the tree): a `git status` not older than that is used again while the worktree's
+   * index, HEAD and branch are unchanged. Edits change none of those, so whoever knows about one calls
+   * worktreeTouched. Without maxAgeMs (every operation, every MCP tool) git status runs each time.
+   */
+  async _worktreeState(scope, task, { maxAgeMs = 0 } = {}) {
     const git = await this.git(scope);
     if (!fs.existsSync(task.workPath)) return { exists: false, dirty: [], head: null, rebasing: false };
-    const st = await git.raw(['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: task.workPath });
-    const dirty = decode(st.stdout).split('\0').filter(Boolean).filter((l) => /^.. /.test(l)).map((l) => ({ code: l.slice(0, 2), path: l.slice(3) }));
-    const head = decode((await git.raw(['symbolic-ref', '-q', '--short', 'HEAD'], { cwd: task.workPath })).stdout).trim() || null;
-    const gd = decode((await git.raw(['rev-parse', '--git-dir'], { cwd: task.workPath })).stdout).trim();
-    const gdAbs = gd ? path.resolve(task.workPath, gd) : null;
+    let gdAbs = this._wtGitDir(task.workPath);
+    let head; // undefined: not read yet
+    if (gdAbs) {
+      try {
+        const h = fs.readFileSync(path.join(gdAbs, 'HEAD'), 'utf8').trim();
+        const m = /^ref:\s*(.+)$/.exec(h);
+        if (m) head = m[1].replace(/^refs\/(heads|tags|remotes)\//, '');
+        else if (/^[0-9a-f]{40,64}$/i.test(h)) head = null; // detached
+      } catch (_) { /* ask git */ }
+    }
+    // what git status compares the files with: the index, HEAD (and the branch it points to), the ignore rules
+    const refs = gdAbs && head !== undefined ? this._refStamp(scope, ['refs/heads/' + task.branch]) : null;
+    const stamp = refs ? [refs, statKey(path.join(gdAbs, 'index')), statKey(path.join(gdAbs, 'HEAD')), statKey(path.join(scope.gitDir, 'info', 'exclude'))].join('|') : null;
+    const cache = this._wtCache || (this._wtCache = new Map());
+    const k = key(task.workPath);
+    const hit = cache.get(k);
+    const flying = this._wtFlying || (this._wtFlying = new Map());
+    const fk = `${k}\n${stamp}`;
+    let dirty;
+    if (maxAgeMs > 0 && stamp && hit && hit.stamp === stamp && Date.now() - hit.at < maxAgeMs) dirty = hit.dirty;
+    else if (maxAgeMs > 0 && stamp && flying.has(fk)) dirty = await flying.get(fk); // the tree and the review ask at the same moment
+    else {
+      const at = Date.now();
+      // GIT_OPTIONAL_LOCKS=0: status must not take index.lock to save the refreshed index. A `git add` / `git commit`
+      // of the agent at that moment would fail with "index.lock: File exists".
+      const p = git.raw(['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: task.workPath, env: { GIT_OPTIONAL_LOCKS: '0' } }).then((st) => {
+        const list = decode(st.stdout).split('\0').filter(Boolean).filter((l) => /^.. /.test(l)).map((l) => ({ code: l.slice(0, 2), path: l.slice(3) }));
+        if (stamp && st.code === 0) cache.set(k, { stamp, at, dirty: list }); else cache.delete(k);
+        return list;
+      });
+      if (stamp) flying.set(fk, p);
+      try { dirty = await p; } finally { if (flying.get(fk) === p) flying.delete(fk); }
+    }
+    if (head === undefined) head = decode((await git.raw(['symbolic-ref', '-q', '--short', 'HEAD'], { cwd: task.workPath })).stdout).trim() || null;
+    if (!gdAbs) {
+      const gd = decode((await git.raw(['rev-parse', '--git-dir'], { cwd: task.workPath })).stdout).trim();
+      gdAbs = gd ? path.resolve(task.workPath, gd) : null;
+    }
     const rebasing = !!gdAbs && (fs.existsSync(path.join(gdAbs, 'rebase-merge')) || fs.existsSync(path.join(gdAbs, 'rebase-apply')));
     const merging = !!gdAbs && fs.existsSync(path.join(gdAbs, 'MERGE_HEAD'));
-    return { exists: true, dirty, head, rebasing, merging };
+    return { exists: true, dirty: dirty.map((d) => ({ code: d.code, path: d.path })), head, rebasing, merging };
+  }
+
+  /**
+   * Files in a worktree were edited, created or deleted (all worktrees when no task is given): the next read of the
+   * task runs git status again instead of using what it has.
+   */
+  worktreeTouched(ref) {
+    if (!this._wtCache) return;
+    if (!ref) { this._wtCache.clear(); return; }
+    try { this._wtCache.delete(key(this.resolveTask(ref).task.workPath)); } catch (_) { this._wtCache.clear(); }
+  }
+
+  /**
+   * What the review and the tree show of a task's commits: tip, base, changed files, commit list, ahead / behind.
+   * All of it follows from two refs (the task branch, or the ref an archived task keeps, and svn-base), so it is
+   * kept until the files holding those refs change (30 s at most). A refresh with nothing new starts no git process.
+   */
+  async _rangeView(scope, task) {
+    const archived = task.status === 'archived';
+    const ref = archived ? (task.archive && task.archive.ref) : 'refs/heads/' + task.branch;
+    const stamp = ref ? this._refStamp(scope, [ref, BASE_REF]) : null;
+    const cache = this._viewCache || (this._viewCache = new Map());
+    const k = `${key(scope.gitDir || scope.home)}\n${task.id}`;
+    const want = stamp && [stamp, archived, task.baseCommit || '', (archived && task.archive && task.archive.base) || ''].join('|');
+    const hit = cache.get(k);
+    // asked again after 30 s whatever the stat says: a file system with coarse modification times (2 s on FAT /
+    // exFAT, some network shares) can hide a change that follows the last one closely
+    if (want && hit && hit.want === want && Date.now() - hit.at < 30000) return structuredClone(hit.v);
+    const flying = this._viewFlying || (this._viewFlying = new Map());
+    const fk = `${k}\n${want}`;
+    if (want && flying.has(fk)) return structuredClone(await flying.get(fk)); // the tree and the review ask at the same moment
+    const p = (async () => {
+      const at = Date.now();
+      const { git, tip, base } = await this._range(scope, task);
+      const [stats, names, log, count] = await Promise.all([
+        git.numstat(base, tip),
+        git.nameStatus(base, tip),
+        git.buf(['log', '--format=%H%x1f%an%x1f%aI%x1f%s', `${base}..${tip}`]),
+        archived ? null : git.buf(['rev-list', '--left-right', '--count', `${tip}...${BASE_REF}`]),
+      ]);
+      const commits = decode(log).split('\n').filter(Boolean).map((l) => { const [sha, author, date, subject] = l.split('\x1f'); return { sha, author, date, subject }; });
+      const [ahead, behind] = count ? decode(count).trim().split(/\s+/).map(Number) : [0, 0];
+      const v = { tip, base, files: names.map((f) => Object.assign({}, f, stats[f.path] || {})), commits, ahead, behind };
+      cache.delete(k);
+      if (want) {
+        cache.set(k, { want, at, v });
+        if (cache.size > 40) cache.delete(cache.keys().next().value); // the tasks looked at lately
+      }
+      return v;
+    })();
+    if (want) flying.set(fk, p);
+    try { return structuredClone(await p); } finally { if (flying.get(fk) === p) flying.delete(fk); }
   }
 
   async _range(scope, task) {
@@ -664,24 +806,23 @@ class Service {
     return { scope: scope.id, task: task.id, sha: full, parent, subject, files };
   }
 
-  async taskInfo(ref, { checkSvn = true } = {}) {
+  /**
+   * wtMaxAgeMs: how old the list of uncommitted worktree files may be (see _worktreeState). 0 = read it now.
+   * The review and the tree, which refresh on every event, pass a few seconds.
+   */
+  async taskInfo(ref, { checkSvn = true, wtMaxAgeMs = 0 } = {}) {
     const { scope, task } = this.resolveTask(ref);
     if (task.status === 'archived') return this._archivedInfo(scope, task);
     if (checkSvn && task.status === 'landed') await this._detectCommitted(scope, task);
     if (checkSvn && task.status === 'committed') await this._verifyCommitted(scope, task);
-    const { git, tip, base } = await this._range(scope, task);
-    const files = await git.nameStatus(base, tip);
-    const stats = await git.numstat(base, tip);
-    const log = decode(await git.buf(['log', '--format=%H%x1f%an%x1f%aI%x1f%s', `${base}..${tip}`]))
-      .split('\n').filter(Boolean).map((l) => { const [sha, author, date, subject] = l.split('\x1f'); return { sha, author, date, subject }; });
-    const [ahead, behind] = decode(await git.buf(['rev-list', '--left-right', '--count', `${tip}...${BASE_REF}`])).trim().split(/\s+/).map(Number);
-    const wt = await this._worktreeState(scope, task);
+    const { tip, base, files, commits, ahead, behind } = await this._rangeView(scope, task);
+    const wt = await this._worktreeState(scope, task, { maxAgeMs: wtMaxAgeMs });
     const reviews = this.listReviews(task.id);
     const res = {
       task, scope: this._scopeSummary(scope),
       tip, base, baseIsLatest: behind === 0, commitsAhead: ahead, svnBaseCommitsBehind: behind,
-      commits: log,
-      files: files.map((f) => Object.assign({}, f, stats[f.path] || {})),
+      commits,
+      files,
       worktree: wt,
       reviews: reviews.map((r) => ({ at: r.at, reviewer: r.reviewer, verdict: r.verdict, summary: r.summary, comments: (r.comments || []).length })),
     };
@@ -702,14 +843,9 @@ class Service {
   async _archivedInfo(scope, task) {
     const reviews = this.listReviews(task.id).map((r) => ({ at: r.at, reviewer: r.reviewer, verdict: r.verdict, summary: r.summary, comments: (r.comments || []).length }));
     const res = { task, scope: this._scopeSummary(scope), archived: true, commits: [], files: [], reviews, history: false };
-    let range;
-    try { range = await this._range(scope, task); } catch (_) { return res; }
-    const { git, tip, base } = range;
-    const stats = await git.numstat(base, tip);
-    res.files = (await git.nameStatus(base, tip)).map((f) => Object.assign({}, f, stats[f.path] || {}));
-    res.commits = decode(await git.buf(['log', '--format=%H%x1f%an%x1f%aI%x1f%s', `${base}..${tip}`]))
-      .split('\n').filter(Boolean).map((l) => { const [sha, author, date, subject] = l.split('\x1f'); return { sha, author, date, subject }; });
-    return Object.assign(res, { tip, base, history: true });
+    let view;
+    try { view = await this._rangeView(scope, task); } catch (_) { return res; }
+    return Object.assign(res, { files: view.files, commits: view.commits, tip: view.tip, base: view.base, history: true });
   }
 
   /** Archived tasks, most recently archived first. */
@@ -781,8 +917,10 @@ class Service {
   async discardScopeChanges(scopeRef, paths) {
     const scope = this.resolveScope(scopeRef);
     this._assertNoCommitInProgress(scope);
+    this._assertNoUnsavedWc(scope, '변경을 버리지');
     const svn = await this.svn();
     return store.withLock(path.join(scope.home, 'lock'), async () => {
+      this._assertNoCommitInProgress(scope); // again: a 커밋 준비 / 로컬 반영 may have held the lock until now
       const all = (await this.scopeChanges(scope.id)).changes;
       const want = new Set((paths || []).map((p) => String(p).replace(/\\/g, '/')));
       const pick = all.filter((c) => want.has(c.path));
@@ -910,8 +1048,30 @@ class Service {
       + '편집을 저장해 svnwt_task_commit 으로 커밋하거나 되돌린 뒤 다시 하세요 (에이전트는 사용자에게 저장 또는 되돌리기를 요청).');
     e.code = 'UNSAVED';
     e.files = files;
+    e.paths = files.map((f) => fromPosix(task.workPath, f));
     throw e;
   }
+
+  /**
+   * The same for the SVN working copy: 로컬 반영, 커밋 준비, changelist, discarding changes and svn update rewrite its
+   * files (the user's own changes are set aside and put back). Any unsaved file in the working copy stops them:
+   * after saving, it is simply one more local change that is set aside and restored.
+   */
+  _assertNoUnsavedWc(scopeOrRef, what) {
+    const scope = typeof scopeOrRef === 'string' ? this.resolveScope(scopeOrRef) : scopeOrRef;
+    const root = scope.wcRoot || scope.svnPath;
+    const paths = [...new Set(store.unsavedFiles().filter((f) => isInside(f, root)))];
+    if (!paths.length) return;
+    const files = paths.map((f) => relPosix(root, f));
+    const list = files.length <= 5 ? files.join(', ') : `${files.slice(0, 5).join(', ')} 외 ${files.length - 5}개`;
+    const e = new Error(`SVN working copy 에 VS Code 에서 저장하지 않은 편집이 있어 ${what} 않았습니다: ${list}. 이 작업은 working copy 파일을 디스크에서 바꾸므로, `
+      + '저장하지 않은 편집기는 바뀌기 전 내용으로 남고 저장하면 "The content of the file is newer" 가 납니다. 편집을 저장하거나 되돌린 뒤 다시 하세요 (에이전트는 사용자에게 요청).');
+    e.code = 'UNSAVED';
+    e.files = files;
+    e.paths = paths;
+    throw e;
+  }
+  _assertNoUnsavedWcOfTask(ref, what) { this._assertNoUnsavedWc(this.resolveTask(ref).scope, what); }
 
   async syncTask(ref, { strategy = 'rebase', refresh = true, svnUpdate = false, abort = false, cont = false } = {}) {
     const { scope, task } = this.resolveTask(ref);
@@ -1103,8 +1263,7 @@ class Service {
   async landTask(ref, { dryRun = false, autoCommit = false, force = false, overwrite = false, inStash = false, at = null } = {}) {
     const { scope, task } = this.resolveTask(ref);
     this._assertActive(task);
-    const git = await this.git(scope);
-    const svn = await this.svn();
+    if (!dryRun && !inStash) this._assertNoUnsavedWc(scope, 'SVN changelist 를 만들지');
     if (!inStash) this._assertNoCommitInProgress(scope);
     const wt = await this._worktreeState(scope, task);
     if (wt.rebasing || wt.merging) throw new Error('sync(rebase/merge)가 진행 중입니다. 먼저 완료하세요.');
@@ -1112,239 +1271,275 @@ class Service {
       if (!autoCommit) throw new Error(`worktree 에 커밋되지 않은 변경이 ${wt.dirty.length}개 있습니다. svnwt_task_commit 으로 커밋하거나 autoCommit=true 를 사용하세요.`);
       if (!dryRun) await this.commitTask(task.id, `${task.title} (auto commit before changelist)`);
     }
-    return this._scopeLock(scope, `작업 #${task.no} SVN changelist 반영`, async () => {
-      const range = await this._range(scope, task);
-      const tip = at || range.tip;
-      const base = at ? ((await git.mergeBase(BASE_REF, at)) || range.base) : range.base;
-      const changes = await git.nameStatus(base, tip);
-      const behind = Number(decode(await git.buf(['rev-list', '--count', `${base}..${BASE_REF}`])).trim()) || 0;
-      const lastLanded = task.landed && task.landed.commit && (await git.revParse(task.landed.commit)) ? task.landed.commit : null;
-      const prevFiles = new Set(task.landed ? task.landed.files : []);
-      const finalFiles = new Set();
-      const moves = [];
-      for (const c of changes) {
-        finalFiles.add(c.path);
-        if (c.status === 'R') finalFiles.add(c.from);
-      }
-      const candidates = new Set([...finalFiles, ...prevFiles]);
-
-      const stList = await svn.status(scope.svnPath);
-      const byChangelist = new Map(this._listTaskFiles(scope).filter((o) => o.id !== task.id && o.changelist).map((o) => [o.changelist, o]));
-      const st = new Map(stList.map((e) => [key(e.path), e]));
-      const plan = [];
-      // Case-only renames (usage.md -> USAGE.md, e.g. from `git mv`): on Windows both names are the same
-      // file, so write/delete per path would destroy it. Handle them as one svn move + content merge.
-      const caseRenames = changes.filter((c) => c.status === 'R' && c.from !== c.path && c.from.toLowerCase() === c.path.toLowerCase());
-      const caseSkip = new Set(caseRenames.flatMap((c) => [c.from, c.path]));
-      for (const c of caseRenames) {
-        const absFrom = fromPosix(scope.svnPath, c.from);
-        const ours = readFileOrNull(absFrom);
-        const reference = await git.blob(prevFiles.has(c.from) && lastLanded ? lastLanded : base, c.from);
-        const theirs = await git.blob(tip, c.path);
-        const m = await this._merge3(scope, ours, reference, theirs);
-        const s = st.get(key(absFrom));
-        const svnStatus = s ? s.item : (ours ? 'normal' : 'none');
-        const blockedReason = s && s.changelist && s.changelist !== task.changelist ? `이미 다른 changelist "${s.changelist}" 에 포함된 파일` : null;
-        plan.push({ path: c.from, abs: absFrom, action: blockedReason ? 'overlap' : 'move-source', reason: blockedReason, svnStatus });
-        plan.push({
-          path: c.path, abs: fromPosix(scope.svnPath, c.path), moveFrom: c.from, svnStatus: 'none',
-          action: m.action === 'conflict' ? 'conflict' : 'write', reason: m.reason, merged: !!m.merged,
-          content: m.action === 'write' ? m.content : (ours || theirs),
-        });
-        if (!blockedReason && svnStatus !== 'none' && svnStatus !== 'unversioned') moves.push({ from: c.from, to: c.path });
-      }
-      for (const rel of [...candidates].sort()) {
-        if (caseSkip.has(rel)) continue;
-        const abs = fromPosix(scope.svnPath, rel);
-        const ours = readFileOrNull(abs);
-        const refRev = prevFiles.has(rel) && lastLanded ? lastLanded : base;
-        const reference = await git.blob(refRev, rel);
-        const theirs = await git.blob(tip, rel);
-        let m = await this._merge3(scope, ours, reference, theirs);
-        const s = st.get(key(abs));
-        if (m.action === 'conflict' && ours !== null && (!s || s.item === 'normal')) {
-          // the working copy holds an unmodified SVN file that is an earlier version of this task (committed to SVN,
-          // then 커밋 완료 취소 to add more): that version is the reference, so only what came after is applied
-          const earlier = await this._taskVersionOf(git, task, base, tip, rel, ours);
-          if (earlier) m = await this._merge3(scope, ours, ours, theirs);
-        }
-        const item = { path: rel, abs, action: m.action, merged: !!m.merged, content: m.content, reason: m.reason, svnStatus: s ? s.item : (ours ? 'normal' : 'none') };
-        if (s && s.changelist && s.changelist !== task.changelist) {
-          if (!s.changelist.startsWith('svnwt-')) {
-            item.action = 'overlap';
-            item.reason = `사용자 changelist "${s.changelist}" 에 포함된 파일`;
-          } else if (item.action === 'conflict') {
-            const owner = byChangelist.get(s.changelist);
-            item.reason = owner
-              ? `작업 #${owner.no} "${owner.title}" 과 같은 부분을 수정함 — #${owner.no} 를 먼저 SVN 커밋한 뒤 rebase`
-              : `다른 작업(${s.changelist})과 같은 부분을 수정함`;
-            if (owner) item.waitFor = owner.id;
-          } else {
-            // shared with another task: both changes live in the working copy, each task commits only its own part
-            item.sharedWith = s.changelist;
-          }
-        }
-        if (item.action === 'write' && ours !== null) {
-          try { fs.accessSync(abs, fs.constants.W_OK); } catch (_) { item.action = 'conflict'; item.reason = '읽기 전용 파일 (svn:needs-lock 이면 먼저 svn lock 필요)'; }
-        }
-        if (item.action === 'conflict' && !item.waitFor && (!s || s.item === 'normal' || s.changelist === task.changelist) && behind > 0 && /로컬 변경과 충돌/.test(item.reason || '')) {
-          // the working copy has no local edit here: the overlap is with what was committed to SVN since the task started
-          item.reason = 'SVN 에 새로 커밋된 변경과 같은 부분을 수정함 — 최신 SVN 기준으로 rebase 필요';
-          item.needsRebase = true;
-        }
-        plan.push(item);
-      }
-      // svn move for renames whose source is unmodified in SVN
-      for (const c of changes.filter((x) => x.status === 'R' && !caseSkip.has(x.path))) {
-        const src = plan.find((p) => p.path === c.from);
-        const dst = plan.find((p) => p.path === c.path);
-        if (src && dst && src.action === 'delete' && dst.action === 'write' && ['normal'].includes(src.svnStatus) && dst.svnStatus === 'none') {
-          moves.push({ from: c.from, to: c.path });
-          src.action = 'move-source';
-          dst.moveFrom = c.from;
-        }
-      }
-      // overwrite (the human's "changelist 만들기"): the changelist is disposable and the work is in git, so a
-      // file that overlaps other local content gets the task's version (SVN BASE + task change). The previous
-      // working-copy content is backed up. Only an overlap with what SVN itself has since then still blocks.
-      if (overwrite) {
-        for (const item of plan) {
-          if (!(item.action === 'conflict' || item.action === 'overlap') || item.needsRebase || item.moveFrom) continue;
-          if (/읽기 전용/.test(item.reason || '')) continue;
-          const ours = readFileOrNull(item.abs);
-          const versioned = !['none', 'unversioned', 'added'].includes(item.svnStatus);
-          const pristine = versioned ? await svn.catBase(item.abs) : null;
-          const baseBlob = await git.blob(base, item.path);
-          const tipBlob = await git.blob(tip, item.path);
-          let target;
-          if (pristine === null) target = tipBlob;
-          else {
-            const m2 = await this._merge3(scope, pristine, baseBlob, tipBlob);
-            if (m2.action === 'conflict') {
-              item.action = 'conflict';
-              item.needsRebase = true;
-              item.reason = 'SVN 에 새로 커밋된 변경과 같은 부분을 수정함 — 최신 SVN 기준으로 rebase 필요';
-              continue;
-            }
-            target = m2.action === 'write' ? m2.content : (m2.action === 'delete' ? null : pristine);
-          }
-          item.overwrite = true;
-          item.backup = ours;
-          item.reason = undefined;
-          delete item.waitFor;
-          delete item.sharedWith;
-          if (target === null) item.action = ours === null ? 'none' : 'delete';
-          else if (ours !== null && bufEq(target, ours)) item.action = 'none';
-          else { item.action = 'write'; item.content = target; }
-        }
-      }
-      const blocked = plan.filter((p) => p.action === 'conflict' || p.action === 'overlap');
-      const summary = plan.map(({ path: p, action, merged, reason, svnStatus, moveFrom, sharedWith, overwrite: ow }) => ({ path: p, action, merged, reason, svnStatus, moveFrom, sharedWith, overwrite: ow || undefined }));
-      // commit order: which other tasks must be committed before this one can be landed
-      const waitIds = [...new Set(blocked.filter((b) => b.waitFor).map((b) => b.waitFor))];
-      const waitFor = waitIds.map((id) => {
-        const o = [...byChangelist.values()].find((x) => x.id === id);
-        return { id, no: o.no, title: o.title, status: o.status, files: blocked.filter((b) => b.waitFor === id).map((b) => b.path) };
-      });
-      const needsRebase = blocked.some((b) => b.needsRebase);
-      if (blocked.length && !force) {
-        if (waitFor.length) task.waitFor = { at: now(), tasks: waitFor.map(({ id, no, title, files }) => ({ id, no, title, files })) };
-        else delete task.waitFor;
-        this._saveTask(scope, task);
-      }
-      if (dryRun || (blocked.length && !force)) {
-        return {
-          ok: blocked.length === 0, dryRun, task: task.id, changelist: task.changelist, files: summary,
-          blocked: blocked.map((b) => ({ path: b.path, reason: b.reason, waitFor: b.waitFor, needsRebase: b.needsRebase })),
-          waitFor, needsRebase,
-          next: blocked.length
-            ? '충돌을 해결해야 합니다: 다른 작업과 같은 줄을 고쳤다면 그 작업을 먼저 SVN 커밋한 뒤 svnwt_task_sync 로 rebase 하고, SVN working copy 의 로컬 수정과 겹치면 사용자에게 알리세요. force=true 는 충돌 파일을 건너뜁니다.'
-            : (dryRun ? 'dryRun=false 로 다시 호출하면 SVN working copy 에 반영됩니다.' : undefined),
-        };
-      }
-
-      const errors = [];
-      const overwritten = plan.filter((p) => p.overwrite && p.backup !== null && p.action !== 'none');
-      let backupDir = null;
-      if (overwritten.length) {
-        backupDir = store.ensureDir(path.join(scope.home, 'backups', `${now().replace(/[:.]/g, '-')}-${task.id}`));
-        for (const p of overwritten) {
-          const dst = path.join(backupDir, ...p.path.split('/'));
-          store.ensureDir(path.dirname(dst));
-          fs.writeFileSync(dst, p.backup);
-        }
-      }
-      for (const mv of moves) {
-        const r = await svn.raw(['move', '--parents', fromPosix(scope.svnPath, mv.from), fromPosix(scope.svnPath, mv.to)]);
-        if (r.code !== 0) {
-          errors.push(`svn move ${mv.from} -> ${mv.to}: ${decode(r.stderr).trim()}`);
-          const src = plan.find((p) => p.path === mv.from);
-          if (src) src.action = 'delete';
-        }
-      }
-      const toAdd = [];
-      const toDelete = [];
-      const toRevertAdd = [];
-      for (const p of plan) {
-        if (p.action === 'write') {
-          store.ensureDir(path.dirname(p.abs));
-          fs.writeFileSync(p.abs, p.content);
-          if (p.svnStatus === 'none' || p.svnStatus === 'unversioned') toAdd.push(p.abs);
-        } else if (p.action === 'delete') {
-          // never delete a path that is the same file (case-insensitive FS) as one we just wrote
-          if (plan.some((q) => q !== p && q.action === 'write' && q.path.toLowerCase() === p.path.toLowerCase())) continue;
-          if (p.svnStatus === 'added') toRevertAdd.push(p.abs);
-          else if (p.svnStatus === 'unversioned') { try { fs.unlinkSync(p.abs); } catch (_) { /* ignore */ } }
-          else toDelete.push(p.abs);
-        }
-      }
-      if (toRevertAdd.length) {
-        await svn.withTargets(['revert'], toRevertAdd, { okCodes: [1] });
-        for (const f of toRevertAdd) try { fs.unlinkSync(f); } catch (_) { /* ignore */ }
-      }
-      if (toDelete.length) {
-        try { await svn.withTargets(['delete', '--force'], toDelete); } catch (e) { errors.push(e.message); }
-      }
-      if (toAdd.length) {
-        try { await svn.withTargets(['add', '--force', '--parents', '--depth', 'empty'], toAdd); } catch (e) { errors.push(e.message); }
-      }
-      // changelist membership = every file the task changes (minus skipped conflicts)
-      const skipped = new Set(blocked.map((b) => b.path));
-      const members = [...finalFiles].filter((f) => !skipped.has(f));
-      // a file can be in one changelist only: shared files stay with the task that landed them first
-      const shared = {};
-      for (const p of plan) if (p.sharedWith && members.includes(p.path)) shared[p.path] = p.sharedWith;
-      const memberAbs = members.filter((f) => !shared[f]).map((f) => fromPosix(scope.svnPath, f));
-      if (memberAbs.length) {
-        try { await svn.withTargets(['changelist', task.changelist], memberAbs, { okCodes: [1] }); } catch (e) { errors.push(e.message); }
-      }
-      const dropped = [...prevFiles].filter((f) => !finalFiles.has(f)).map((f) => fromPosix(scope.svnPath, f))
-        .filter((f) => fs.existsSync(f) && (st.get(key(f)) || {}).changelist === task.changelist);
-      if (dropped.length) await svn.withTargets(['changelist', '--remove'], dropped, { okCodes: [1] });
-
-      // Newly added parent directories cannot be in a changelist but must be committed with the files.
-      const after = await svn.status(scope.svnPath);
-      const dirs = after.filter((e) => e.item === 'added' && (() => { try { return fs.statSync(e.path).isDirectory(); } catch (_) { return false; } })())
-        .map((e) => relPosix(scope.svnPath, e.path))
-        .filter((d) => members.some((m) => m.startsWith(d + '/')))
-        .sort();
-      const prevDirs = (task.landed && task.landed.dirs) || [];
-
-      task.status = 'landed';
-      delete task.waitFor;
-      delete task.readyAt;
-      task.landed = {
-        at: now(), commit: tip, base, revision: this.resolveScope(scope.id).revision, files: members, shared,
-        dirs: [...new Set([...dirs, ...prevDirs.filter((d) => members.some((m) => m.startsWith(d + '/')))])].sort(),
-        revs: await this._lastChangedRevs(scope, members),
-      };
-      this._saveTask(scope, task);
-      return {
-        ok: errors.length === 0, task: task.id, changelist: task.changelist, files: summary, skipped: [...skipped], errors,
-        overwritten: overwritten.map((p) => p.path), backupDir,
-        commit: await this.commitHelp(scope, task),
-      };
+    return this._scopeLock(scope, `작업 #${task.no} SVN changelist 반영`, () => {
+      if (!inStash) this._assertNoCommitInProgress(scope); // again: a 커밋 준비 / 로컬 반영 may have held the lock until now
+      return this._applyTask(scope, task, { dryRun, force, overwrite, at });
     });
+  }
+
+  /**
+   * landTask without the scope lock: the caller holds it (로컬 반영 / 커밋 준비 run whole under it; withLock is not
+   * re-entrant). `record` (optional) is filled while the working copy is changed: files created, files overwritten and
+   * folders created (scope-relative), so that a caller can take back exactly what was put there when it fails half way.
+   */
+  async _applyTask(scope, task, { dryRun = false, force = false, overwrite = false, at = null, record = null } = {}) {
+    const git = await this.git(scope);
+    const svn = await this.svn();
+    const range = await this._range(scope, task);
+    const tip = at || range.tip;
+    const base = at ? ((await git.mergeBase(BASE_REF, at)) || range.base) : range.base;
+    const changes = await git.nameStatus(base, tip);
+    const behind = Number(decode(await git.buf(['rev-list', '--count', `${base}..${BASE_REF}`])).trim()) || 0;
+    const lastLanded = task.landed && task.landed.commit && (await git.revParse(task.landed.commit)) ? task.landed.commit : null;
+    const prevFiles = new Set(task.landed ? task.landed.files : []);
+    const finalFiles = new Set();
+    const moves = [];
+    for (const c of changes) {
+      finalFiles.add(c.path);
+      if (c.status === 'R') finalFiles.add(c.from);
+    }
+    const candidates = new Set([...finalFiles, ...prevFiles]);
+
+    const stList = await svn.status(scope.svnPath);
+    const byChangelist = new Map(this._listTaskFiles(scope).filter((o) => o.id !== task.id && o.changelist).map((o) => [o.changelist, o]));
+    const st = new Map(stList.map((e) => [key(e.path), e]));
+    const plan = [];
+    // Case-only renames (usage.md -> USAGE.md, e.g. from `git mv`): on Windows both names are the same
+    // file, so write/delete per path would destroy it. Handle them as one svn move + content merge.
+    const caseRenames = changes.filter((c) => c.status === 'R' && c.from !== c.path && c.from.toLowerCase() === c.path.toLowerCase());
+    const caseSkip = new Set(caseRenames.flatMap((c) => [c.from, c.path]));
+    for (const c of caseRenames) {
+      const absFrom = fromPosix(scope.svnPath, c.from);
+      const ours = readFileOrNull(absFrom);
+      const reference = await git.blob(prevFiles.has(c.from) && lastLanded ? lastLanded : base, c.from);
+      const theirs = await git.blob(tip, c.path);
+      const m = await this._merge3(scope, ours, reference, theirs);
+      const s = st.get(key(absFrom));
+      const svnStatus = s ? s.item : (ours ? 'normal' : 'none');
+      const blockedReason = s && s.changelist && s.changelist !== task.changelist ? `이미 다른 changelist "${s.changelist}" 에 포함된 파일` : null;
+      plan.push({ path: c.from, abs: absFrom, action: blockedReason ? 'overlap' : 'move-source', reason: blockedReason, svnStatus });
+      plan.push({
+        path: c.path, abs: fromPosix(scope.svnPath, c.path), moveFrom: c.from, svnStatus: 'none',
+        action: m.action === 'conflict' ? 'conflict' : 'write', reason: m.reason, merged: !!m.merged,
+        content: m.action === 'write' ? m.content : (ours || theirs),
+      });
+      if (!blockedReason && svnStatus !== 'none' && svnStatus !== 'unversioned') moves.push({ from: c.from, to: c.path });
+    }
+    for (const rel of [...candidates].sort()) {
+      if (caseSkip.has(rel)) continue;
+      const abs = fromPosix(scope.svnPath, rel);
+      const ours = readFileOrNull(abs);
+      const refRev = prevFiles.has(rel) && lastLanded ? lastLanded : base;
+      const reference = await git.blob(refRev, rel);
+      const theirs = await git.blob(tip, rel);
+      let m = await this._merge3(scope, ours, reference, theirs);
+      const s = st.get(key(abs));
+      if (m.action === 'conflict' && ours !== null && (!s || s.item === 'normal')) {
+        // the working copy holds an unmodified SVN file that is an earlier version of this task (committed to SVN,
+        // then 커밋 완료 취소 to add more): that version is the reference, so only what came after is applied
+        const earlier = await this._taskVersionOf(git, task, base, tip, rel, ours);
+        if (earlier) m = await this._merge3(scope, ours, ours, theirs);
+      }
+      const item = { path: rel, abs, action: m.action, merged: !!m.merged, content: m.content, reason: m.reason, svnStatus: s ? s.item : (ours ? 'normal' : 'none') };
+      if (s && s.changelist && s.changelist !== task.changelist) {
+        if (!s.changelist.startsWith('svnwt-')) {
+          item.action = 'overlap';
+          item.reason = `사용자 changelist "${s.changelist}" 에 포함된 파일`;
+        } else if (item.action === 'conflict') {
+          const owner = byChangelist.get(s.changelist);
+          item.reason = owner
+            ? `작업 #${owner.no} "${owner.title}" 과 같은 부분을 수정함 — #${owner.no} 를 먼저 SVN 커밋한 뒤 rebase`
+            : `다른 작업(${s.changelist})과 같은 부분을 수정함`;
+          if (owner) item.waitFor = owner.id;
+        } else {
+          // shared with another task: both changes live in the working copy, each task commits only its own part
+          item.sharedWith = s.changelist;
+        }
+      }
+      if (item.action === 'write' && ours !== null) {
+        try { fs.accessSync(abs, fs.constants.W_OK); } catch (_) { item.action = 'conflict'; item.reason = '읽기 전용 파일 (svn:needs-lock 이면 먼저 svn lock 필요)'; }
+      }
+      if (item.action === 'conflict' && !item.waitFor && (!s || s.item === 'normal' || s.changelist === task.changelist) && behind > 0 && /로컬 변경과 충돌/.test(item.reason || '')) {
+        // the working copy has no local edit here: the overlap is with what was committed to SVN since the task started
+        item.reason = 'SVN 에 새로 커밋된 변경과 같은 부분을 수정함 — 최신 SVN 기준으로 rebase 필요';
+        item.needsRebase = true;
+      }
+      plan.push(item);
+    }
+    // svn move for renames whose source is unmodified in SVN
+    for (const c of changes.filter((x) => x.status === 'R' && !caseSkip.has(x.path))) {
+      const src = plan.find((p) => p.path === c.from);
+      const dst = plan.find((p) => p.path === c.path);
+      if (src && dst && src.action === 'delete' && dst.action === 'write' && ['normal'].includes(src.svnStatus) && dst.svnStatus === 'none') {
+        moves.push({ from: c.from, to: c.path });
+        src.action = 'move-source';
+        dst.moveFrom = c.from;
+      }
+    }
+    // overwrite (the human's "changelist 만들기"): the changelist is disposable and the work is in git, so a
+    // file that overlaps other local content gets the task's version (SVN BASE + task change). The previous
+    // working-copy content is backed up. Only an overlap with what SVN itself has since then still blocks.
+    if (overwrite) {
+      for (const item of plan) {
+        if (!(item.action === 'conflict' || item.action === 'overlap') || item.needsRebase || item.moveFrom) continue;
+        if (/읽기 전용/.test(item.reason || '')) continue;
+        const ours = readFileOrNull(item.abs);
+        const versioned = !['none', 'unversioned', 'added'].includes(item.svnStatus);
+        const pristine = versioned ? await svn.catBase(item.abs) : null;
+        const baseBlob = await git.blob(base, item.path);
+        const tipBlob = await git.blob(tip, item.path);
+        let target;
+        if (pristine === null) target = tipBlob;
+        else {
+          const m2 = await this._merge3(scope, pristine, baseBlob, tipBlob);
+          if (m2.action === 'conflict') {
+            item.action = 'conflict';
+            item.needsRebase = true;
+            item.reason = 'SVN 에 새로 커밋된 변경과 같은 부분을 수정함 — 최신 SVN 기준으로 rebase 필요';
+            continue;
+          }
+          target = m2.action === 'write' ? m2.content : (m2.action === 'delete' ? null : pristine);
+        }
+        item.overwrite = true;
+        item.backup = ours;
+        item.reason = undefined;
+        delete item.waitFor;
+        delete item.sharedWith;
+        if (target === null) item.action = ours === null ? 'none' : 'delete';
+        else if (ours !== null && bufEq(target, ours)) item.action = 'none';
+        else { item.action = 'write'; item.content = target; }
+      }
+    }
+    const blocked = plan.filter((p) => p.action === 'conflict' || p.action === 'overlap');
+    const summary = plan.map(({ path: p, action, merged, reason, svnStatus, moveFrom, sharedWith, overwrite: ow }) => ({ path: p, action, merged, reason, svnStatus, moveFrom, sharedWith, overwrite: ow || undefined }));
+    // commit order: which other tasks must be committed before this one can be landed
+    const waitIds = [...new Set(blocked.filter((b) => b.waitFor).map((b) => b.waitFor))];
+    const waitFor = waitIds.map((id) => {
+      const o = [...byChangelist.values()].find((x) => x.id === id);
+      return { id, no: o.no, title: o.title, status: o.status, files: blocked.filter((b) => b.waitFor === id).map((b) => b.path) };
+    });
+    const needsRebase = blocked.some((b) => b.needsRebase);
+    if (blocked.length && !force) {
+      if (waitFor.length) task.waitFor = { at: now(), tasks: waitFor.map(({ id, no, title, files }) => ({ id, no, title, files })) };
+      else delete task.waitFor;
+      this._saveTask(scope, task);
+    }
+    if (dryRun || (blocked.length && !force)) {
+      return {
+        ok: blocked.length === 0, dryRun, task: task.id, changelist: task.changelist, files: summary,
+        blocked: blocked.map((b) => ({ path: b.path, reason: b.reason, waitFor: b.waitFor, needsRebase: b.needsRebase })),
+        waitFor, needsRebase,
+        next: blocked.length
+          ? '충돌을 해결해야 합니다: 다른 작업과 같은 줄을 고쳤다면 그 작업을 먼저 SVN 커밋한 뒤 svnwt_task_sync 로 rebase 하고, SVN working copy 의 로컬 수정과 겹치면 사용자에게 알리세요. force=true 는 충돌 파일을 건너뜁니다.'
+          : (dryRun ? 'dryRun=false 로 다시 호출하면 SVN working copy 에 반영됩니다.' : undefined),
+      };
+    }
+
+    const errors = [];
+    const overwritten = plan.filter((p) => p.overwrite && p.backup !== null && p.action !== 'none');
+    let backupDir = null;
+    if (overwritten.length) {
+      backupDir = store.ensureDir(path.join(scope.home, 'backups', `${now().replace(/[:.]/g, '-')}-${task.id}`));
+      for (const p of overwritten) {
+        const dst = path.join(backupDir, ...p.path.split('/'));
+        store.ensureDir(path.dirname(dst));
+        fs.writeFileSync(dst, p.backup);
+      }
+    }
+    for (const mv of moves) {
+      const r = await svn.raw(['move', '--parents', fromPosix(scope.svnPath, mv.from), fromPosix(scope.svnPath, mv.to)]);
+      if (r.code !== 0) {
+        errors.push(`svn move ${mv.from} -> ${mv.to}: ${decode(r.stderr).trim()}`);
+        const src = plan.find((p) => p.path === mv.from);
+        if (src) src.action = 'delete';
+      }
+    }
+    const toAdd = [];
+    const toDelete = [];
+    const toRevertAdd = [];
+    // what could not be put on the working copy, per file (a file held by IIS / Visual Studio: EBUSY, EPERM, ...)
+    const failed = [];
+    const rec = record || {};
+    rec.created = rec.created || [];
+    rec.changed = rec.changed || [];
+    rec.dirs = rec.dirs || [];
+    for (const p of plan) {
+      if (p.action === 'write') {
+        try {
+          const newDirs = [];
+          for (let d = path.dirname(p.abs); isInside(d, scope.svnPath) && key(d) !== key(scope.svnPath) && !fs.existsSync(d); d = path.dirname(d)) newDirs.push(d);
+          store.ensureDir(path.dirname(p.abs));
+          for (const d of newDirs) rec.dirs.push(relPosix(scope.svnPath, d));
+          const existed = fs.existsSync(p.abs);
+          fs.writeFileSync(p.abs, p.content);
+          (existed ? rec.changed : rec.created).push(p.path);
+        } catch (e) {
+          errors.push(`${p.path}: ${e.message}`);
+          failed.push({ path: p.path, reason: `파일을 쓰지 못함 (${e.code || e.message}) — IIS·Visual Studio 등이 잡고 있으면 닫고 다시 하세요` });
+          continue;
+        }
+        if (p.svnStatus === 'none' || p.svnStatus === 'unversioned') toAdd.push(p.abs);
+      } else if (p.action === 'delete') {
+        // never delete a path that is the same file (case-insensitive FS) as one we just wrote
+        if (plan.some((q) => q !== p && q.action === 'write' && q.path.toLowerCase() === p.path.toLowerCase())) continue;
+        if (p.svnStatus === 'added') toRevertAdd.push(p.abs);
+        else if (p.svnStatus === 'unversioned') { try { fs.unlinkSync(p.abs); } catch (_) { /* ignore */ } }
+        else toDelete.push(p.abs);
+      }
+    }
+    if (toRevertAdd.length) {
+      await svn.withTargets(['revert'], toRevertAdd, { okCodes: [1] });
+      for (const f of toRevertAdd) try { fs.unlinkSync(f); } catch (_) { /* ignore */ }
+    }
+    if (toDelete.length) {
+      try { await svn.withTargets(['delete', '--force'], toDelete); } catch (e) { errors.push(e.message); }
+    }
+    if (toAdd.length) {
+      let addErr = null;
+      try { await svn.withTargets(['add', '--force', '--parents', '--depth', 'empty'], toAdd); } catch (e) { addErr = e; errors.push(e.message); }
+      if (addErr) {
+        const now_ = new Map((await svn.status(scope.svnPath)).map((e) => [key(e.path), e.item]));
+        for (const f of toAdd.filter((x) => !['added', 'replaced'].includes(now_.get(key(x))))) failed.push({ path: relPosix(scope.svnPath, f), reason: `svn add 실패: ${addErr.message.split('\n')[0]}` });
+      }
+    }
+    // changelist membership = every file the task changes (minus skipped conflicts)
+    const skipped = new Set([...blocked, ...failed].map((b) => b.path));
+    const members = [...finalFiles].filter((f) => !skipped.has(f));
+    // a file can be in one changelist only: shared files stay with the task that landed them first
+    const shared = {};
+    for (const p of plan) if (p.sharedWith && members.includes(p.path)) shared[p.path] = p.sharedWith;
+    const memberAbs = members.filter((f) => !shared[f]).map((f) => fromPosix(scope.svnPath, f));
+    if (memberAbs.length) {
+      try { await svn.withTargets(['changelist', task.changelist], memberAbs, { okCodes: [1] }); } catch (e) { errors.push(e.message); }
+    }
+    const dropped = [...prevFiles].filter((f) => !finalFiles.has(f)).map((f) => fromPosix(scope.svnPath, f))
+      .filter((f) => fs.existsSync(f) && (st.get(key(f)) || {}).changelist === task.changelist);
+    if (dropped.length) await svn.withTargets(['changelist', '--remove'], dropped, { okCodes: [1] });
+
+    // Newly added parent directories cannot be in a changelist but must be committed with the files.
+    const after = await svn.status(scope.svnPath);
+    const dirs = after.filter((e) => e.item === 'added' && (() => { try { return fs.statSync(e.path).isDirectory(); } catch (_) { return false; } })())
+      .map((e) => relPosix(scope.svnPath, e.path))
+      .filter((d) => members.some((m) => m.startsWith(d + '/')))
+      .sort();
+    const prevDirs = (task.landed && task.landed.dirs) || [];
+
+    task.status = 'landed';
+    delete task.waitFor;
+    delete task.readyAt;
+    task.landed = {
+      at: now(), commit: tip, base, revision: this.resolveScope(scope.id).revision, files: members, shared,
+      dirs: [...new Set([...dirs, ...prevDirs.filter((d) => members.some((m) => m.startsWith(d + '/')))])].sort(),
+      revs: await this._lastChangedRevs(scope, members),
+    };
+    this._saveTask(scope, task);
+    return {
+      ok: errors.length === 0, task: task.id, changelist: task.changelist, files: summary, skipped: [...skipped], errors,
+      // per file, for the "could not put it on the working copy" dialog (explainBlocked); svn errors without a file too
+      failed: failed.length || !errors.length ? failed : errors.map((e) => ({ path: '(svn)', reason: e })),
+      overwritten: overwritten.map((p) => p.path), backupDir,
+      commit: await this.commitHelp(scope, task),
+    };
   }
 
   /** Reverse a land: take the task's changes back out of the SVN working copy (keeps other local edits). */
@@ -1352,9 +1547,11 @@ class Service {
     const { scope, task } = this.resolveTask(ref);
     if (!task.landed) throw new Error('SVN 에 반영(land)된 적이 없는 작업입니다.');
     this._assertNoCommitInProgress(scope);
+    this._assertNoUnsavedWc(scope, 'SVN 반영을 되돌리지');
     const git = await this.git(scope);
     const svn = await this.svn();
     return this._scopeLock(scope, `작업 #${task.no} SVN 반영 되돌리기`, async () => {
+      this._assertNoCommitInProgress(scope); // again: a 커밋 준비 / 로컬 반영 may have held the lock until now
       const { commit, base, files } = task.landed;
       const stList = await svn.status(scope.svnPath);
       const st = new Map(stList.map((e) => [key(e.path), e]));
@@ -1560,9 +1757,12 @@ class Service {
   }
 
   /** Paths this task changes (base..tip, rename sources included) and the files of its current changelist. */
-  async _taskPaths(scope, task) {
+  async _taskPaths(scope, task, at = null) {
     const git = await this.git(scope);
-    const { tip, base } = await this._range(scope, task);
+    const range = await this._range(scope, task);
+    // at: the commit that was put on the working copy (로컬 반영 of an earlier commit), as _stashCommit computes it
+    const tip = at || range.tip;
+    const base = at ? ((await git.mergeBase(BASE_REF, at)) || range.base) : range.base;
     const set = new Set((task.landed && task.landed.files) || []);
     for (const c of await git.nameStatus(base, tip)) { set.add(c.path); if (c.from) set.add(c.from); }
     return set;
@@ -1607,7 +1807,7 @@ class Service {
     if (wt.dirty.length && !opts.dryRun) await this.commitTask(task.id, `${task.title} (auto commit)`);
     const { tip, base } = await this._range(scope, task);
     const files = (await git.nameStatus(base, tip)).map((c) => ({ path: c.path, status: c.status }));
-    if (!opts.dryRun) { task.readyAt = now(); this._saveTask(scope, task); }
+    if (!opts.dryRun) { task.readyAt = now(); this._saveTask(scope, task); await this._snapshotExamples(task); }
     return {
       ok: true, ready: true, dryRun: !!opts.dryRun, task: task.id, files,
       message: opts.dryRun ? '호출하면 작업이 "리뷰 대기" 로 표시됩니다.'
@@ -1646,9 +1846,11 @@ class Service {
     const { scope, task } = this.resolveTask(ref);
     if (task.status !== 'committed') throw new Error('SVN 커밋이 끝난 작업만 남은 변경을 버릴 수 있습니다.');
     this._assertNoCommitInProgress(scope);
+    this._assertNoUnsavedWc(scope, '남은 변경을 버리지');
     const git = await this.git(scope);
     const svn = await this.svn();
     return store.withLock(path.join(scope.home, 'lock'), async () => {
+      this._assertNoCommitInProgress(scope); // again: a 커밋 준비 / 로컬 반영 may have held the lock until now
       const left = await this.leftovers(task.id);
       const results = [];
       const revert = [];
@@ -1708,6 +1910,53 @@ class Service {
    */
   // ---------------------------------------------------------------- rules ("앞으로 항상 …" the user told an agent)
   listRules() { return rules.list(); }
+
+  // ---------------------------------------------------------------- review examples (see examples.js)
+  /** The first time a task is marked ready for review: keep its diff (what the user reviews first). */
+  async _snapshotExamples(task) {
+    if (examples.hasSnapshot(task.id)) return;
+    try { examples.snapshot(task.id, (await this.diffTask(task.id, { maxChars: 400000 })).diff); } catch (_) { /* no examples for this task */ }
+  }
+
+  /**
+   * Committed tasks with a kept first version -> examples (first version vs committed diff). Tasks that are gone or
+   * archived without a commit just lose the snapshot. Each snapshot is used once, whatever happens.
+   */
+  async harvestExamples() {
+    for (const id of examples.pending()) {
+      let r = null;
+      try { r = this.resolveTask(id); } catch (_) { examples.dropSnapshot(id); continue; }
+      const { scope, task } = r;
+      if (!task.committedAt && task.status !== 'committed') { if (task.status === 'archived') examples.dropSnapshot(id); continue; }
+      const first = examples.readSnapshot(id);
+      examples.dropSnapshot(id);
+      try {
+        const fin = (await this.diffTask(id, { maxChars: 400000 })).diff;
+        examples.addFromTask({ scope: scope.id, task: task.id, taskNo: task.no, taskTitle: task.title }, first, fin);
+      } catch (_) { /* no examples for this task */ }
+    }
+  }
+
+  /**
+   * Examples for what an agent works on: a task (its changed files, or `files`), or a scope and files
+   * (scope-relative; a folder works). @returns {{bad: object[], good: object[]}}
+   */
+  async examplesFor({ task = null, scope = null, files = null } = {}) {
+    try { await this.harvestExamples(); } catch (_) { /* still pick from what is there */ }
+    let scopeId = null;
+    let want = files;
+    if (task) {
+      const r = this.resolveTask(task);
+      scopeId = r.scope.id;
+      if (!want) {
+        try { const { git, tip, base } = await this._range(r.scope, r.task); want = (await git.nameStatus(base, tip)).map((c) => c.path); } catch (_) { want = []; }
+      }
+    } else if (scope) scopeId = this.resolveScope(scope).id;
+    return examples.select({ scope: scopeId, files: want || [] });
+  }
+
+  listExamples() { return examples.list(); }
+  removeExample(id) { return examples.remove(id); }
 
   /**
    * The project's instruction files (.github/copilot-instructions.md, .github/instructions/*.md, AGENTS.md) from the
@@ -1779,14 +2028,24 @@ class Service {
    * @param {{token?: {cancelled: boolean}}} [opts] set token.cancelled (and kill running commands) to stop: what was
    *   set aside is put back
    */
-  stashCommit(ref, opts) { return proc.trace(() => this._stashCommit(ref, opts), '[커밋 준비]'); }
+  async stashCommit(ref, opts) {
+    this._assertNoUnsavedWcOfTask(ref, '커밋 준비를 하지');
+    return proc.trace(() => this._stashCommit(ref, opts), '[커밋 준비]');
+  }
 
   /**
    * @param {{token?: object, mode?: 'commit'|'test', at?: string}} [opts]
    *   mode 'test': the same set-aside / apply / restore for a test on the working copy (local IIS site etc.): the task
    *   as of commit `at` (default: branch tip), no commit expected; endTest puts everything back.
    */
-  async _stashCommit(ref, { token, mode = 'commit', at = null } = {}) {
+  async _stashCommit(ref, opts = {}) {
+    // whole flow under the scope lock: between the "nothing in progress" check and the marker there is a long copy
+    // phase, and another window's 커밋 준비 or svnwt_task_unland must not run in between
+    const { scope, task } = this.resolveTask(ref);
+    return this._scopeLock(scope, `작업 #${task.no} ${opts.mode === 'test' ? '로컬 반영' : '커밋 준비'}`, () => this._stashCommitLocked(ref, opts));
+  }
+
+  async _stashCommitLocked(ref, { token, mode = 'commit', at = null } = {}) {
     const { scope, task } = this.resolveTask(ref);
     const isTest = mode === 'test';
     const label = isTest ? '로컬 반영' : '커밋 준비';
@@ -1887,6 +2146,7 @@ class Service {
     if (isTest) marker.sha = sha;
     store.writeJson(this._markerFile(scope), marker);
     store.touchEvents({ scope: scope.id, task: task.id, commit: isTest ? 'test' : 'begin' });
+    const record = {}; // what the apply step created / changed: a failed apply is taken back by exactly this
     try {
       const changed = entries.filter((e) => CHANGED.includes(e.item));
       const tops = changed.filter((e) => !changed.some((o) => o !== e && o.isDir && isInside(e.path, o.path) && key(o.path) !== key(e.path)));
@@ -1896,9 +2156,14 @@ class Service {
         if (e.movedFrom && key(e.movedFrom) === key(e.path)) { try { fs.renameSync(e.path, e.movedFrom); } catch (_) { /* gone */ } continue; } // case-only svn move
         try { fs.unlinkSync(e.path); } catch (_) { /* gone */ }
       }
+      // folders the user svn-added: only the saved files went above, so only empty folders go here. Other files in
+      // them (unversioned: made after the add, or not added; ignored build output) stay, like unversioned files
+      // anywhere else, and _endStash adds the folder again around them.
+      const keptInAdded = new Set();
       for (const e of changed.filter((x) => x.isDir && x.item === 'added').sort((a, b) => b.path.length - a.path.length)) {
-        try { fs.rmSync(e.path, { recursive: true, force: true }); } catch (_) { /* ignore */ }
+        for (const f of pruneEmptyDirs(e.path)) keptInAdded.add(f);
       }
+      if (keptInAdded.size) step(`사용자가 svn add 한 폴더의 다른 파일 ${keptInAdded.size}개는 그대로 둠`);
       const inCl = entries.filter((e) => e.changelist && fs.existsSync(e.path)).map((e) => e.path);
       if (inCl.length) await svn.withTargets(['changelist', '--remove'], inCl, { okCodes: [1] });
 
@@ -1908,12 +2173,15 @@ class Service {
       this._saveTask(scope, task);
       check();
       step(isTest ? `이 작업 변경 (커밋 ${sha.slice(0, 8)}) 을 working copy 에 반영` : '이 작업 변경을 working copy 에 반영');
-      const r = await this.landTask(task.id, { inStash: true, at: sha });
+      const r = await this._applyTask(scope, this.resolveTask(task.id).task, { at: sha, record });
       check();
       if (!r.ok) {
-        step(`반영 불가 (${(r.blocked || []).map((b) => b.path).join(', ')}): 원래 상태로 되돌리는 중`);
+        const blocked = this._blockedOf(r);
+        step(`반영 불가 (${blocked.map((b) => b.path).join(', ')}): 원래 상태로 되돌리는 중`);
+        marker.written = record;
+        store.writeJson(this._markerFile(scope), marker);
         await this._endStash(scope, this.resolveTask(task.id).task, marker);
-        return { ok: false, task: task.id, blocked: r.blocked, needsRebase: !!r.needsRebase || (r.blocked || []).some((b) => b.needsRebase), errors: r.errors };
+        return { ok: false, task: task.id, blocked, needsRebase: !!r.needsRebase || blocked.some((b) => b.needsRebase), errors: r.errors };
       }
       const fresh = this.resolveTask(task.id).task;
       if (isTest) {
@@ -1951,6 +2219,7 @@ class Service {
     } catch (e) {
       step(`${e.cancelled ? '취소함' : `실패: ${e.message}`}. 원래 상태로 되돌리는 중`);
       let restoreErr = null;
+      marker.written = record;
       try { await this._endStash(scope, this.resolveTask(task.id).task, marker); } catch (er) { restoreErr = er; }
       step(restoreErr ? `되돌리기 실패: ${restoreErr.message} (보관본: ${dir})` : '되돌리기 완료');
       if (restoreErr) throw new Error(`${labelSubj} 중간에 멈췄고 되돌리기도 실패했습니다. 보관본: ${dir} (${restoreErr.message})`);
@@ -1991,9 +2260,17 @@ class Service {
    * Put the task's newest commits on the working copy while 커밋 준비 stays on: only this task's files are taken out and
    * applied again; what was set aside stays set aside.
    */
-  refreshStashCommit(ref, opts) { return proc.trace(() => this._refreshStashCommit(ref, opts), '[커밋 준비 갱신]'); }
+  async refreshStashCommit(ref, opts) {
+    this._assertNoUnsavedWcOfTask(ref, '커밋 준비를 갱신하지');
+    return proc.trace(() => this._refreshStashCommit(ref, opts), '[커밋 준비 갱신]');
+  }
 
-  async _refreshStashCommit(ref, { token } = {}) {
+  async _refreshStashCommit(ref, opts = {}) {
+    const { scope, task } = this.resolveTask(ref);
+    return this._scopeLock(scope, `작업 #${task.no} 커밋 준비 갱신`, () => this._refreshStashCommitLocked(ref, opts));
+  }
+
+  async _refreshStashCommitLocked(ref, { token } = {}) {
     const { scope, task } = this.resolveTask(ref);
     const m = this._commitMarker(scope);
     if (!m || m.kind !== 'stash' || m.task !== task.id || m.phase !== 'ready') throw new Error('이 작업은 커밋 준비 중이 아닙니다.');
@@ -2014,24 +2291,30 @@ class Service {
     step('이전 반영분 빼기');
     m.phase = 'stashing'; // interrupted from here on: the next start restores everything (like an interrupted 커밋 준비)
     delete m.revs;
+    delete m.applied; // (커밋 준비 from 로컬 반영) the task is not fully on the working copy any more
+    delete m.written;
     store.writeJson(this._markerFile(scope), m);
     const mine = new Set([...(cur.landed ? cur.landed.files : []), ...(cur.landed && cur.landed.dirs ? cur.landed.dirs : [])].map((f) => key(fromPosix(scope.svnPath, f))));
     const st = await svn.status(root);
     const pend = st.filter((e) => mine.has(key(e.path)) && CHANGED.includes(e.item));
-    if (pend.length) await svn.withTargets(['revert', '--depth', 'infinity'], pend.map((e) => e.path), { okCodes: [1] });
-    for (const e of pend.filter((x) => x.item === 'added' && !saved.has(key(x.path)))) { try { fs.rmSync(e.path, { recursive: true, force: true }); } catch (_) { /* ignore */ } }
+    await this._revertItems(svn, pend);
+    this._removeAdded(pend.filter((x) => x.item === 'added' && !saved.has(key(x.path))));
     const cl = (await svn.status(root)).filter((e) => e.changelist === task.changelist).map((e) => e.path);
     if (cl.length) await svn.withTargets(['changelist', '--remove'], cl, { okCodes: [1] });
     cur.landed = null;
     this._saveTask(scope, cur);
+    const record = {};
     try {
       check();
       step('새 커밋까지 working copy 에 반영');
-      const r = await this.landTask(task.id, { inStash: true });
+      const r = await this._applyTask(scope, this.resolveTask(task.id).task, { record });
       if (!r.ok) {
-        step('반영 불가: 커밋 준비를 모두 되돌리는 중');
+        const blocked = this._blockedOf(r);
+        step(`반영 불가 (${blocked.map((b) => b.path).join(', ')}): 커밋 준비를 모두 되돌리는 중`);
+        m.written = record;
+        store.writeJson(this._markerFile(scope), m);
         await this._endStash(scope, this.resolveTask(task.id).task, m);
-        return { ok: false, task: task.id, blocked: r.blocked, needsRebase: !!r.needsRebase || (r.blocked || []).some((b) => b.needsRebase), errors: r.errors };
+        return { ok: false, task: task.id, blocked, needsRebase: !!r.needsRebase || blocked.some((b) => b.needsRebase), errors: r.errors };
       }
       const fresh = this.resolveTask(task.id).task;
       await this._ownChangelist(scope, fresh);
@@ -2044,6 +2327,7 @@ class Service {
       return { ok: true, task: task.id, files: fresh.landed.files, messageFile: help.messageFile, message: help.suggestedMessage };
     } catch (e) {
       step(`${e.cancelled ? '취소함' : `실패: ${e.message}`}. 커밋 준비를 모두 되돌리는 중`);
+      m.written = record;
       try { await this._endStash(scope, this.resolveTask(task.id).task, m); } catch (_) { /* reported below */ }
       const err = new Error(e.cancelled ? '커밋 준비 갱신을 취소했습니다. working copy 는 커밋 준비 전으로 되돌렸습니다.' : `커밋 준비 갱신 실패 (커밋 준비 전으로 되돌렸습니다, 보관본: ${m.stash}): ${e.message}`);
       err.cancelled = !!e.cancelled;
@@ -2058,16 +2342,47 @@ class Service {
     let committed = false;
     const isTest = m.kind === 'test';
     const edited = [];
+    let leftInDirs = [];
     const t0 = Date.now();
     const step = (msg) => this._step(`[${isTest ? '로컬 반영 되돌리기' : '커밋 정리'} #${task.no}] ${msg} (+${((Date.now() - t0) / 1000).toFixed(1)}s)`);
     if (!m.revs && !m.applied) {
-      // stopped before the task was fully applied: take back whatever of it is in the working copy
-      const mine = await this._taskPaths(scope, task).catch(() => new Set());
+      // stopped before the task was fully applied: take back whatever of it is in the working copy. The paths are
+      // the ones of the commit that was applied (로컬 반영 of an earlier commit: m.sha, not the branch tip) plus what
+      // the apply step recorded writing (m.written: also files a failed write / svn add left unversioned).
+      const w = m.written || {};
+      const mineRel = await this._taskPaths(scope, task, isTest ? m.sha : null).catch(() => new Set());
+      for (const f of [...(w.created || []), ...(w.changed || [])]) mineRel.add(f);
+      const mine = new Set([...mineRel].map((f) => key(fromPosix(root, f))));
+      const newDirs = (w.dirs || []).map((d) => fromPosix(root, d));
       const saved = new Set(m.entries.map((e) => key(e.path)));
       const st0 = await svn.status(root);
-      const partial = st0.filter((e) => mine.has(relPosix(scope.svnPath, e.path)) && CHANGED.includes(e.item));
-      if (partial.length) await svn.withTargets(['revert', '--depth', 'infinity'], partial.map((e) => e.path), { okCodes: [1] });
-      for (const e of partial.filter((x) => x.item === 'added' && !saved.has(key(x.path)))) { try { fs.rmSync(e.path, { recursive: true, force: true }); } catch (_) { /* ignore */ } }
+      const holdsMine = (p) => [...mine].some((k) => k.startsWith(key(p) + path.sep));
+      const partial = st0.filter((e) => CHANGED.includes(e.item) && (mine.has(key(e.path)) || (e.item === 'added' && !saved.has(key(e.path)) && holdsMine(e.path))));
+      await this._revertItems(svn, partial);
+      // files of the task that are on disk but not versioned: written, and svn add never ran or failed. The apply's
+      // record says exactly which; without one (VS Code stopped while writing) an unversioned, not set aside file at a
+      // task path goes only when it holds the task's version (a file of the user's there is never touched).
+      const unver = st0.filter((e) => e.item === 'unversioned').map((e) => key(e.path));
+      const isUnver = (p) => { const k = key(p); return unver.some((u) => k === u || k.startsWith(u + path.sep)); };
+      const strays = [];
+      if (!m.written) {
+        const git = await this.git(scope);
+        const tipRef = (isTest && m.sha) || (await this._range(scope, task).catch(() => ({}))).tip;
+        for (const f of mineRel) {
+          const p = fromPosix(root, f);
+          if (!tipRef || saved.has(key(p)) || !isUnver(p)) continue;
+          const cur = readFileOrNull(p);
+          if (cur !== null && bufEq(cur, await git.blob(tipRef, f))) strays.push(p);
+        }
+      }
+      const created = [...(w.created || [])].map((f) => fromPosix(root, f)).filter((p) => !saved.has(key(p)));
+      for (const p of new Set([...strays, ...created])) { try { if (fs.statSync(p).isFile()) fs.unlinkSync(p); } catch (_) { /* gone */ } }
+      // folders: the ones the apply created, the ones svn added for the task; only when nothing else is in them
+      this._removeAdded(partial.filter((x) => x.item === 'added' && !saved.has(key(x.path))));
+      const strayDirs = [...strays, ...created].map((p) => path.dirname(p)).filter((d) => isUnver(d) && key(d) !== key(root));
+      for (const d of [...new Set([...newDirs, ...strayDirs])].sort((a, b) => b.length - a.length)) {
+        if (!saved.has(key(d))) pruneEmptyDirs(d);
+      }
       const cl0 = (await svn.status(root)).filter((e) => e.changelist === task.changelist && !saved.has(key(e.path))).map((e) => e.path);
       if (cl0.length) await svn.withTargets(['changelist', '--remove'], cl0, { okCodes: [1] });
     } else if (task.landed) {
@@ -2092,8 +2407,11 @@ class Service {
       const mine = new Set(task.landed.files.map((f) => key(fromPosix(scope.svnPath, f))));
       const dirs = new Set((task.landed.dirs || []).map((d) => key(fromPosix(scope.svnPath, d))));
       const pend = st.filter((e) => (mine.has(key(e.path)) || dirs.has(key(e.path))) && CHANGED.includes(e.item));
-      if (pend.length) await svn.withTargets(['revert', '--depth', 'infinity'], pend.map((e) => e.path), { okCodes: [1] });
-      for (const e of pend.filter((x) => x.item === 'added')) { try { fs.rmSync(e.path, { recursive: true, force: true }); } catch (_) { /* ignore */ } }
+      await this._revertItems(svn, pend);
+      // the task's own files go; a folder the task added goes only when that leaves it empty (what the user put
+      // there during 로컬 반영 / 커밋 준비 stays where it is)
+      leftInDirs = this._removeAdded(pend.filter((x) => x.item === 'added')).map((p) => relPosix(root, p));
+      if (leftInDirs.length) step(`작업이 추가한 폴더에 다른 파일이 있어 폴더는 남김: ${leftInDirs.slice(0, 10).join(', ')}${leftInDirs.length > 10 ? ` 외 ${leftInDirs.length - 10}개` : ''}`);
       const cl = (await svn.status(root)).filter((e) => e.changelist === task.changelist).map((e) => e.path);
       if (cl.length) await svn.withTargets(['changelist', '--remove'], cl, { okCodes: [1] });
     }
@@ -2173,7 +2491,7 @@ class Service {
       store.touchEvents({ scope: scope.id, task: task.id, test: 'ended' });
       return {
         task: task.id, test: true, sha: m.sha, committed: false, restored: m.entries.length - kept.length,
-        kept: kept.map((e) => ({ path: relPosix(root, e.path), copy: e.copy || null })), edited, stash: keepStash ? m.stash : null, errors,
+        kept: kept.map((e) => ({ path: relPosix(root, e.path), copy: e.copy || null })), edited, leftInDirs, stash: keepStash ? m.stash : null, errors,
       };
     }
     if (committed) {
@@ -2188,11 +2506,44 @@ class Service {
       store.touchEvents({ scope: scope.id, task: task.id, commit: 'cancelled' });
     }
     this._saveTask(scope, fresh);
-    if (committed) { try { await this.refreshScope(scope.id); } catch (_) { /* best effort */ } }
+    // the caller holds the scope lock (withLock is not re-entrant): _snapshot, not refreshScope
+    if (committed) { try { await this._snapshot(this.resolveScope(scope.id), {}); } catch (_) { /* best effort */ } }
     return {
       task: task.id, committed, restored: m.entries.length - kept.length,
-      kept: kept.map((e) => ({ path: relPosix(root, e.path), copy: e.copy || null })), edited, test: isTest || undefined, stash: keepStash ? m.stash : null, errors,
+      kept: kept.map((e) => ({ path: relPosix(root, e.path), copy: e.copy || null })), edited, leftInDirs, test: isTest || undefined, stash: keepStash ? m.stash : null, errors,
     };
+  }
+
+  /**
+   * After `svn revert` of the task's added items: its files are deleted, its folders only when that leaves them
+   * empty. Returns the files left in those folders (never deleted: the user's, build output, ...).
+   */
+  _removeAdded(items) {
+    const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch (_) { return false; } };
+    const dirs = [];
+    for (const e of items) {
+      if (isDir(e.path)) dirs.push(e.path);
+      else { try { fs.unlinkSync(e.path); } catch (_) { /* gone */ } }
+    }
+    const left = new Set();
+    for (const d of dirs.sort((a, b) => b.length - a.length)) for (const f of pruneEmptyDirs(d)) left.add(f);
+    return [...left];
+  }
+
+  /** Why an apply step did not go through, per file: conflicts, else write / svn errors (never an empty list). */
+  _blockedOf(r) {
+    if (r.blocked && r.blocked.length) return r.blocked;
+    if (r.failed && r.failed.length) return r.failed;
+    return (r.errors || []).map((e) => ({ path: '(svn)', reason: e }));
+  }
+
+  /**
+   * svn revert --depth infinity of these status items, the outermost only: after an added folder is reverted the
+   * items in it are unversioned, and svn stops at such a target (exit 1) without reverting the ones after it.
+   */
+  async _revertItems(svn, items) {
+    const tops = items.filter((e) => !items.some((o) => o !== e && key(o.path) !== key(e.path) && isInside(e.path, o.path)));
+    if (tops.length) await svn.withTargets(['revert', '--depth', 'infinity'], tops.map((e) => e.path), { okCodes: [1] });
   }
 
   // ------------------------------------------------------------ split commit (one task at a time)
@@ -2237,15 +2588,25 @@ class Service {
   }
 
   /** Put the task (as of `at`) on the working copy for a test. */
-  applyTest(ref, { at = null, token } = {}) { return proc.trace(() => this._stashCommit(ref, { token, mode: 'test', at }), '[로컬 반영]'); }
+  async applyTest(ref, { at = null, token } = {}) {
+    this._assertNoUnsavedWcOfTask(ref, '로컬 반영을 하지');
+    return proc.trace(() => this._stashCommit(ref, { token, mode: 'test', at }), '[로컬 반영]');
+  }
 
   /** Take the tested task back out and put everything that was set aside back. */
   async endTest(ref) {
     const { scope, task } = this.resolveTask(ref);
     const m = this._commitMarker(scope);
-    if (!m || m.kind !== 'test' || m.task !== task.id) return { task: task.id, test: true, restored: 0, kept: [], edited: [], errors: [], notApplied: true };
+    const none = { task: task.id, test: true, restored: 0, kept: [], edited: [], errors: [], notApplied: true };
+    if (!m || m.kind !== 'test' || m.task !== task.id) return none;
     this._step(`[로컬 반영 되돌리기 #${task.no}] 시작 (작업 변경 빼기, 빼 두었던 변경 복구)`);
-    const r = await proc.trace(() => this._endStash(scope, task, m), '[로컬 반영 되돌리기]');
+    const r = await this._scopeLock(scope, `작업 #${task.no} 로컬 반영 되돌리기`, async () => {
+      // read again under the lock: another window may have ended it (or turned it into 커밋 준비) meanwhile
+      const cur = this._commitMarker(scope);
+      if (!cur || cur.kind !== 'test' || cur.task !== task.id || cur.stash !== m.stash) return null;
+      return proc.trace(() => this._endStash(scope, this.resolveTask(task.id).task, cur), '[로컬 반영 되돌리기]');
+    });
+    if (!r) return none;
     // the request that held the working copy is over (also when restored after a restart, not by testRelease)
     if (this._testItems(scope).some((x) => x.task === task.id && ['building', 'applied'].includes(x.status))) {
       await this._testQueueEdit(scope, (items) => {
@@ -2664,6 +3025,7 @@ class Service {
     const { scope, task } = this.resolveTask(ref);
     if (task.status !== 'landed') throw new Error('SVN changelist 를 만든(커밋 대기) 작업만 커밋할 수 있습니다.');
     this._assertNoCommitInProgress(scope);
+    this._assertNoUnsavedWc(scope, '커밋을 시작하지');
     const svn = await this.svn();
     const iso = await this._isolation(scope, task);
     const help = await this.commitHelp(scope, task);
@@ -2886,7 +3248,13 @@ class Service {
     if (m.kind === 'test') return this.endTest(task.id);
     if (m.kind === 'stash') {
       this._step(`[커밋 정리 #${task.no}] 시작 (커밋 판정, 남은 변경 정리, 빼 두었던 변경 복구)`);
-      const r = await proc.trace(() => this._endStash(scope, task, m), '[커밋 정리]');
+      const r = await this._scopeLock(scope, `작업 #${task.no} 커밋 정리`, async () => {
+        // read again under the lock: another window (its commit watcher, its 취소) may have ended it meanwhile
+        const cur = this._commitMarker(scope);
+        if (!cur || cur.kind !== 'stash' || cur.task !== task.id || cur.stash !== m.stash) return null;
+        return proc.trace(() => this._endStash(scope, this.resolveTask(task.id).task, cur), '[커밋 정리]');
+      });
+      if (!r) { const t = this.resolveTask(task.id).task; return { task: task.id, committed: t.status === 'committed', restored: 0, kept: [], edited: [], errors: [] }; }
       this._step(`[커밋 정리 #${task.no}] 완료: ${r.committed ? '커밋됨' : '취소'}, 복구 ${r.restored}개${r.kept && r.kept.length ? `, 보관본에 남김 ${r.kept.length}개` : ''}`);
       return r;
     }
@@ -2984,7 +3352,10 @@ class Service {
   async commitHelp(scope, task) {
     const msgFile = this._msgFile(scope, task);
     const message = await this.getCommitMessage(task.id);
-    try { fs.writeFileSync(msgFile, message, 'utf8'); } catch (_) { /* ignore */ }
+    // runs on every refresh of a landed task: written only when it differs from what is there
+    let onDisk = null;
+    try { onDisk = fs.readFileSync(msgFile, 'utf8'); } catch (_) { /* not there yet */ }
+    if (onDisk !== message) { try { fs.writeFileSync(msgFile, message, 'utf8'); } catch (_) { /* ignore */ } }
     const dirs = (task.landed && task.landed.dirs) || [];
     const files = task.landed ? task.landed.files : [];
     const shared = Object.keys((task.landed && task.landed.shared) || {});
@@ -3014,10 +3385,21 @@ class Service {
     let subjects = [];
     if (task.status !== 'archived') {
       try {
-        const git = await this.git(scope);
-        const range = task.landed ? `${task.landed.base}..${task.landed.commit}` : await (async () => { const r = await this._range(scope, task); return `${r.base}..${r.tip}`; })();
-        const out = await git.exec(['log', '--reverse', '--format=%s', range]);
-        subjects = out.split('\n').map((s) => s.trim()).filter(Boolean).filter((s) => !/auto commit before changelist/.test(s));
+        let all;
+        if (task.landed) {
+          // between two commits: never changes, so it is asked once (this runs on every refresh of the review)
+          const range = `${task.landed.base}..${task.landed.commit}`;
+          const cache = this._subjectCache || (this._subjectCache = new Map());
+          const k = `${key(scope.gitDir || scope.home)}\n${range}`;
+          all = cache.get(k);
+          if (!all) {
+            const git = await this.git(scope);
+            all = (await git.exec(['log', '--reverse', '--format=%s', range])).split('\n');
+            cache.set(k, all);
+            if (cache.size > 40) cache.delete(cache.keys().next().value);
+          }
+        } else all = (await this._rangeView(scope, task)).commits.map((c) => c.subject).reverse(); // oldest first
+        subjects = all.map((s) => String(s || '').trim()).filter(Boolean).filter((s) => !/auto commit before changelist/.test(s));
       } catch (_) { /* ignore */ }
     }
     const lines = [task.title];
@@ -3086,10 +3468,11 @@ class Service {
 
   listReviews(ref) {
     const { scope, task } = this.resolveTask(ref);
-    return store.readJson(this._reviewFile(scope, task.id), []);
+    return store.readJsonCached(this._reviewFile(scope, task.id), []);
   }
 
-  async submitReview(ref, { verdict = 'comment', summary = '', comments = [], reviewer = 'copilot' } = {}) {
+  /** checks: [{ ref, kind, item, result: ok|violation|not_applicable, note }] = what the reviewer went through. */
+  async submitReview(ref, { verdict = 'comment', summary = '', comments = [], checks = [], reviewer = 'copilot' } = {}) {
     const { scope, task } = this.resolveTask(ref);
     const git = await this.git(scope);
     const tip = await git.revParse('refs/heads/' + task.branch);
@@ -3097,6 +3480,7 @@ class Service {
     const review = {
       id: list.length + 1, at: now(), reviewer, verdict, summary, commit: tip,
       comments: (comments || []).map((c) => ({ file: c.file || c.path || '', line: c.line ? Number(c.line) : null, severity: c.severity || 'info', body: c.body || c.comment || '' })),
+      checks: (checks || []).map((c) => ({ ref: c.ref || '', kind: c.kind || 'other', item: c.item || '', result: c.result || 'ok', note: c.note || '' })),
     };
     list.push(review);
     store.writeJson(this._reviewFile(scope, task.id), list);
@@ -3204,7 +3588,7 @@ class Service {
 
   listArtifacts(ref) {
     const { scope, task } = this.resolveTask(ref);
-    return store.readJson(this._artifactsFile(scope, task.id), []);
+    return store.readJsonCached(this._artifactsFile(scope, task.id), []);
   }
 
   // ------------------------------------------------------------ agent sessions (one conversation per task)
@@ -3215,6 +3599,12 @@ class Service {
     const s = store.readJson(this._sessionFile(scope, task.id), null) || { entries: [] };
     if (!Array.isArray(s.entries)) s.entries = [];
     return s;
+  }
+
+  /** The last n entries of the session (what the review shows), without reading the whole file when it is unchanged. */
+  sessionTail(ref, n = 80) {
+    const { scope, task } = this.resolveTask(ref);
+    return store.readJsonCached(this._sessionFile(scope, task.id), [], (s) => (s && Array.isArray(s.entries) ? s.entries.slice(-n) : []));
   }
 
   /** Append entries (role: user | assistant | tool | info). Returns the index of the first appended entry. */

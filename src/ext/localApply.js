@@ -9,7 +9,7 @@
  */
 const path = require('path');
 
-function createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch, explainBlocked, openChat }) {
+function createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch, explainBlocked, openChat, saveUnsavedFor }) {
   let item = null;
   let timer = null;
   let busy = false;
@@ -241,6 +241,11 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     if (service.testState(t.scopeId) || service.pendingCommits().some((m) => service.resolveTask(m.task).task.scopeId === t.scopeId)) {
       await service._testUpdate(it.id, { status: 'queued' }); // the working copy got busy while asking: wait again
       return;
+    }
+    // unsaved edits in the working copy: ask to save them first (applying would leave those editors stale)
+    try { service._assertNoUnsavedWc(t.scopeId, '로컬 반영을 하지'); } catch (e) {
+      const s = e.code === 'UNSAVED' && saveUnsavedFor ? await saveUnsavedFor(e) : 'none';
+      if (s !== 'saved') { await service.testReject(it.id, s === 'cancelled' ? 'working copy 에 저장하지 않은 편집이 있어 사용자가 취소했습니다.' : e.message); return; }
     }
     const scope = service.resolveScope(t.scopeId);
     if (scope.localBuild) output.appendLine(`── #${t.no} 로컬 반영 (에이전트 테스트) 후 빌드: ${scope.localBuild}`);

@@ -9,12 +9,22 @@
 const fs = require('fs');
 const { TOOLS, runTool, describe } = require('./tools');
 
-const MAX_STEPS = 40;
+/** svnwt.agent.maxSteps: model calls per instruction, 0 = no limit (was a fixed 40). */
+function maxSteps(vs) {
+  let n = 0;
+  try { n = Number(vs.workspace.getConfiguration('svnwt').get('agent.maxSteps', 0)) || 0; } catch (_) { /* no config (tests) */ }
+  return n > 0 ? Math.floor(n) : Infinity;
+}
 const safeRules = (service) => { try { return service.listRules(); } catch (_) { return []; } };
 
 const safeInstructions = (service, scope) => { try { return service.projectInstructions(scope.id, { budget: 60000 }); } catch (_) { return []; } };
 
-function systemPrompt(scope, task, rules = [], instructions = []) {
+/** Good / bad examples from the user's earlier reviews for the task's files, as prompt text ('' = none). */
+async function safeExamples(service, task) {
+  try { return require('../core/examples').forPrompt(await service.examplesFor({ task: task.id })); } catch (_) { return ''; }
+}
+
+function systemPrompt(scope, task, rules = [], instructions = [], examplesText = '') {
   return [
     'You are "svnwt", a coding agent that works on exactly ONE task in an isolated git worktree that mirrors a folder of an SVN working copy.',
     `Task #${task.no}: ${task.title}`,
@@ -25,20 +35,22 @@ function systemPrompt(scope, task, rules = [], instructions = []) {
     'How to work:',
     '- Use the tools. You cannot read or write anything outside the worktree.',
     '- Explore first (find_files, search, read_file), then make focused changes with edit_file. Keep the existing style, encoding and line endings; do not reformat unrelated code.',
-    '- Build / run tests with run_command when the project has them. For UI tests (e.g. Playwright) call attach_screenshots afterwards.',
+    '- Do NOT build, run tests, verify or review on your own: only when the user asks for it (or a rule below says so). For UI tests (e.g. Playwright) the user asked for, call attach_screenshots afterwards.',
     '- Commit with git_commit after each logical step (clear message).',
     '- When the task is complete: git_commit, then svn_changelist with dry_run=true, then svn_changelist (marks the task ready for review; the user presses "커밋 준비" to put it on SVN). Never commit to SVN — the user commits from the SVN Worktree panel.',
     '- If something is unclear or risky, stop and ask the user instead of guessing.',
-    '- End with a short summary: what changed (files), how it was verified, what is left.',
+    '- End with a short summary: what changed (files) and what is left.',
     "- Reply in the user's language (Korean if the user writes Korean).",
-    '- Feedback from the user: when it is meant for every task ("앞으로 항상 …", "매번 …"), save it with the rule tool (explicit=true). When feedback on this task looks like a general preference that will come up again (style, naming, how to test), apply it here and call the rule tool with explicit=false: the user is asked whether to keep it as a rule. Do not propose fixes that only concern this task, and propose the same thing only once.',
-    rules.length || instructions.length ? '- You MUST follow the user\'s rules and the project instructions below in every change. Before marking the task ready, go through the diff against each of them and fix every violation; only the workflow above (where to edit, no SVN commits) takes precedence over them.' : null,
+    '- Feedback from the user: a point about WHAT this task must do (spec: features, screens, fields, texts, values) only applies here. Every other point is about HOW (implementation direction such as FK or not, transactions, layers, libraries; code writing; linting / formatting; conventions; testing; how you work): apply it, then save it with the rule tool at once, whichever task it came from, without asking (when unsure, save it). One point per rule, as "<언제> 는 <어떻게> 한다 (<이유>)" — the condition (file kind, layer, situation, project) is left out only when it applies everywhere. New requests, questions and approvals are not feedback.',
+    rules.length || instructions.length ? '- You MUST follow the user\'s rules and the project instructions below in every change. Only the workflow above (where to edit, no SVN commits) takes precedence over them.' : null,
     rules.length ? '' : null,
     rules.length ? "## The user's lasting rules (always follow)" : null,
     ...rules.map((r) => `- ${r.text}`),
     instructions.length ? '' : null,
     instructions.length ? '## Project instructions (from the SVN working copy; follow them for the files they apply to)' : null,
     instructions.length ? require('../core/instructions').markdown(instructions) : null,
+    examplesText ? '' : null,
+    examplesText || null,
   ].filter((l) => l !== null).join('\n');
 }
 
@@ -129,12 +141,11 @@ class AgentRunner {
         this.service.setAgentState(task.id, 'waiting', { waitingFor: cmd });
         try { return await this.opts.approveCommand(task, cmd); } finally { this.service.setAgentState(task.id, 'running', { waitingFor: null }); }
       },
-      proposeRule: this.opts.proposeRule ? (text, why) => this.opts.proposeRule(task, text, why) : null,
     };
 
     // our own message records -> vscode messages on every request (lets us compact old tool output)
     const records = [
-      { role: 'user', parts: [{ text: systemPrompt(scope, task, safeRules(this.service), safeInstructions(this.service, scope)) }] },
+      { role: 'user', parts: [{ text: systemPrompt(scope, task, safeRules(this.service), safeInstructions(this.service, scope), await safeExamples(this.service, task)) }] },
       { role: 'assistant', parts: [{ text: '알겠습니다. 이 작업의 worktree 안에서만 작업하겠습니다.' }] },
       ...prior.map((e) => ({ role: e.role, parts: [{ text: e.text }] })),
       { role: 'user', parts: [{ text: prompt }] },
@@ -143,6 +154,7 @@ class AgentRunner {
     const budget = Math.max(60000, Math.floor(((model && model.maxInputTokens) || 64000) * 2.5));
     let finalText = '';
     let steps = 0;
+    const MAX_STEPS = maxSteps(vs);
     try {
       for (; steps < MAX_STEPS; steps++) {
         if (cts.token.isCancellationRequested) break;
@@ -189,7 +201,7 @@ class AgentRunner {
         records.push({ role: 'user', parts: results });
       }
       if (steps >= MAX_STEPS) {
-        const msg = `\n\n(도구 호출이 ${MAX_STEPS}번을 넘어 멈췄습니다. 이어서 하려면 "계속" 이라고 지시하세요.)`;
+        const msg = `\n\n(모델 호출이 ${MAX_STEPS}번에 닿아 멈췄습니다 (설정 svnwt.agent.maxSteps, 0 = 제한 없음). 이어서 하려면 "계속" 이라고 지시하세요.)`;
         if (sink.markdown) sink.markdown(msg);
         this.service.appendSession(task.id, { role: 'info', text: msg.trim() });
       }

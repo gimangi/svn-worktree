@@ -66,7 +66,7 @@ async function setup() {
   svn('checkout', '-q', 'file:///' + path.join(demo, 'repo').replace(/\\/g, '/'), other);
   fs.writeFileSync(path.join(other, 'trunk', ...FILE.split('/')), crlf([...BASE.slice(0, 200), ...THEIRS, ...BASE.slice(200)]));
   svn('commit', '-q', '-m', 'colleague: 200 lines', other);
-  return { wc: path.join(demo, 'wc'), task: task.id, abs: path.join(task.workPath, ...FILE.split('/')) };
+  return { wc: path.join(demo, 'wc'), task: task.id, abs: path.join(task.workPath, ...FILE.split('/')), wcFile: path.join(trunk, ...FILE.split('/')) };
 }
 
 function launch(folder) {
@@ -229,6 +229,51 @@ async function main() {
     disk = diskLines();
     lines = await rightEnd();
     check('stale editor: edits dropped, editor shows the file on disk', !(await d.eval(`!!document.querySelector('.tab.dirty')`)) && lines === disk, `disk ${disk}, right ${lines}`);
+
+    // ---- the SVN working copy (main): 로컬 반영 / svn update rewrite its files the same way
+    { // open it in this window like `code -r <file>` (quick open with an absolute path is not reliable)
+      const env = { ...process.env };
+      delete env.ELECTRON_RUN_AS_NODE;
+      spawnSync(CODE, [`--user-data-dir=${path.join(ROOT, 'ud')}`, `--extensions-dir=${path.join(ROOT, 'ext')}`, '--reuse-window', ctx.wcFile], { env, timeout: 30000, windowsHide: true });
+    }
+    await d.waitFor(`[...document.querySelectorAll('.tabs-container .tab.active')].some((t) => (t.getAttribute('aria-label') || '').startsWith('ForumRepository.cs') && !/↔/.test(t.getAttribute('aria-label') || ''))`, 15000, 'working copy file tab');
+    await sleep(800);
+    { // click into the shown editor (by coordinates: several editors exist, most of them hidden)
+      const p = await d.eval(`(() => { const e = [...document.querySelectorAll('.editor-instance .monaco-editor .view-lines')].find((x) => { const r = x.getBoundingClientRect(); return r.width > 0 && r.height > 0; }); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.left + 200, y: r.top + 60 }; })()`);
+      assert(p, 'working copy editor not found');
+      await d.mouse('mouseMoved', p.x, p.y);
+      await d.mouse('mousePressed', p.x, p.y);
+      await d.mouse('mouseReleased', p.x, p.y);
+      await sleep(300);
+      assert(await d.eval(`!!(document.activeElement && document.activeElement.closest('.monaco-editor'))`), 'focus is not in the working copy editor');
+    }
+    await rawKey('End', 'End', 35, 2);
+    await snap('5b-wc-opened');
+    await d.type('// main 에서 고치는 중');
+    for (let i = 0; i < 50 && !store.unsavedFiles().some((f) => f.toLowerCase() === ctx.wcFile.toLowerCase()); i++) await sleep(200);
+    check('working copy file: unsaved edits seen', store.unsavedFiles().some((f) => f.toLowerCase() === ctx.wcFile.toLowerCase()), JSON.stringify(store.unsavedFiles()));
+    const wcBefore = fs.readFileSync(ctx.wcFile, 'utf8');
+    const up = mcp('svnwt_scope_refresh', { scope: 'demo', svnUpdate: true });
+    check('working copy: svn update (MCP) refused', !up.ok && /저장하지 않은 편집/.test(up.out + up.err) && fs.readFileSync(ctx.wcFile, 'utf8') === wcBefore, (up.out + up.err).replace(/\s+/g, ' ').slice(0, 140));
+    await d.key('F1');
+    await d.waitFor(`!!document.querySelector('.quick-input-widget:not([style*="display: none"]) input')`, 5000, 'command palette');
+    await d.type('SVN Worktree: 로컬에 반영 (빌드까지)');
+    await sleep(800);
+    await d.key('Enter');
+    await sleep(1200);
+    if (await d.eval(`!![...document.querySelectorAll('.quick-input-widget .quick-input-list .monaco-list-row')].find((r) => r.offsetParent && /forum add/.test(r.getAttribute('aria-label') || ''))`)) {
+      await d.type('forum add');
+      await sleep(500);
+      await d.key('Enter');
+    }
+    const msg2 = await d.waitFor(`(() => { const m = document.querySelector('.monaco-dialog-box .dialog-message-text'); return m && m.textContent; })()`, 15000, 'dialog').catch(() => '');
+    await snap('6-wc-dialog');
+    check('로컬 반영 command: asks to save the working copy edits', /저장하지 않은 편집이 있어 진행하지 않았습니다/.test(msg2), msg2);
+    await d.click('.monaco-dialog-box .dialog-buttons .monaco-button', '저장하고 계속').catch(() => {});
+    let applied = null;
+    for (let i = 0; i < 60 && !applied; i++) { await sleep(500); try { applied = new (require('../../src/core/service').Service)().testState('demo'); } catch (_) { /* not yet */ } }
+    await snap('7-wc-applied');
+    check('로컬 반영 command: saved, then applied', !!applied && !(await d.eval(`!!document.querySelector('.tab.dirty')`)), JSON.stringify(applied && { task: applied.task, phase: applied.phase }));
   } finally {
     cdp.close();
     try { proc.holder.kill(); } catch (_) { /* ignore */ }

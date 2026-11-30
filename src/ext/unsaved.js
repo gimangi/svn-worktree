@@ -3,6 +3,7 @@ const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
 const store = require('../core/store');
+const { isInside } = require('../core/service');
 
 /**
  * Worktree files with unsaved edits in this window.
@@ -20,21 +21,29 @@ const notOurs = new Set(); // uri strings of dirty documents outside every workt
 const stat = (p) => { try { const s = fs.statSync(p); return { mtimeMs: s.mtimeMs, size: s.size }; } catch (_) { return { mtimeMs: 0, size: -1 }; } };
 const publish = () => store.writeUnsaved([...open.values()].map((v) => v.fsPath));
 
-function taskOf(uri) {
+/** { taskId } for a task worktree file, { taskId: null, scopeId } for a file of a scope's SVN working copy. */
+function ownerOf(uri) {
   if (uri.scheme !== 'file') return null;
   try {
     const f = service.findByPath(uri.fsPath);
-    return f && f.location === 'worktree' ? f.task : null;
-  } catch (_) { return null; }
+    if (f && f.location === 'worktree') return { taskId: f.task.id };
+    if (f && f.location === 'svn') return { taskId: null, scopeId: f.scope.id };
+    // outside every scope folder but in the same working copy (로컬 반영 / 커밋 준비 act on the whole working copy)
+    for (const s of service.listScopes()) {
+      const sc = service.resolveScope(s.id);
+      if (isInside(uri.fsPath, sc.wcRoot || sc.svnPath)) return { taskId: null, scopeId: sc.id };
+    }
+  } catch (_) { /* not ours */ }
+  return null;
 }
 
 function update(doc) {
   const k = doc.uri.toString();
   if (doc.isDirty && !doc.isClosed) {
     if (open.has(k) || notOurs.has(k)) return;
-    const t = taskOf(doc.uri);
-    if (!t) { notOurs.add(k); return; }
-    open.set(k, { doc, fsPath: doc.uri.fsPath, taskId: t.id, ...stat(doc.uri.fsPath), warned: null });
+    const o = ownerOf(doc.uri);
+    if (!o) { notOurs.add(k); return; }
+    open.set(k, { doc, fsPath: doc.uri.fsPath, taskId: o.taskId, scopeId: o.scopeId || null, ...stat(doc.uri.fsPath), warned: null });
     publish();
   } else {
     notOurs.delete(k);
@@ -59,6 +68,12 @@ function docsOf(taskId) {
   return [...open.values()].filter((v) => v.taskId === taskId && !v.doc.isClosed && v.doc.isDirty).map((v) => v.doc);
 }
 
+/** This window's unsaved documents among absolute paths (an UNSAVED error's `paths`). */
+function docsAt(paths) {
+  const want = new Set((paths || []).map((p) => path.resolve(p).toLowerCase()));
+  return [...open.values()].filter((v) => want.has(path.resolve(v.fsPath).toLowerCase()) && !v.doc.isClosed && v.doc.isDirty).map((v) => v.doc);
+}
+
 /** Unsaved documents whose file changed on disk after the edits started (optionally: of one task / one file). */
 function stale({ taskId, uri } = {}) {
   const out = [];
@@ -72,14 +87,15 @@ function stale({ taskId, uri } = {}) {
 
 /** Tell the user about stale unsaved documents (once per change on disk). `force`: also those already reported. */
 async function warnStale(filter = {}, { force = false } = {}) {
-  const list = stale(filter).filter((v) => force || v.warned !== `${v.now.mtimeMs}:${v.now.size}`);  for (const v of list) {
+  const list = stale(filter).filter((v) => force || v.warned !== `${v.now.mtimeMs}:${v.now.size}`);
+  for (const v of list) {
     v.warned = `${v.now.mtimeMs}:${v.now.size}`;
-    let label = '';
-    try { const t = service.resolveTask(v.taskId).task; label = ` (#${t.no})`; } catch (_) { /* task gone */ }
+    let label = ' (SVN working copy)';
+    if (v.taskId) { try { const t = service.resolveTask(v.taskId).task; label = ` (#${t.no})`; } catch (_) { label = ''; } }
     const name = path.basename(v.fsPath);
     log(`저장하지 않은 편집 중 디스크 파일이 바뀜: ${v.fsPath}`);
     vscode.window.showWarningMessage(
-      `${name}${label}: 저장하지 않은 편집이 있는 동안 디스크의 파일이 바뀌었습니다 (rebase 등). 편집기와 diff 는 바뀌기 전 내용에 편집을 더한 것이라 새로 들어온 줄이 지워진 것처럼 보이고, 덮어써 저장하면 실제로 지워집니다.`,
+      `${name}${label}: 저장하지 않은 편집이 있는 동안 디스크의 파일이 바뀌었습니다 (rebase·로컬 반영·svn update 등). 편집기와 diff 는 바뀌기 전 내용에 편집을 더한 것이라 새로 들어온 줄이 지워진 것처럼 보이고, 덮어써 저장하면 실제로 지워집니다.`,
       '저장된 파일과 비교', '편집 버리고 다시 읽기',
     ).then(async (a) => {
       if (!a || v.doc.isClosed) return;
@@ -96,4 +112,4 @@ async function warnStale(filter = {}, { force = false } = {}) {
   return list.length;
 }
 
-module.exports = { track, docsOf, stale, warnStale };
+module.exports = { track, docsOf, docsAt, stale, warnStale };

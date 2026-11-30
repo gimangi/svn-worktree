@@ -19,12 +19,34 @@ function readJson(file, def) {
   }
 }
 
+/**
+ * readJson for what the UI reads on every refresh and that rarely changes: read and parsed again only when the
+ * file's size or modification time changed (one stat otherwise). Callers get their own copy; `pick` chooses the
+ * part to copy (the last entries of a long list …).
+ */
+const jsonCache = new Map();
+function readJsonCached(file, def, pick) {
+  let st;
+  try { st = fs.statSync(file); } catch (_) { jsonCache.delete(file); return def; }
+  let c = jsonCache.get(file);
+  if (!c || c.mtimeMs !== st.mtimeMs || c.size !== st.size) {
+    let v;
+    try { v = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { jsonCache.delete(file); return def; }
+    c = { mtimeMs: st.mtimeMs, size: st.size, v };
+    jsonCache.delete(file);
+    jsonCache.set(file, c);
+    if (jsonCache.size > 300) jsonCache.delete(jsonCache.keys().next().value);
+  }
+  return structuredClone(pick ? pick(c.v) : c.v);
+}
+
 function writeJson(file, data) {
   ensureDir(path.dirname(file));
   const tmp = file + '.' + process.pid + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
   // Windows: replacing a file another process (extension / MCP server) is reading at that moment fails
   // with EPERM/EBUSY/EACCES. Readers hold it only for milliseconds: retry briefly.
+  jsonCache.delete(file);
   for (let i = 0; ; i++) {
     try { fs.renameSync(tmp, file); return; } catch (e) {
       if (i >= 80 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) {
@@ -172,4 +194,4 @@ function unsavedFiles() {
   return out;
 }
 
-module.exports = { appHome, ensureDir, readJson, writeJson, withLock, lockInfo, LockTimeoutError, fmtDuration, loadRegistry, saveRegistry, touchEvents, eventsFile, sleep, writeUnsaved, unsavedFiles, pidAlive };
+module.exports = { appHome, ensureDir, readJson, readJsonCached, writeJson, withLock, lockInfo, LockTimeoutError, fmtDuration, loadRegistry, saveRegistry, touchEvents, eventsFile, sleep, writeUnsaved, unsavedFiles, pidAlive };

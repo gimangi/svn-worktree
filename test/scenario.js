@@ -210,23 +210,24 @@ async function main() {
 
   // phase 3: reviews (parallel)
   await sleep(PACE);
+  const checksOf = (r, note) => r.mustCheck.map((m) => ({ ref: m.ref, result: 'ok', note }));
   const reviews = await Promise.all([
     (async () => {
       const r = await A.tool('svnwt_task_review_get', { task: tA.id });
       assert(r.diff.includes('line("mul", mul(a, b));'));
-      await A.tool('svnwt_task_review_submit', { task: tA.id, verdict: 'approve', summary: 'mul 출력 추가와 line() 정리 확인. 동작 변화 없음.', comments: [{ file: 'app/src/report.cpp', line: 4, severity: 'info', body: 'line()은 static 이라 다른 파일과 충돌 없음' }] });
+      await A.tool('svnwt_task_review_submit', { task: tA.id, verdict: 'approve', checks: checksOf(r, '확인함'), summary: 'mul 출력 추가와 line() 정리 확인. 동작 변화 없음.', comments: [{ file: 'app/src/report.cpp', line: 4, severity: 'info', body: 'line()은 static 이라 다른 파일과 충돌 없음' }] });
       return `#${tA.no} approve`;
     })(),
     (async () => {
       const r = await B.tool('svnwt_task_review_get', { task: tB.id });
       assert(r.diff.includes('return a + b;'));
-      await B.tool('svnwt_task_review_submit', { task: tB.id, verdict: 'request_changes', summary: 'sub()가 a + b 를 반환합니다.', comments: [{ file: 'common/mathutil.cpp', line: 5, severity: 'blocker', body: 'a - b 여야 합니다.' }] });
+      await B.tool('svnwt_task_review_submit', { task: tB.id, verdict: 'request_changes', checks: checksOf(r, '확인함'), summary: 'sub()가 a + b 를 반환합니다.', comments: [{ file: 'common/mathutil.cpp', line: 5, severity: 'blocker', body: 'a - b 여야 합니다.' }] });
       return `#${tB.no} request_changes`;
     })(),
     (async () => {
       const r = await C.tool('svnwt_task_review_get', { task: tC.id });
       assert(r.uncommitted.length >= 1, 'uncommitted files reported');
-      await C.tool('svnwt_task_review_submit', { task: tC.id, verdict: 'comment', summary: '커밋 안 된 변경이 있습니다. notes.tmp 는 넣지 마세요.', comments: [{ file: 'app/notes.tmp', severity: 'major', body: '임시 파일' }] });
+      await C.tool('svnwt_task_review_submit', { task: tC.id, verdict: 'comment', checks: checksOf(r, '확인함'), summary: '커밋 안 된 변경이 있습니다. notes.tmp 는 넣지 마세요.', comments: [{ file: 'app/notes.tmp', severity: 'major', body: '임시 파일' }] });
       return `#${tC.no} comment`;
     })(),
   ]);

@@ -93,6 +93,17 @@
         "icon": "$(trash)"
       },
       {
+        "command": "svnwt.openExample",
+        "title": "리뷰 예시 보기",
+        "category": "SVN Worktree"
+      },
+      {
+        "command": "svnwt.removeExample",
+        "title": "리뷰 예시 삭제",
+        "category": "SVN Worktree",
+        "icon": "$(trash)"
+      },
+      {
         "command": "svnwt.openRulesFile",
         "title": "규칙 지침 파일 열기",
         "category": "SVN Worktree",
@@ -495,6 +506,11 @@
           "group": "inline@1"
         },
         {
+          "command": "svnwt.removeExample",
+          "when": "view == svnwt.tasks && viewItem == example",
+          "group": "inline@0"
+        },
+        {
           "command": "svnwt.agent.newTask",
           "when": "view == svnwt.tasks && viewItem == scope",
           "group": "inline@0"
@@ -701,6 +717,14 @@
           "when": "false"
         },
         {
+          "command": "svnwt.openExample",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.removeExample",
+          "when": "false"
+        },
+        {
           "command": "svnwt.addToWorkspace",
           "when": "false"
         },
@@ -874,6 +898,12 @@
           "type": "string",
           "default": "",
           "description": "백그라운드 에이전트가 쓸 Copilot 모델 (id/family 일부, 예: claude-sonnet, gpt-4.1). 비우면 자동 선택. 채팅(@svnwt)에서는 채팅 창에서 고른 모델을 씁니다."
+        },
+        "svnwt.agent.maxSteps": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "svnwt 에이전트(@svnwt, 백그라운드 에이전트)가 지시 한 번에 모델을 부를 수 있는 최대 횟수. 0 = 제한 없음 (중지 버튼으로 멈춤). 오래된 대화는 자동으로 줄여서 보냅니다."
         },
         "svnwt.agent.commandApproval": {
           "type": "string",

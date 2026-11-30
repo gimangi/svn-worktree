@@ -1,10 +1,13 @@
 'use strict';
 const vscode = require('vscode');
-const { STATUS_LABEL, STATUS_TEXT } = require('./tree');
+const { STATUS_LABEL, STATUS_TEXT, UI_WT_MAX_AGE_MS } = require('./tree');
 
 const esc = (s) => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const VERDICT = { approve: ['승인', 'ok'], request_changes: ['변경 요청', 'bad'], comment: ['코멘트', 'info'] };
+const CHECK = { ok: ['통과', 'ok'], violation: ['위반', 'bad'], not_applicable: ['해당 없음', 'muted'] };
+const CHECK_KIND = { rule: '규칙', instruction: 'instructions', checklist: '점검', other: '기타' };
 const STATUS_CLASS = { active: 'info', landed: 'warn', committed: 'ok', archived: 'muted' };
+const FILE_ROWS_MAX = 300; // changed files listed in the review until "모두 표시"
 
 /**
  * PR-like review panel for one task.
@@ -40,7 +43,6 @@ class ReviewPanel {
   keep() {
     if (ReviewPanel.preview === this) {
       ReviewPanel.preview = null;
-      this.lastKey = null;
       this.update();
     }
   }
@@ -49,7 +51,8 @@ class ReviewPanel {
 
   retarget(taskId) {
     this.taskId = taskId;
-    this.lastKey = null;
+    this.parts = null; // another task: the page is loaded anew (push)
+    this.allFiles = false;
     try {
       const home = this.ctx.service.resolveTask(taskId).scope.home;
       this.panel.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.file(home)] };
@@ -92,6 +95,7 @@ class ReviewPanel {
 
   async onMessage(m) {
     const c = this.ctx;
+    if (m.cmd === 'ready') { if (m.task === this.taskId) this.onReady(); return undefined; }
     if (m.cmd !== 'scrolled') this.keep();
     if (typeof m.cmd === 'string' && m.cmd.startsWith('openTask:')) m = { cmd: 'openTask', task: m.cmd.slice('openTask:'.length) };
     try {
@@ -129,7 +133,8 @@ class ReviewPanel {
         case 'openTask': return vscode.commands.executeCommand('svnwt.openReview', m.task);
         case 'shortcuts': return vscode.commands.executeCommand('svnwt.showShortcuts');
         case 'agentRebase': return vscode.commands.executeCommand('svnwt.resolveRebaseWithAgent', this.taskId);
-        case 'refresh': return this.update();
+        case 'refresh': c.service.worktreeTouched(this.taskId); return this.update();
+        case 'showAllFiles': this.allFiles = true; return this.update();
         case 'checkSvn': return vscode.commands.executeCommand('svnwt.checkSvn', this.taskId);
         case 'openArtifact': return vscode.commands.executeCommand('vscode.open', vscode.Uri.file(m.file), { preview: true, viewColumn: vscode.ViewColumn.Beside });
         case 'saveMessage':
@@ -164,27 +169,61 @@ class ReviewPanel {
     // Updates overlap while an agent works (every tool step fires one). Only the most recently started
     // update may render; an older, slower one finishing later would show stale data (e.g. before a commit).
     const gen = (this.gen = (this.gen || 0) + 1);
-    let html;
+    const taskId = this.taskId;
+    let parts;
     try {
-      const info = await this.ctx.service.taskInfo(this.taskId, { checkSvn });
+      const info = await this.ctx.service.taskInfo(this.taskId, { checkSvn, wtMaxAgeMs: UI_WT_MAX_AGE_MS });
       const message = await this.ctx.service.getCommitMessage(this.taskId);
       if (gen !== this.gen) return;
       const reviews = this.ctx.service.listReviews(this.taskId);
       const runs = this.ctx.service.listArtifacts(this.taskId);
-      this.session = this.ctx.service.getSession(this.taskId).entries.slice(-80);
+      this.session = this.ctx.service.sessionTail(this.taskId, 80);
       this.agentRunning = this.ctx.isAgentRunning ? this.ctx.isAgentRunning(this.taskId) : false;
       this.panel.title = `#${info.task.no} ${info.task.title}`;
-      html = this.render(info, reviews, message, runs);
+      parts = this.render(info, reviews, message, runs);
     } catch (e) {
       if (gen !== this.gen) return;
-      html = this.shell(`<div class="error">${esc(e.message)}</div>`);
+      parts = [['error', `<div class="error">${esc(e.message)}</div>`]];
     }
-    if (this.disposed) return;
-    // re-render only when something changed (keeps scroll position / textarea focus while agents work)
-    const key = html.replace(/nonce-[a-z0-9]+|nonce="[a-z0-9]+"/g, '');
-    if (key === this.lastKey) return;
-    this.lastKey = key;
-    this.panel.webview.html = html;
+    if (this.disposed || taskId !== this.taskId) return;
+    this.parts = parts;
+    this.push();
+  }
+
+  /**
+   * Show this.parts, the sections of the page as [name, html].
+   * The page is loaded once per task (webview.html). After that only the sections whose html changed are sent to it
+   * and replaced in place: the scroll position, the focus and what is being typed stay, images and videos of the
+   * other sections are not loaded again. Setting webview.html on every change reloaded the whole page each time (an
+   * agent at work changes it every few seconds: its conversation, a commit, an uncommitted file); with a big page
+   * (hundreds of files, test screenshots) the window's memory grew by hundreds of MB within a minute.
+   */
+  push() {
+    if (this.disposed || !this.parts) return;
+    if (!this.loaded || this.loaded.taskId !== this.taskId) {
+      this.loaded = { taskId: this.taskId, parts: new Map(this.parts) }; // what webview.html holds
+      this.sent = null; // what the page shows; known once it says it is loaded ('ready')
+      this.panel.webview.html = this.shell(this.parts);
+      return;
+    }
+    if (!this.sent) return; // still loading: onReady sends what changed meanwhile
+    const order = this.parts.map(([name]) => name);
+    const changed = {};
+    let n = 0;
+    for (const [name, html] of this.parts) if (this.sent.get(name) !== html) { changed[name] = html; n++; }
+    if (!n && order.join('\n') === [...this.sent.keys()].join('\n')) return;
+    this.sent = new Map(this.parts);
+    this.panel.webview.postMessage({ type: 'parts', order, changed });
+  }
+
+  /**
+   * The page was loaded: by push, or by VS Code from the html it was given last (the tab moved to another group or
+   * window). Either way it shows what webview.html holds; send what changed since.
+   */
+  onReady() {
+    if (!this.loaded) return;
+    this.sent = new Map(this.loaded.parts);
+    this.push();
   }
 
   renderRuns(runs, tip) {
@@ -342,21 +381,22 @@ class ReviewPanel {
     const d = (s) => (s ? esc(new Date(s).toLocaleString()) : '-');
     const a = t.archive || null;
     const svn = a && a.statusBefore === 'committed' ? `SVN 커밋 ${d(t.committedAt)}` : 'SVN 커밋 안 함';
-    return `
-      ${this.isPreview ? '<div class="pv muted">미리보기 탭 — 다른 작업을 열면 이 탭에 표시됩니다 · <a href="#" data-cmd="keep">탭 유지</a></div>' : ''}
-      <header>
+    return [
+      ['pv', this.isPreview ? '<div class="pv muted">미리보기 탭 — 다른 작업을 열면 이 탭에 표시됩니다 · <a href="#" data-cmd="keep">탭 유지</a></div>' : ''],
+      ['header', `<header>
         <h1>#${t.no} ${esc(t.title)} <a href="#" data-cmd="rename" class="rename" title="이름 변경">✎</a> <span class="badge muted" title="${esc(STATUS_TEXT.archived)}">보관됨</span></h1>
         <div class="meta">생성 ${d(t.createdAt)} · ${svn} · 보관 ${d(t.archivedAt)}</div>
         <div class="meta">${info.history ? `커밋 ${info.commits.length}개 · 파일 ${files.length}개 <span class="plus">+${add}</span> <span class="minus">-${del}</span>` : '<span class="muted">0.4.7 이하 버전에서 정리되어 git 커밋 기록이 없습니다. 리뷰와 에이전트 대화만 남아 있습니다.</span>'}</div>
         <div class="meta muted">worktree 는 삭제되었습니다 · <a href="#" data-cmd="purge" class="danger">기록 삭제</a></div>
-      </header>
-      ${t.description ? `<section><h2>설명</h2><div class="body">${esc(t.description)}</div></section>` : ''}
-      ${info.history ? `<section><h2>변경된 파일 <span class="muted">(${files.length})</span></h2>${files.length ? `<div class="muted keys">↑↓ 이동 · Enter 열기 · diff 에서 Alt+→ / Alt+← 다음·이전 변경 (파일 끝에서 다음 파일로) · Alt+Shift+→ / Alt+Shift+← 파일 · Esc 리뷰 화면 · <a href="#" data-cmd="shortcuts">단축키 보기·바꾸기</a></div><table class="files">${fileRows}</table>` : '<p class="muted">없음</p>'}</section>
-      <section><h2>커밋 <span class="muted">(${info.commits.length})</span></h2>${commitRows ? `<ol class="commits" reversed>${commitRows}</ol>` : '<p class="muted">없음</p>'}</section>` : ''}
-      ${(this.session || []).length ? this.renderAgent(t) : ''}
-      <section><h2>리뷰</h2>${reviewHtml}</section>
-      ${runs.length ? `<section><h2>테스트 화면 <span class="muted">(${runs.length}회)</span></h2>${this.renderRuns(runs, info.tip)}</section>` : ''}
-      ${message && message.trim() ? `<section><h2>SVN 커밋 메시지</h2><pre class="cmd">${esc(message)}</pre></section>` : ''}`;
+      </header>`],
+      ['desc', t.description ? `<section><h2>설명</h2><div class="body">${esc(t.description)}</div></section>` : ''],
+      ['files', info.history ? `<section><h2>변경된 파일 <span class="muted">(${files.length})</span></h2>${files.length ? `<div class="muted keys">↑↓ 이동 · Enter 열기 · diff 에서 Alt+→ / Alt+← 다음·이전 변경 (파일 끝에서 다음 파일로) · Alt+Shift+→ / Alt+Shift+← 파일 · Esc 리뷰 화면 · <a href="#" data-cmd="shortcuts">단축키 보기·바꾸기</a></div><table class="files">${fileRows}</table>` : '<p class="muted">없음</p>'}</section>` : ''],
+      ['commits', info.history ? `<section><h2>커밋 <span class="muted">(${info.commits.length})</span></h2>${commitRows ? `<ol class="commits" reversed>${commitRows}</ol>` : '<p class="muted">없음</p>'}</section>` : ''],
+      ['agent', (this.session || []).length ? this.renderAgent(t) : ''],
+      ['reviews', `<section><h2>리뷰</h2>${reviewHtml}</section>`],
+      ['runs', runs.length ? `<section><h2>테스트 화면 <span class="muted">(${runs.length}회)</span></h2>${this.renderRuns(runs, info.tip)}</section>` : ''],
+      ['message', message && message.trim() ? `<section><h2>SVN 커밋 메시지</h2><pre class="cmd">${esc(message)}</pre></section>` : ''],
+    ].filter(([, html]) => html);
   }
 
   render(info, reviews, message, runs = []) {
@@ -367,12 +407,17 @@ class ReviewPanel {
     const latest = reviews[reviews.length - 1];
     const lastRun = runs[runs.length - 1];
 
-    const fileRows = files.map((f) => `
+    // A task with thousands of changed files (build output committed by mistake …): each row is a dozen DOM nodes
+    // and the table is rebuilt whenever one file changes. The first rows only, the rest on request.
+    const shown = this.allFiles ? files : files.slice(0, FILE_ROWS_MAX);
+    const moreRow = shown.length < files.length
+      ? `<tr class="more"><td colspan="3" class="muted">나머지 ${(files.length - shown.length).toLocaleString()}개는 표시하지 않았습니다 · <a href="#" data-cmd="showAllFiles">모두 표시</a> · <a href="#" data-cmd="openChanges">모든 변경 사항 보기</a></td></tr>` : '';
+    const fileRows = shown.map((f) => `
       <tr class="file nav" tabindex="0" data-file='${esc(JSON.stringify(f))}'>
         <td><span class="st st-${esc(f.status)}">${esc(f.status)}</span></td>
         <td class="path">${f.from ? `<span class="muted">${esc(f.from)} → </span>` : ''}${esc(f.path)}${t.landed && t.landed.shared && t.landed.shared[f.path] ? ` <span class="badge info" title="${esc(t.landed.shared[f.path])} 과 같이 고친 파일">공유</span>` : ''}</td>
         <td class="num"><span class="plus">+${f.add || 0}</span> <span class="minus">-${f.del || 0}</span>${f.binary ? ' <span class="muted">binary</span>' : ''}</td>
-      </tr>`).join('');
+      </tr>`).join('') + moreRow;
 
     const commitRows = (info.commits || []).map((c) => `
       <li class="commit nav" tabindex="0" data-sha="${esc(c.sha)}" title="이 커밋의 변경 보기"><code>${esc(c.sha.slice(0, 8))}</code> ${esc(c.subject)} <span class="muted">— ${esc(c.author)}, ${esc(new Date(c.date).toLocaleString())}</span></li>`).join('');
@@ -384,36 +429,48 @@ class ReviewPanel {
         <li class="sev-${esc(c.severity)}"><a href="#" class="loc" data-file="${esc(c.file)}" data-line="${esc(c.line || '')}">${esc(c.file)}${c.line ? ':' + esc(c.line) : ''}</a>
         <span class="badge ${c.severity === 'blocker' || c.severity === 'major' ? 'bad' : 'muted'}">${esc(c.severity)}</span>
         <div class="body">${esc(c.body)}</div></li>`).join('');
+      const checks = r.checks || [];
+      const checkLi = (c) => {
+        const [cl, ccls] = CHECK[c.result] || [c.result, 'muted'];
+        return `<li><span class="badge ${ccls}">${esc(cl)}</span> <span class="muted">${esc(CHECK_KIND[c.kind] || c.kind)}</span> ${esc(c.item || c.ref)}${c.note ? `<div class="body">${esc(c.note)}</div>` : ''}</li>`;
+      };
+      const viol = checks.filter((c) => c.result === 'violation');
+      const rest = checks.filter((c) => c.result !== 'violation');
+      const checkHtml = checks.length
+        ? `${viol.length ? `<ul class="comments">${viol.map(checkLi).join('')}</ul>` : ''}<details><summary class="muted">확인한 항목 ${checks.length}개 (위반 ${viol.length})</summary><ul class="comments">${rest.map(checkLi).join('')}</ul></details>`
+        : '';
       return `<div class="review"><div class="rh"><span class="badge ${cls}">${esc(label)}</span> <b>${esc(r.reviewer)}</b> <span class="muted">${esc(new Date(r.at).toLocaleString())}</span> ${stale}</div>
-        <div class="body">${esc(r.summary)}</div>${cm ? `<ul class="comments">${cm}</ul>` : ''}</div>`;
+        <div class="body">${esc(r.summary)}</div>${cm ? `<ul class="comments">${cm}</ul>` : ''}${checkHtml}</div>`;
     }).join('') || '<p class="muted">아직 리뷰가 없습니다. "Copilot 리뷰 요청"으로 에이전트 리뷰를 받을 수 있습니다.</p>';
 
-    if (t.status === 'archived') return this.shell(this.renderArchived(info, { files, add, del, fileRows, commitRows, reviewHtml, runs, message }));
+    if (t.status === 'archived') return this.renderArchived(info, { files, add, del, fileRows, commitRows, reviewHtml, runs, message });
 
-    const body = `
-      ${this.isPreview ? '<div class="pv muted">미리보기 탭 — 다른 작업을 열면 이 탭에 표시됩니다 · <a href="#" data-cmd="keep">탭 유지</a></div>' : ''}
-      <header>
+    return [
+      ['pv', this.isPreview ? '<div class="pv muted">미리보기 탭 — 다른 작업을 열면 이 탭에 표시됩니다 · <a href="#" data-cmd="keep">탭 유지</a></div>' : ''],
+      ['header', `<header>
         <h1>#${t.no} ${esc(t.title)} <a href="#" data-cmd="rename" class="rename" title="이름 변경">✎</a> <span class="badge ${STATUS_CLASS[t.status]}" title="${esc(STATUS_TEXT[t.status] || '')}">${esc(t.status === 'active' && t.readyAt ? '리뷰 대기' : (STATUS_LABEL[t.status] || t.status))}</span>
           ${lastRun && lastRun.status ? `<span class="badge ${lastRun.status === 'passed' ? 'ok' : 'bad'}">테스트 ${lastRun.status === 'passed' ? '통과' : '실패'}</span>` : ''}
           ${latest ? `<span class="badge ${(VERDICT[latest.verdict] || [])[1] || 'info'}">리뷰: ${esc((VERDICT[latest.verdict] || [latest.verdict])[0])}</span>` : ''}</h1>
         <div class="meta">SVN r${esc(info.scope.revision)} 기준 · 커밋 ${info.commits.length}개 · 파일 ${files.length}개 <span class="plus">+${add}</span> <span class="minus">-${del}</span></div>
         <div class="meta muted" title="${esc(t.workPath)}">worktree <code>${esc(t.branch)}</code> · <a href="#" data-cmd="worktree">열기</a> · <a href="#" data-cmd="terminal">터미널</a>${t.status === 'landed' ? ' · <a href="#" data-cmd="unland" class="danger">SVN 반영 되돌리기</a>' : ''}</div>
-      </header>
-      ${this.renderNext(info, files)}
-      ${this.renderAgent(t)}
-      ${t.description ? `<section><h2>설명</h2><div class="body">${esc(t.description)}</div></section>` : ''}
-      <section><h2>변경된 파일 <span class="muted">(${files.length})</span></h2>${files.length ? `<div class="muted keys">↑↓ 이동 · Enter 열기 · diff 에서 Alt+→ / Alt+← 다음·이전 변경 (파일 끝에서 다음 파일로) · Alt+Shift+→ / Alt+Shift+← 파일 · Esc 리뷰 화면 · <a href="#" data-cmd="shortcuts">단축키 보기·바꾸기</a></div><table class="files">${fileRows}</table>` : '<p class="muted">아직 커밋된 변경이 없습니다.</p>'}</section>
-      <section><h2>커밋 <span class="muted">(${info.commits.length})</span></h2>${commitRows ? `<ol class="commits" reversed>${commitRows}</ol>` : '<p class="muted">없음</p>'}</section>
-      <section><h2>테스트 화면${runs.length ? ` <span class="muted">(${runs.length}회)</span>` : ''}</h2>${this.renderRuns(runs, info.tip)}</section>
-      <section><h2>리뷰</h2>${reviewHtml}</section>
-      <section><h2>SVN 커밋 메시지</h2>
+      </header>`],
+      ['next', this.renderNext(info, files)],
+      ['agent', this.renderAgent(t)],
+      ['desc', t.description ? `<section><h2>설명</h2><div class="body">${esc(t.description)}</div></section>` : ''],
+      ['files', `<section><h2>변경된 파일 <span class="muted">(${files.length})</span></h2>${files.length ? `<div class="muted keys">↑↓ 이동 · Enter 열기 · diff 에서 Alt+→ / Alt+← 다음·이전 변경 (파일 끝에서 다음 파일로) · Alt+Shift+→ / Alt+Shift+← 파일 · Esc 리뷰 화면 · <a href="#" data-cmd="shortcuts">단축키 보기·바꾸기</a></div><table class="files">${fileRows}</table>` : '<p class="muted">아직 커밋된 변경이 없습니다.</p>'}</section>`],
+      ['commits', `<section><h2>커밋 <span class="muted">(${info.commits.length})</span></h2>${commitRows ? `<ol class="commits" reversed>${commitRows}</ol>` : '<p class="muted">없음</p>'}</section>`],
+      ['runs', `<section><h2>테스트 화면${runs.length ? ` <span class="muted">(${runs.length}회)</span>` : ''}</h2>${this.renderRuns(runs, info.tip)}</section>`],
+      ['reviews', `<section><h2>리뷰</h2>${reviewHtml}</section>`],
+      ['message', `<section><h2>SVN 커밋 메시지</h2>
         <textarea id="msg" rows="7">${esc(message)}</textarea>
         <div class="muted" id="msgState">SVN 커밋 시 이 메시지를 사용합니다. 수정하면 자동 저장됩니다.</div>
-      </section>`;
-    return this.shell(body);
+      </section>`],
+    ].filter(([, html]) => html);
   }
 
-  shell(body) {
+  /** The page for `parts` ([name, html] sections). Its script replaces sections in place when push sends new ones. */
+  shell(parts) {
+    const body = `<div id="parts">${parts.map(([name, html]) => `<div class="part" data-part="${esc(name)}">${html}</div>`).join('')}</div>`;
     const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
     return `<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${this.panel.webview.cspSource} data:; media-src ${this.panel.webview.cspSource};">
@@ -489,71 +546,148 @@ class ReviewPanel {
 </style></head><body data-svnwt-review="${esc(this.taskId)}">${body}
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
-  document.querySelectorAll('button[data-cmd]').forEach((b) => b.addEventListener('click', () => vscode.postMessage({ cmd: b.dataset.cmd })));
-  document.querySelectorAll('tr.file').forEach((r) => r.addEventListener('click', () => vscode.postMessage({ cmd: 'openDiff', file: JSON.parse(r.dataset.file) })));
-  document.querySelectorAll('li.commit').forEach((li) => li.addEventListener('click', () => vscode.postMessage({ cmd: 'openCommit', sha: li.dataset.sha })));
-  document.querySelectorAll('a.loc').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); vscode.postMessage({ cmd: 'openFile', file: a.dataset.file, line: Number(a.dataset.line) || 0 }); }));
-  document.querySelectorAll('figure.shot').forEach((f) => f.addEventListener('click', (e) => { if (e.target.tagName === 'VIDEO') return; vscode.postMessage({ cmd: 'openArtifact', file: f.dataset.file }); }));
-  document.querySelectorAll('a[data-cmd]').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); vscode.postMessage({ cmd: a.dataset.cmd }); }));
-  const msg = document.getElementById('msg');
-  if (msg) {
-    let timer;
-    msg.addEventListener('input', () => {
-      clearTimeout(timer);
-      document.getElementById('msgState').textContent = '저장 중…';
-      timer = setTimeout(() => { vscode.postMessage({ cmd: 'saveMessage', text: msg.value }); document.getElementById('msgState').textContent = '저장됨'; }, 600);
-    });
-  }
-  // keep the scroll position across re-renders
   const task = document.body.dataset.svnwtReview;
-  const tr = document.getElementById('transcript');
-  if (tr) tr.scrollTop = tr.scrollHeight;
-  const ai = document.getElementById('agentInput');
-  const send = () => { if (ai && ai.value.trim()) { vscode.postMessage({ cmd: 'agentSend', text: ai.value }); ai.value = ''; vscode.setState(Object.assign({}, vscode.getState() || {}, { draft: '' })); } };
-  if (ai) {
-    const d = (vscode.getState() || {}).draft;
-    if (d && (vscode.getState() || {}).task === task) ai.value = d;
-    ai.addEventListener('input', () => vscode.setState(Object.assign({}, vscode.getState() || {}, { task, draft: ai.value })));
-    ai.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
+  const root = document.getElementById('parts');
+  const state = () => vscode.getState() || {};
+  const save = (o) => vscode.setState(Object.assign({}, state(), { task }, o));
+  const post = (m) => vscode.postMessage(m);
+  const hit = (e, sel) => (e.target && e.target.closest ? e.target.closest(sel) : null);
+  // One listener per kind of event for the whole page (not one per button / row): sections are replaced in place
+  // when the extension sends new ones (see "parts" below), and nothing has to be wired up again.
+  document.addEventListener('click', (e) => {
+    let x;
+    if ((x = hit(e, 'a.loc'))) { e.preventDefault(); post({ cmd: 'openFile', file: x.dataset.file, line: Number(x.dataset.line) || 0 }); }
+    else if ((x = hit(e, 'a[data-cmd]'))) { e.preventDefault(); post({ cmd: x.dataset.cmd }); }
+    else if ((x = hit(e, 'button[data-cmd]'))) post({ cmd: x.dataset.cmd });
+    else if (hit(e, '#agentSend')) send();
+    else if ((x = hit(e, 'figure.shot'))) { if (e.target.tagName !== 'VIDEO') post({ cmd: 'openArtifact', file: x.dataset.file }); }
+    else if ((x = hit(e, 'tr.file'))) post({ cmd: 'openDiff', file: JSON.parse(x.dataset.file) });
+    else if ((x = hit(e, 'li.commit'))) post({ cmd: 'openCommit', sha: x.dataset.sha });
+  });
+  let msgTimer;
+  document.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t.id === 'msg') {
+      clearTimeout(msgTimer);
+      const st = document.getElementById('msgState');
+      if (st) st.textContent = '저장 중…';
+      msgTimer = setTimeout(() => {
+        const m = document.getElementById('msg');
+        if (!m) return;
+        post({ cmd: 'saveMessage', text: m.value });
+        const s2 = document.getElementById('msgState');
+        if (s2) s2.textContent = '저장됨';
+      }, 600);
+    } else if (t.id === 'agentInput') save({ draft: t.value });
+  });
+  const send = () => {
+    const ai = document.getElementById('agentInput');
+    if (!ai || !ai.value.trim()) return;
+    post({ cmd: 'agentSend', text: ai.value });
+    ai.value = '';
+    vscode.setState(Object.assign({}, state(), { draft: '' }));
+    ai.blur(); // the section is not replaced while its text box has the focus
+  };
+  document.addEventListener('toggle', (e) => { // does not bubble: capture
+    const ab = e.target;
+    if (!ab || ab.id !== 'agentBox') return;
+    const s = state();
+    vscode.setState(Object.assign({}, s, { agentOpen: Object.assign({}, s.agentOpen || {}, { [task]: ab.open }) }));
+    const tr = document.getElementById('transcript');
+    if (ab.open && tr) tr.scrollTop = tr.scrollHeight;
+  }, true);
+  // what a section needs once it is in the page: the agent box open as it was left, the draft, the newest message shown
+  function initPart(el) {
+    const ab = el.querySelector('#agentBox');
+    if (ab && (state().agentOpen || {})[task]) ab.open = true;
+    const tr = el.querySelector('#transcript');
+    if (tr) tr.scrollTop = tr.scrollHeight;
+    const ai = el.querySelector('#agentInput');
+    if (ai) { const s = state(); if (s.draft && s.task === task) ai.value = s.draft; }
   }
-  const sb = document.getElementById('agentSend');
-  if (sb) sb.addEventListener('click', send);
-  const ab = document.getElementById('agentBox');
-  if (ab) {
-    if (((vscode.getState() || {}).agentOpen || {})[task]) ab.open = true;
-    ab.addEventListener('toggle', () => {
-      const s = vscode.getState() || {};
-      vscode.setState(Object.assign({}, s, { agentOpen: Object.assign({}, s.agentOpen || {}, { [task]: ab.open }) }));
-      if (ab.open && tr) tr.scrollTop = tr.scrollHeight;
-    });
+  // "parts": the sections that changed ({ name: html }) and the order of all of them. A section whose text box is
+  // being typed in waits until the box loses the focus (unless the new section has no such box, or a disabled one).
+  const pending = new Map();
+  const partEl = (name) => [...root.children].find((el) => el.dataset.part === name) || null;
+  function typingIn(el, html) {
+    const a = document.activeElement;
+    if (!a || !el.contains(a) || (a.tagName !== 'TEXTAREA' && a.tagName !== 'INPUT')) return false;
+    if (!a.id) return true;
+    const t = document.createElement('template');
+    t.innerHTML = html;
+    const n = t.content.querySelector('#' + a.id);
+    return !!n && !n.disabled;
   }
-  const st = vscode.getState() || {};
-  if (st.task === task && st.scroll) window.scrollTo(0, st.scroll);
-  window.addEventListener('scroll', () => vscode.setState(Object.assign({}, vscode.getState() || {}, { task, scroll: window.scrollY })));
+  function setPart(el, html) {
+    if (typingIn(el, html)) { pending.set(el.dataset.part, html); return; }
+    pending.delete(el.dataset.part);
+    el.innerHTML = html;
+    initPart(el);
+  }
+  function flushPending() {
+    for (const [name, html] of [...pending]) {
+      const el = partEl(name);
+      if (!el) pending.delete(name); else setPart(el, html);
+    }
+  }
+  document.addEventListener('focusout', () => { if (pending.size) setTimeout(flushPending, 0); });
+  window.addEventListener('message', (e) => {
+    const m = e.data;
+    if (!m || m.type !== 'parts') return;
+    const have = new Map([...root.children].map((el) => [el.dataset.part, el]));
+    let prev = null;
+    for (const name of m.order) {
+      let el = have.get(name);
+      const html = m.changed[name];
+      if (!el) {
+        el = document.createElement('div');
+        el.className = 'part';
+        el.dataset.part = name;
+        el.innerHTML = html || '';
+        root.insertBefore(el, prev ? prev.nextSibling : root.firstChild);
+        initPart(el);
+      } else {
+        const at = prev ? prev.nextSibling : root.firstChild;
+        if (at !== el) root.insertBefore(el, at);
+        if (html !== undefined) setPart(el, html);
+      }
+      have.delete(name);
+      prev = el;
+    }
+    for (const [name, el] of have) { pending.delete(name); el.remove(); }
+    if (document.hasFocus()) restoreNav();
+  });
+  // keep the scroll position when the page is loaded again (another task and back, the tab moved)
+  const st0 = state();
+  if (st0.task === task && st0.scroll) window.scrollTo(0, st0.scroll);
+  window.addEventListener('scroll', () => save({ scroll: window.scrollY }));
   // keyboard: up/down (j/k) over the file and commit rows, Enter opens. The row is remembered, so coming back
   // from a diff (Esc) continues where you were
-  const navs = [...document.querySelectorAll('.nav')];
-  const save = (o) => vscode.setState(Object.assign({}, vscode.getState() || {}, { task }, o));
-  const focusNav = (i) => { const el = navs[Math.max(0, Math.min(navs.length - 1, i))]; if (el) el.focus(); };
-  navs.forEach((el, i) => {
-    el.addEventListener('focus', () => save({ nav: i, navOn: true }));
-    el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); el.click(); } });
+  const navs = () => [...document.querySelectorAll('.nav')];
+  const focusNav = (i) => { const list = navs(); const el = list[Math.max(0, Math.min(list.length - 1, i))]; if (el) el.focus(); };
+  document.addEventListener('focusin', (e) => {
+    const t = e.target;
+    if (t.classList && t.classList.contains('nav')) save({ nav: navs().indexOf(t), navOn: true }); else save({ navOn: false });
   });
-  document.addEventListener('focusin', (e) => { if (!e.target.classList || !e.target.classList.contains('nav')) save({ navOn: false }); });
   document.addEventListener('keydown', (e) => {
     const t = e.target;
-    if ((t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT')) || e.ctrlKey || e.altKey || e.metaKey || !navs.length) return;
+    if (t && t.id === 'agentInput' && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); return; }
+    if (t && t.classList && t.classList.contains('nav') && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); t.click(); return; }
+    const list = navs();
+    if ((t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT')) || e.ctrlKey || e.altKey || e.metaKey || !list.length) return;
     const down = e.key === 'ArrowDown' || e.key === 'j';
     const up = e.key === 'ArrowUp' || e.key === 'k';
     if (!down && !up) return;
     e.preventDefault();
-    const cur = navs.indexOf(document.activeElement);
-    const s = vscode.getState() || {};
+    const cur = list.indexOf(document.activeElement);
+    const s = state();
     focusNav(cur < 0 ? (s.task === task && typeof s.nav === 'number' ? s.nav : 0) : cur + (down ? 1 : -1));
   });
-  const restoreNav = () => { const s = vscode.getState() || {}; if (s.task === task && s.navOn && typeof s.nav === 'number' && !navs.includes(document.activeElement)) focusNav(s.nav); };
+  const restoreNav = () => { const s = state(); if (s.task === task && s.navOn && typeof s.nav === 'number' && !navs().includes(document.activeElement)) focusNav(s.nav); };
   window.addEventListener('focus', restoreNav);
+  for (const el of root.children) initPart(el);
   if (document.hasFocus()) restoreNav();
+  post({ cmd: 'ready', task }); // the extension now sends what changed since this page was built
 </script></body></html>`;
   }
 }

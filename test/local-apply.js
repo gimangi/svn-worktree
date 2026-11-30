@@ -142,7 +142,24 @@ async function main() {
   const tool = (name, a) => TOOLS.find((x) => x.name === name).handler(s, a, { workspaceFolders: [wc] });
   const rg = await tool('svnwt_task_review_get', { task: T.id });
   assert.deepStrictEqual(texts(rg.projectInstructions), ['Build with MSBuild before you finish.', 'Views: no inline script.'], JSON.stringify(rg.projectInstructions));
-  assert(/projectInstructions/.test(rg.checklist[0]), rg.checklist[0]);
+  // review: every rule, applicable instruction and checklist item has to be checked, or the review is refused
+  const ins = rg.mustCheck.filter((m) => m.kind === 'instruction');
+  assert.deepStrictEqual(ins.map((m) => m.ref), ['I1', 'I2'], JSON.stringify(rg.mustCheck));
+  assert(rg.mustCheck.some((m) => m.kind === 'checklist') && /mustCheck/.test(rg.howToReview));
+  const allOk = rg.mustCheck.map((m) => ({ ref: m.ref, result: 'ok', note: 'checked' }));
+  const refused = async (a, re) => {
+    let err = null;
+    try { await tool('svnwt_task_review_submit', Object.assign({ task: T.id, verdict: 'comment', summary: 'x' }, a)); } catch (e) { err = e; }
+    assert(err && re.test(err.message), err ? err.message : 'not refused');
+  };
+  await refused({ checks: allOk.filter((c) => c.ref !== 'I2') }, /no entry for I2/);
+  await refused({ checks: allOk.map((c) => (c.ref === 'I1' ? { ref: 'I1', result: 'ok', note: ' ' } : c)) }, /empty for I1/);
+  await refused({ verdict: 'approve', checks: allOk.map((c) => (c.ref === 'I1' ? { ref: 'i1', result: 'violation', note: 'Index.cshtml:3 inline script' } : c)) }, /request_changes/);
+  await refused({ verdict: 'approve', checks: allOk, comments: [{ file: 'a.cs', severity: 'major', body: 'x' }] }, /request_changes/);
+  const rv = await tool('svnwt_task_review_submit', { task: T.id, verdict: 'request_changes', summary: 'inline script', checks: allOk.map((c) => (c.ref === 'I2' ? { ref: 'i2', result: 'violation', note: 'Index.cshtml:3' } : c)) });
+  assert.strictEqual(rv.checks.length, rg.mustCheck.length);
+  const i2 = rv.checks.find((c) => c.ref === 'I2');
+  assert(i2.result === 'violation' && i2.kind === 'instruction' && i2.item === ins[1].text, JSON.stringify(i2));
   const stat = await tool('svnwt_status', { path: path.join(wc, 'trunk', 'Web') });
   assert(stat.projectInstructions.length === 1 && stat.projectInstructions[0].files.length === 3 && /ALL/.test(stat.mustFollow), JSON.stringify(stat.projectInstructions));
   const { systemPrompt } = require('../src/agent/runner');
@@ -213,6 +230,166 @@ async function main() {
   assert(/\+audit v2/.test(d6) && !/\+audit v1/.test(d6) && /\+<!-- v2 -->/.test(d6) && !/\+<configuration audit/.test(d6), d6);
   await s.endCommit(U.id);
   ok('SVN 커밋 → 커밋 완료 취소 → 추가 수정: 로컬 반영 / 커밋 준비가 이어서 고친 부분만 올림');
+
+  // 7) a file held by IIS / Visual Studio (EBUSY) half way through the apply: what the apply already wrote goes too
+  const V = await s.createTask(scope.id, { title: 'busy files' });
+  W(path.join(V.workPath, 'Web', 'Views', 'Busy', 'A.cshtml'), 'a\r\n');
+  W(path.join(V.workPath, 'Web', 'Views', 'Busy', 'C.cshtml'), 'c\r\n');
+  W(path.join(V.workPath, 'Web', 'Views', 'Busy', 'Sub', 'B.cshtml'), 'b\r\n');
+  W(path.join(V.workPath, 'Web', 'Views', 'Home', 'Index.cshtml'), 'home (busy task)\r\n');
+  await s.commitTask(V.id, 'busy');
+  const cfg = path.join(app, 'Web.config');
+  W(cfg, R(cfg) + '<!-- mine -->\r\n'); // a local edit of the user, set aside and put back
+  const cfg7 = R(cfg);
+  const home7 = R(path.join(app, 'Views', 'Home', 'Index.cshtml'));
+  const busy = path.join(app, 'Views', 'Busy');
+  const before7 = st();
+  const inBusyTask = (f) => typeof f === 'string' && /[\\/]Views[\\/](Busy|Home)[\\/]/i.test(f) && f.toLowerCase().startsWith(app.toLowerCase());
+  const realWrite = fs.writeFileSync;
+  let writes = 0;
+  fs.writeFileSync = function (f, ...a) {
+    // apply order: Busy/A, Busy/C, Busy/Sub/B (3rd: in a folder the apply just created), Home/Index
+    if (inBusyTask(f) && ++writes === 3) { const e = new Error(`EBUSY: resource busy or locked, open '${f}'`); e.code = 'EBUSY'; throw e; }
+    return realWrite.call(this, f, ...a);
+  };
+  let r7;
+  try { r7 = await s.localApply(V.id, { build: false }); } finally { fs.writeFileSync = realWrite; }
+  assert(!r7.ok && writes >= 3, JSON.stringify(r7));
+  assert(r7.blocked.some((b) => b.path === 'Web/Views/Busy/Sub/B.cshtml' && /EBUSY/.test(b.reason)), 'explainBlocked gets the file and why: ' + JSON.stringify(r7.blocked));
+  assert.deepStrictEqual(st(), before7, 'nothing of the half applied task left (no unversioned A/C, no folder)');
+  assert(!fs.existsSync(busy), 'folders the apply created are gone');
+  assert.strictEqual(R(cfg), cfg7);
+  assert.strictEqual(R(path.join(app, 'Views', 'Home', 'Index.cshtml')), home7);
+  assert.strictEqual(s.testState(scope.id), null);
+  ok('EBUSY on the 3rd file of 로컬 반영: blocked names the file, every file/folder already written is taken back');
+
+  // 7b) svn add fails: the files are written but never versioned, the rollback still removes them
+  const { Svn } = require('../src/core/svn');
+  const realTargets = Svn.prototype.withTargets;
+  Svn.prototype.withTargets = async function (args, targets, opts) {
+    if (args[0] === 'add' && targets.some(inBusyTask)) { Svn.prototype.withTargets = realTargets; throw new Error('svn: E200009: injected add failure'); }
+    return realTargets.call(this, args, targets, opts);
+  };
+  let r7b;
+  try { r7b = await s.localApply(V.id, { build: false }); } finally { Svn.prototype.withTargets = realTargets; }
+  assert(!r7b.ok && r7b.blocked.length === 3 && r7b.blocked.every((b) => /svn add/.test(b.reason)), JSON.stringify(r7b));
+  assert.deepStrictEqual(st(), before7);
+  assert(!fs.existsSync(busy) && R(cfg) === cfg7 && R(path.join(app, 'Views', 'Home', 'Index.cshtml')) === home7);
+  ok('svn add fails: blocked lists the files, the written but unversioned files are taken back');
+
+  // 8) files the user creates inside a folder the task added, during 로컬 반영: they stay, the task's files go
+  assert((await s.localApply(V.id, { build: false })).ok);
+  W(path.join(busy, 'Sub', 'note.txt'), 'note written during the test\r\n');
+  W(path.join(busy, 'Sub', 'Deeper', 'x.log'), 'x');
+  const e8 = await s.endTest(V.id);
+  assert(!e8.errors.length, JSON.stringify(e8));
+  assert.strictEqual(R(path.join(busy, 'Sub', 'note.txt')), 'note written during the test\r\n');
+  assert(fs.existsSync(path.join(busy, 'Sub', 'Deeper', 'x.log')));
+  for (const f of ['A.cshtml', 'C.cshtml', path.join('Sub', 'B.cshtml')]) assert(!fs.existsSync(path.join(busy, f)), f);
+  assert(e8.leftInDirs.includes('Web/Views/Busy/Sub/note.txt'), JSON.stringify(e8.leftInDirs));
+  const st8 = st();
+  assert(st8.some((l) => /^\?\s+.*[\\/]Views[\\/]Busy$/.test(l)), st8.join('\n'));
+  assert.deepStrictEqual(st8.filter((l) => !/[\\/]Views[\\/]Busy$/.test(l)), before7);
+  assert.strictEqual(R(cfg), cfg7);
+  fs.rmSync(busy, { recursive: true, force: true });
+  ok('되돌리기: a file the user made in a folder the task added stays (only the task files and empty folders go)');
+
+  // 9) 로컬 반영 of an earlier commit, interrupted before it was recorded: what that commit added goes (not the tip's paths)
+  const X = await s.createTask(scope.id, { title: 'earlier commit' });
+  W(path.join(X.workPath, 'Web', 'Views', 'Old', 'Gone.cshtml'), 'only in the first commit\r\n');
+  const x1 = (await s.commitTask(X.id, 'add Gone')).sha;
+  fs.rmSync(path.join(X.workPath, 'Web', 'Views', 'Old'), { recursive: true });
+  W(path.join(X.workPath, 'Web', 'Views', 'Home', 'Index.cshtml'), 'home (X)\r\n');
+  await s.commitTask(X.id, 'drop Gone');
+  assert((await s.localApply(X.id, { at: x1, build: false })).ok);
+  assert(fs.existsSync(path.join(app, 'Views', 'Old', 'Gone.cshtml')));
+  const sc9 = s.resolveScope(scope.id);
+  const mk = s._commitMarker(sc9);
+  mk.phase = 'stashing'; // as if VS Code stopped while writing: no revs / applied / written, the task not recorded as landed
+  for (const k of ['revs', 'applied', 'written', 'landedHash']) delete mk[k];
+  fs.writeFileSync(s._markerFile(sc9), JSON.stringify(mk));
+  const xt = s.resolveTask(X.id).task;
+  xt.landed = null;
+  s._saveTask(sc9, xt);
+  await s.endCommit(X.id);
+  assert.deepStrictEqual(st(), before7);
+  assert(!fs.existsSync(path.join(app, 'Views', 'Old')), 'the earlier commit\'s added file (and folder) taken back');
+  ok('interrupted 로컬 반영 of an earlier commit: undone with that commit\'s paths');
+
+  // 10) the whole 로컬 반영 runs under the scope lock: a land (another window / MCP) during its copy phase waits and is refused
+  const Y = await s.createTask(scope.id, { title: 'lock check' });
+  W(path.join(Y.workPath, 'Web', 'Views', 'Lock', 'L.cshtml'), 'l\r\n');
+  await s.commitTask(Y.id, 'lock');
+  const s2 = new Service();
+  let lockHeld = null;
+  let raced = null;
+  s.onLog = (msg) => {
+    if (raced || !/보관본 저장/.test(msg)) return;
+    lockHeld = fs.existsSync(path.join(sc9.home, 'lock'));
+    raced = s2.landTask(Y.id, {}).then(() => 'landed', (e) => e.message);
+  };
+  let la10;
+  try { la10 = await s.localApply(V.id, { build: false }); } finally { s.onLog = null; }
+  assert(la10.ok && raced, JSON.stringify(la10));
+  const raceRes = await raced;
+  assert.strictEqual(lockHeld, true, 'scope lock held during the copy phase');
+  assert(/로컬\(SVN working copy\)에 반영돼 있습니다/.test(raceRes), raceRes);
+  assert(!fs.existsSync(path.join(app, 'Views', 'Lock')) && s.resolveTask(Y.id).task.status === 'active');
+  await s.endTest(V.id);
+  assert.deepStrictEqual(st(), before7);
+  ok('scope lock over the whole 로컬 반영: a land started during the copy phase waits, then sees it and refuses');
+
+  // 11) a folder the user svn-added, with unversioned files in it (made after the add / not added): set aside without
+  //     deleting those files, everything back afterwards
+  const mine = path.join(app, 'Mine');
+  W(path.join(mine, 'added.txt'), 'added by the user\r\n');
+  svn('add', mine);
+  W(path.join(mine, 'later.txt'), 'made after svn add\r\n');
+  W(path.join(mine, 'Sub', 'deep.txt'), 'unversioned folder inside\r\n');
+  const before11 = st();
+  assert((await s.localApply(V.id, { build: false })).ok);
+  assert(!fs.existsSync(path.join(mine, 'added.txt')), 'the svn-added file is set aside');
+  assert.strictEqual(R(path.join(mine, 'later.txt')), 'made after svn add\r\n');
+  assert.strictEqual(R(path.join(mine, 'Sub', 'deep.txt')), 'unversioned folder inside\r\n');
+  const e11 = await s.endTest(V.id);
+  assert(!e11.errors.length && !e11.kept.length, JSON.stringify(e11));
+  assert.deepStrictEqual(st(), before11);
+  assert.strictEqual(R(path.join(mine, 'added.txt')), 'added by the user\r\n');
+  assert.strictEqual(R(path.join(mine, 'later.txt')), 'made after svn add\r\n');
+  assert.strictEqual(R(path.join(mine, 'Sub', 'deep.txt')), 'unversioned folder inside\r\n');
+  svn('revert', '--depth', 'infinity', mine);
+  fs.rmSync(mine, { recursive: true, force: true });
+  assert.deepStrictEqual(st(), before7);
+  ok('unversioned files in a folder the user svn-added: not deleted by 로컬 반영, folder added again afterwards');
+
+  // 12) 변경 버리기 / 남은 변경 버리기 started while a 로컬 반영 holds the scope lock: refused once they get the lock
+  const scratch = path.join(app, 'scratch.txt');
+  W(scratch, 'user scratch\r\n');
+  const Z = await s.createTask(scope.id, { title: 'committed (fake)' });
+  const zt = s.resolveTask(Z.id).task;
+  zt.status = 'committed';
+  s._saveTask(sc9, zt);
+  let rDiscard = null;
+  let rLeft = null;
+  s.onLog = (msg) => {
+    if (rDiscard || !/보관본 저장/.test(msg)) return;
+    rDiscard = s2.discardScopeChanges(scope.id, ['Web/scratch.txt']).then(() => 'discarded', (er) => er.message);
+    rLeft = s2.discardLeftovers(Z.id).then(() => 'discarded', (er) => er.message);
+  };
+  let la12;
+  try { la12 = await s.localApply(V.id, { build: false }); } finally { s.onLog = null; }
+  assert(la12.ok && rDiscard, JSON.stringify(la12));
+  const d12 = await rDiscard;
+  const l12 = await rLeft;
+  assert(/로컬\(SVN working copy\)에 반영돼 있습니다/.test(d12), d12);
+  assert(/로컬\(SVN working copy\)에 반영돼 있습니다/.test(l12), l12);
+  assert.strictEqual(R(scratch), 'user scratch\r\n');
+  await s.endTest(V.id);
+  fs.rmSync(scratch);
+  zt.status = 'active';
+  s._saveTask(sc9, zt);
+  assert.deepStrictEqual(st(), before7);
+  ok('discard started during a 로컬 반영: waits for the lock, then sees it and refuses');
 
   console.log(`# all ${n} passed`);
   try { execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Remove-Item -LiteralPath $env:T -Recurse -Force'], { env: { ...process.env, T: ROOT }, stdio: 'ignore' }); } catch (_) { /* ignore */ }

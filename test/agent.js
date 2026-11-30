@@ -146,21 +146,21 @@ async function main() {
   assert(!runner.isRunning(task.id));
   ok('one run per task at a time');
 
-  // feedback: explicit lasting rule saved at once; general-looking feedback only proposed (saved on the user's yes)
-  const proposed = [];
-  const runner2 = new AgentRunner(vs, s, { gitExe: t.git.path, approveCommand: async () => true, proposeRule: (tk, text) => proposed.push([tk.id, text]) });
+  // feedback: every point saved at once as a rule (no asking, whichever task), duplicates skipped
+  const runner2 = new AgentRunner(vs, s, { gitExe: t.git.path, approveCommand: async () => true });
   const m2 = scriptedModel([
-    { calls: [['rule', { text: '앞으로 주석은 한국어로 쓴다', explicit: true }], ['rule', { text: '함수 이름은 동사로 시작한다', why: '이 함수 이름 바꿔줘' }], ['rule', { text: '앞으로 주석은 한국어로 쓴다', explicit: true }]] },
+    { calls: [['rule', { text: '앞으로 주석은 한국어로 쓴다' }], ['rule', { text: '함수 이름은 동사로 시작한다', why: '이 함수 이름 바꿔줘' }], ['rule', { text: '앞으로 주석은 한국어로 쓴다' }]] },
     { text: '반영했습니다.' },
   ]);
   await runner2.run({ taskId: task.id, prompt: '함수 이름을 동사로 바꿔줘. 그리고 앞으로 주석은 한국어로', model: m2 });
   const ruleTexts = s.listRules().map((r) => r.text);
-  assert(ruleTexts.includes('앞으로 주석은 한국어로 쓴다') && !ruleTexts.includes('함수 이름은 동사로 시작한다'), JSON.stringify(ruleTexts));
-  assert.deepStrictEqual(proposed, [[task.id, '함수 이름은 동사로 시작한다']]);
-  assert(/물었습니다/.test(m2.seen[1]) && /이미 있는/.test(m2.seen[2]), JSON.stringify(m2.seen));
+  assert(ruleTexts.includes('앞으로 주석은 한국어로 쓴다') && ruleTexts.includes('함수 이름은 동사로 시작한다'), JSON.stringify(ruleTexts));
+  assert.strictEqual(ruleTexts.filter((x) => x === '앞으로 주석은 한국어로 쓴다').length, 1);
+  assert(/추가했습니다/.test(m2.seen[1]) && /이미 있는/.test(m2.seen[2]), JSON.stringify(m2.seen));
   const { systemPrompt } = require('../src/agent/runner');
   assert(systemPrompt(scope, task, s.listRules()).includes('- 앞으로 주석은 한국어로 쓴다'));
-  ok('rule tool: explicit saved, general feedback only proposed, duplicates skipped, rules in the prompt');
+  assert(/without asking/.test(systemPrompt(scope, task, [])) && /whichever task/.test(systemPrompt(scope, task, [])) && /WHAT this task must do/.test(systemPrompt(scope, task, [])));
+  ok('rule tool: every feedback saved without asking, duplicates skipped, rules in the prompt');
 
   // rebase conflict handed to the agent: it fixes the file and continues the rebase with sync_svn(cont)
   fs.writeFileSync(path.join(wc, 'app', 'main.cpp'), 'int main() {\r\n  return 2;\r\n}\r\n');

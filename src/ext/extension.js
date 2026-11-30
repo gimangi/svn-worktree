@@ -53,8 +53,11 @@ async function pickTask(arg, filter) {
   }
   if (!tasks.length) throw new Error('해당하는 작업이 없습니다.');
   if (tasks.length === 1) return tasks[0];
+  // a command run again after "저장하고 계속": the task picked the first time
+  if (pickTask.reuse && tasks.some((t) => t.id === pickTask.reuse)) return service.resolveTask(pickTask.reuse).task;
   const pick = await vscode.window.showQuickPick(tasks.map((t) => ({ label: `#${t.no} ${t.title}`, description: t.status, detail: t.workPath, t })), { placeHolder: '작업 선택' });
   if (!pick) throw new Error('취소됨');
+  pickTask.last = pick.t.id;
   return pick.t;
 }
 
@@ -663,17 +666,27 @@ async function checkEnvironment(showOk) {
 // ------------------------------------------------------------------ commands
 function registerCommands(ctx) {
   const reg = (id, fn) => ctx.subscriptions.push(vscode.commands.registerCommand(id, async (...args) => {
-    try {
-      return await fn(...args);
-    } catch (e) {
-      if (e && e.message === '취소됨') return undefined;
-      log(`${id} 실패: ${e && e.stack}`);
-      vscode.window.showErrorMessage(`SVN Worktree: ${e.message}`);
-      return undefined;
+    pickTask.last = null;
+    for (let round = 0; ; round++) {
+      try {
+        pickTask.reuse = round > 0 ? pickTask.last : null;
+        return await fn(...args);
+      } catch (e) {
+        if (e && e.message === '취소됨') return undefined;
+        // a flow that rewrites files refused because of unsaved edits in this window: save them and run it again
+        if (e && e.code === 'UNSAVED' && round === 0) {
+          const s = await saveUnsavedFor(e);
+          if (s === 'saved') continue;
+          if (s === 'cancelled') return undefined;
+        }
+        log(`${id} 실패: ${e && e.stack}`);
+        vscode.window.showErrorMessage(`SVN Worktree: ${e.message}`);
+        return undefined;
+      }
     }
   }));
 
-  reg('svnwt.refresh', () => refreshAll());
+  reg('svnwt.refresh', () => { service.worktreeTouched(); refreshAll(); });
   reg('svnwt.showMemory', () => memoryGuard && memoryGuard.show());
   reg('svnwt.checkSvn', async (arg) => {
     const id = taskIdOf(arg);
@@ -812,7 +825,7 @@ function registerCommands(ctx) {
 
   reg('svnwt.askCopilotReview', async (arg) => {
     const t = await pickTask(arg);
-    await openChat(`svnwt 작업 ${t.id} 를 pull request 처럼 리뷰해줘. svnwt_task_review_get 으로 변경 내용을 가져오고, 필요하면 worktree(${t.workPath})의 주변 코드도 확인한 뒤 svnwt_task_review_submit 으로 결과(verdict, 요약, 파일/라인 코멘트)를 기록해. 리뷰 중에는 파일을 수정하지 마.`, false);
+    await openChat(`svnwt 작업 ${t.id} 를 리뷰해줘. 무엇을 바꿨는지 설명하지 말고 문제를 찾아줘. svnwt_task_review_get 으로 diff 와 mustCheck(규칙, 바뀐 파일에 적용되는 instructions)를 받고, worktree(${t.workPath})에서 바뀐 파일과 그 코드를 쓰는 쪽을 직접 읽어서 예상되는 버그·누락된 변경·부작용과 규칙/instructions 위반을 검사해. 결과는 svnwt_task_review_submit 으로 기록해 (mustCheck 항목마다 checks, 문제마다 파일:라인 코멘트). 순서는 review_get 결과의 howToReview 를 따르고, 리뷰 중에는 파일을 수정하지 마.`);
   });
 
   reg('svnwt.syncTask', async (arg) => {
@@ -1151,6 +1164,31 @@ function registerCommands(ctx) {
     await vscode.window.showTextDocument(vscode.Uri.file(r.file), { preview: true });
   });
 
+  // review examples: read-only documents svnwt-example:/<id>.diff
+  ctx.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider('svnwt-example', {
+    provideTextDocumentContent(uri) {
+      const id = path.basename(uri.path, '.diff');
+      const e = service.listExamples().find((x) => x.id === id);
+      if (!e) return '# 삭제된 예시입니다.';
+      const head = `# ${e.kind === 'bad' ? '고친 예' : '좋은 예'}: ${e.file} (작업 #${e.taskNo} ${e.taskTitle || ''}, ${String(e.at).slice(0, 10)})`;
+      return e.kind === 'bad'
+        ? `${head}\n\n# 에이전트가 처음 리뷰에 올린 코드 (리뷰에서 바뀜)\n${e.before}\n\n# SVN 에 커밋된 코드\n${e.after || '# (지워짐)'}\n`
+        : `${head}\n\n# 바뀌지 않고 커밋된 코드\n${e.code}\n`;
+    },
+  }));
+  reg('svnwt.openExample', async (el) => {
+    const e = el && el.example;
+    if (!e) return;
+    await vscode.window.showTextDocument(vscode.Uri.parse(`svnwt-example:/${e.id}.diff`), { preview: true });
+  });
+  reg('svnwt.removeExample', async (el) => {
+    const e = el && el.example;
+    if (!e) return;
+    const a = await vscode.window.showWarningMessage(`리뷰 예시를 삭제할까요?\n\n${e.kind === 'bad' ? '고친 예' : '좋은 예'}: ${e.file} (#${e.taskNo})`, { modal: true }, '삭제');
+    if (a !== '삭제') return;
+    service.removeExample(e.id);
+  });
+
   reg('svnwt.installInstructions', async () => {
     const r = setup.installInstructions(ctx, { force: true });
     if (r.error) throw new Error(r.error);
@@ -1432,6 +1470,23 @@ async function explainBlocked(t, r, { afterRebase = false, what = '커밋 준비
 }
 
 /**
+ * A flow refused with UNSAVED (it would rewrite files that have unsaved edits): offer to save them.
+ * @returns {'saved'|'cancelled'|'none'} none = the edits are not in this window (the error is shown as it is)
+ */
+async function saveUnsavedFor(e) {
+  const docs = unsaved.docsAt(e.paths);
+  if (!docs.length) return 'none';
+  const names = docs.map((d) => vscode.workspace.asRelativePath(d.uri, true));
+  const a = await vscode.window.showWarningMessage('저장하지 않은 편집이 있어 진행하지 않았습니다.', {
+    modal: true,
+    detail: `${names.map((n) => `· ${n}`).join('\n')}\n\n이 작업은 파일을 디스크에서 바꿉니다. 저장하지 않은 채로 진행하면 편집기가 바뀌기 전 내용으로 남고, 나중에 저장할 때 "The content of the file is newer" 오류가 납니다. 저장한 편집은 working copy 의 다른 로컬 변경과 똑같이 다룹니다 (로컬 반영·커밋 준비 동안 잠시 빼 두었다가 되돌려 놓음).`,
+  }, '저장하고 계속');
+  if (!a) return 'cancelled';
+  for (const d of docs) if (!(await d.save())) throw new Error(`${path.basename(d.uri.fsPath)} 을(를) 저장하지 못했습니다. 저장한 뒤 다시 하세요.`);
+  return 'saved';
+}
+
+/**
  * service.syncTask for a command. Unsaved edits in the worktree block the rebase (it would rewrite those files under
  * the editor): offer to save and git-commit them first, then rebase. null = the user cancelled.
  */
@@ -1459,8 +1514,7 @@ const AGENT_REBASE_PROMPT = (files) => [
   '최신 SVN 기준으로 rebase 하다가 충돌이 났습니다. rebase 는 진행 중인 상태로 멈춰 있습니다.',
   `충돌 파일: ${files.join(', ')}`,
   '1. 각 파일의 충돌 표시(<<<<<<< ======= >>>>>>>)를 정리하세요. SVN 쪽(HEAD) 변경은 다른 사람이 커밋한 내용이니 살리고, 이 작업의 변경을 그 위에 다시 적용합니다.',
-  '2. 빌드나 테스트가 있으면 run_command 로 확인하세요.',
-  '3. sync_svn 을 cont=true 로 호출해 rebase 를 이어가세요. 다음 커밋에서 또 충돌하면 같은 방법으로 반복합니다.',
+  '2. sync_svn 을 cont=true 로 호출해 rebase 를 이어가세요. 다음 커밋에서 또 충돌하면 같은 방법으로 반복합니다.',
   'git_commit 은 쓰지 마세요 (rebase 가 커밋합니다). 어느 쪽을 살려야 할지 판단하기 어려운 충돌은 sync_svn(abort=true) 로 되돌리고 이유를 알려 주세요.',
 ].join('\n');
 async function resolveRebaseWithAgent(t, conflicts) {
@@ -1753,11 +1807,17 @@ function watchEvents(ctx) {
   // Every agent step, commit and lock fires an event, and a refresh re-reads every shown task (about 9 git
   // processes each): with an agent at work that kept the extension host (where Copilot runs too) at ~90 % of a
   // core. The first event of a quiet spell refreshes after 250 ms, then at most every 2 s while events keep coming.
+  // These refreshes ask git only for what changed, and for the uncommitted worktree files (git status) at most
+  // every few seconds; once the events stop, one more refresh reads those anew (what the agent's last step left).
+  let settle = null;
   const run = async () => {
     timer = null;
     lastRun = Date.now();
+    clearTimeout(settle);
+    settle = setTimeout(() => { service.worktreeTouched(); refreshAll(); }, 6000);
     refreshAll();
     syncRules(ctx);
+    service.harvestExamples().catch((e) => log(`리뷰 예시: ${e.message}`)); // committed tasks -> examples (once each)
     unsaved.warnStale();
     if (localApply) localApply.tick();
     try { await autoAddWorktrees(ctx); } catch (e) { log(`autoAdd: ${e.message}`); }
@@ -1766,7 +1826,7 @@ function watchEvents(ctx) {
     if (timer) return;
     timer = setTimeout(run, Math.max(250, lastRun + 2000 - Date.now()));
   };
-  ctx.subscriptions.push({ dispose: () => clearTimeout(timer) });
+  ctx.subscriptions.push({ dispose: () => { clearTimeout(timer); clearTimeout(settle); } });
   const file = store.eventsFile();
   store.ensureDir(path.dirname(file));
   try {
@@ -1789,6 +1849,7 @@ function watchEvents(ctx) {
   const flush = () => {
     const ids = new Set(dirtyTasks);
     dirtyTasks.clear();
+    if (ids.has('*')) service.worktreeTouched(); else for (const id of ids) service.worktreeTouched(id);
     if (tree) tree.refresh();
     ReviewPanel.refreshWhere((p) => {
       if (!ids.has('*') && !ids.has(p.taskId)) return false;
@@ -1895,7 +1956,7 @@ async function activate(ctx) {
   watchEvents(ctx);
   svnWatch = createSvnWatch({ vscode, service, refreshAll, log });
   if (!process.env.SVNWT_NO_SVN_WATCH) svnWatch.start(ctx);
-  localApply = createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch: watchExternalCommit, explainBlocked, openChat });
+  localApply = createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch: watchExternalCommit, explainBlocked, openChat, saveUnsavedFor });
   localApply.start(ctx);
   memoryGuard = createMemoryGuard({ vscode, log });
   if (!process.env.SVNWT_NO_MEMORY_GUARD) memoryGuard.start(ctx);
