@@ -167,6 +167,40 @@ async function main() {
   assert(/MUST follow/.test(sp) && /주석은 한국어로/.test(sp) && /C#: use var\./.test(sp) && /applies to: \*\*\/\*\.cs; paths relative to \.\./.test(sp), sp);
   ok('project instruction files (.github/instructions above the scope, AGENTS.md) go to the MCP results and the built-in agent, by applyTo');
 
+  // 5a) an agent sent to an existing task never calls svnwt_status: the rules come with task_info, are checked on
+  //     commit, and the task is not marked ready before the agent says it went through them
+  {
+    const rule = s.addRule('주석은 한국어로 쓴다', { by: 'user' }).rule;
+    const ti = await tool('svnwt_task_info', { task: T.id });
+    assert(ti.rules.includes(rule.text) && /ALL/.test(ti.mustFollow) && ti.projectInstructions.length === 3 && ti.task.id === T.id, JSON.stringify(ti).slice(0, 600));
+    assert.strictEqual(Object.keys(ti)[0], 'mustFollow', 'the rules come first in the result');
+    const idx = path.join(T.workPath, 'Web', 'Views', 'Home', 'Index.cshtml');
+    W(idx, R(idx) + '<!-- follow-up -->\r\n');
+    const tc = await tool('svnwt_task_commit', { task: T.id, message: 'follow-up' });
+    const names = (l) => l.map((i) => path.basename(i.file)).sort();
+    assert(tc.committed && tc.check.rules.includes(rule.text) && /fix it/.test(tc.check.todo), JSON.stringify(tc));
+    assert.deepStrictEqual(names(tc.check.instructions), ['AGENTS.md', 'views.md'], JSON.stringify(tc.check.instructions));
+    assert(tc.check.instructions.every((i) => i.text === undefined), 'by name only: the text came with status / info');
+    const none = await tool('svnwt_task_commit', { task: T.id, message: 'nothing' });
+    assert(!none.committed && !none.check, JSON.stringify(none));
+    const before = s.resolveTask(T.id).task.readyAt;
+    const dry = await tool('svnwt_task_changelist', { task: T.id, dryRun: true });
+    assert(dry.ready && dry.dryRun && dry.beforeReady.rules.includes(rule.text) && /rulesChecked=true/.test(dry.beforeReady.todo), JSON.stringify(dry));
+    const gate = await tool('svnwt_task_changelist', { task: T.id });
+    assert(gate.ready === false && gate.needs === 'rulesChecked' && gate.rules.includes(rule.text), JSON.stringify(gate));
+    assert.deepStrictEqual(names(gate.instructions), ['AGENTS.md', 'views.md']);
+    assert.strictEqual(s.resolveTask(T.id).task.readyAt, before, 'not marked ready without the check');
+    const done = await tool('svnwt_task_changelist', { task: T.id, rulesChecked: true });
+    assert(done.ready && !done.needs && s.resolveTask(T.id).task.readyAt && s.resolveTask(T.id).task.readyAt !== before, JSON.stringify(done));
+    // the MCP server instructions carry the rules for a client that loads no instruction files
+    const init = await require('../src/mcp/server').handle({ id: 1, method: 'initialize', params: {} });
+    assert(init.instructions.includes(`- ${rule.text}`) && /svnwt_task_info/.test(init.instructions), init.instructions.slice(-400));
+    s.removeRule(rule.id);
+    const bare = await require('../src/mcp/server').handle({ id: 1, method: 'initialize', params: {} });
+    assert(!/lasting rules \(follow every one/.test(bare.instructions));
+    ok('rules reach an agent that continues a task: svnwt_task_info, check on commit, changelist waits for rulesChecked, MCP instructions');
+  }
+
   // 5b) .github/instructions deeper down (several projects): found recursively, the first one by default, pickable
   const subA = path.join(wc, 'trunk', 'Sites', 'A', '.github', 'instructions');
   const subB = path.join(wc, 'trunk', 'Sites', 'B', '.github', 'instructions');
@@ -390,6 +424,80 @@ async function main() {
   s._saveTask(sc9, zt);
   assert.deepStrictEqual(st(), before7);
   ok('discard started during a 로컬 반영: waits for the lock, then sees it and refuses');
+
+  // 13) 로컬 반영 with local changes left where they are (the list of what would be set aside, some of it checked)
+  const local = path.join(app, 'Local');
+  W(path.join(local, 'site.config'), 'local site settings\r\n');
+  W(path.join(local, 'other.txt'), 'other local file\r\n');
+  svn('add', local);
+  svn('move', path.join(app, 'Views', 'Audit'), path.join(app, 'Views', 'Audit2'));
+  const before13 = st();
+  W(path.join(app, 'Views', 'Home', 'Index.cshtml'), home7 + 'local line\r\n'); // a file the task changes: cannot stay
+  const p13 = await s.localApplyPlan(V.id);
+  assert.deepStrictEqual(p13.choices.map((c) => c.path), ['Web/Local/other.txt', 'Web/Local/site.config', 'Web/Views/Audit2', 'Web/Web.config'], JSON.stringify(p13.choices));
+  assert.strictEqual(p13.choices.find((c) => c.path === 'Web/Views/Audit2').movedFrom, 'Web/Views/Audit', JSON.stringify(p13.choices));
+  assert.strictEqual(p13.always, 1, JSON.stringify(p13));
+  W(path.join(app, 'Views', 'Home', 'Index.cshtml'), home7);
+  const keep13 = ['Web/Local/site.config', 'Web/Views/Audit2', 'Web/Web.config', 'Web/Views/Home/Index.cshtml', 'Web/not-changed.txt'];
+  const r13 = await s.localApply(V.id, { build: false, keep: keep13 });
+  assert(r13.ok, JSON.stringify(r13.blocked || r13));
+  assert.deepStrictEqual(r13.left, ['Web/Local', 'Web/Local/site.config', 'Web/Views/Audit', 'Web/Views/Audit2', 'Web/Web.config'], JSON.stringify(r13.left));
+  assert.strictEqual(r13.setAside, 1, JSON.stringify(r13));
+  assert.strictEqual(R(cfg), cfg7, 'the kept edit is still there');
+  assert.strictEqual(R(path.join(local, 'site.config')), 'local site settings\r\n');
+  assert(!fs.existsSync(path.join(local, 'other.txt')), 'the one not checked is set aside');
+  assert(fs.existsSync(path.join(app, 'Views', 'Audit2', 'Index.cshtml')) && !fs.existsSync(path.join(app, 'Views', 'Audit')), 'the kept move is untouched');
+  assert.strictEqual(R(path.join(app, 'Views', 'Home', 'Index.cshtml')), 'home (busy task)\r\n');
+  assert.strictEqual(R(path.join(busy, 'A.cshtml')), 'a\r\n');
+  const during13 = st();
+  for (const l of before13.filter((x) => !/other\.txt$/.test(x))) assert(during13.includes(l), `kept as it was: ${l}\n${during13.join('\n')}`);
+  const e13 = await s.endTest(V.id);
+  assert(!e13.errors.length && !e13.kept.length && e13.restored === 1, JSON.stringify(e13));
+  assert.deepStrictEqual(st(), before13);
+  assert.strictEqual(R(path.join(local, 'other.txt')), 'other local file\r\n');
+  assert.strictEqual(R(cfg), cfg7);
+  ok('로컬 반영 with kept changes: the checked ones (with the svn-added folder above, the other half of a move) stay, the rest is set aside and comes back');
+
+  // 13b) the apply fails half way with kept changes: taken back, the kept ones untouched
+  writes = 0;
+  fs.writeFileSync = function (f, ...a) {
+    if (inBusyTask(f) && ++writes === 3) { const e = new Error(`EBUSY: resource busy or locked, open '${f}'`); e.code = 'EBUSY'; throw e; }
+    return realWrite.call(this, f, ...a);
+  };
+  let r13b;
+  try { r13b = await s.localApply(V.id, { build: false, keep: keep13 }); } finally { fs.writeFileSync = realWrite; }
+  assert(!r13b.ok, JSON.stringify(r13b));
+  assert.deepStrictEqual(st(), before13);
+  assert.strictEqual(R(cfg), cfg7);
+  assert.strictEqual(R(path.join(local, 'other.txt')), 'other local file\r\n');
+  ok('로컬 반영 with kept changes, blocked half way: everything as before');
+
+  // 13c) 커밋 준비 on top: the kept changes are set aside too (the commit dialog holds the task alone), back on cancel
+  svn('revert', '--depth', 'infinity', path.join(app, 'Views', 'Audit'), path.join(app, 'Views', 'Audit2'));
+  fs.rmSync(path.join(app, 'Views', 'Audit2'), { recursive: true, force: true });
+  const before13c = st();
+  assert((await s.localApply(V.id, { build: false, keep: keep13 })).ok);
+  assert.strictEqual(R(cfg), cfg7);
+  const pf13 = await s.prepareFromLocal(V.id);
+  assert(pf13.ok && pf13.setAside === 4, JSON.stringify(pf13)); // other.txt, Web.config, Local, Local/site.config
+  assert.notStrictEqual(R(cfg), cfg7, 'set aside for the commit');
+  assert(!fs.existsSync(path.join(local, 'site.config')));
+  const during13c = st();
+  assert(!during13c.some((l) => /Web\.config$|[\\/]Web[\\/]Local/.test(l)), during13c.join('\n'));
+  const e13c = await s.endCommit(V.id);
+  assert(!e13c.errors.length && !e13c.kept.length, JSON.stringify(e13c));
+  assert.deepStrictEqual(st(), before13c);
+  assert.strictEqual(R(cfg), cfg7);
+  assert.strictEqual(R(path.join(local, 'site.config')), 'local site settings\r\n');
+  assert.strictEqual(R(path.join(local, 'other.txt')), 'other local file\r\n');
+  ok('로컬 반영 with kept changes → 커밋 준비 → 취소: the kept ones set aside for the commit, everything back');
+
+  // 13d) the choice is remembered per scope
+  assert.deepStrictEqual(s.setLocalKeep(scope.id, ['Web/Web.config', 'Web/Web.config', 'Web/Local/site.config']), ['Web/Local/site.config', 'Web/Web.config']);
+  assert.deepStrictEqual((await s.localApplyPlan(V.id)).remembered, ['Web/Local/site.config', 'Web/Web.config']);
+  s.setLocalKeep(scope.id, []);
+  assert.deepStrictEqual((await s.localApplyPlan(V.id)).remembered, []);
+  ok('what stayed is remembered per scope');
 
   console.log(`# all ${n} passed`);
   try { execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Remove-Item -LiteralPath $env:T -Recurse -Force'], { env: { ...process.env, T: ROOT }, stdio: 'ignore' }); } catch (_) { /* ignore */ }

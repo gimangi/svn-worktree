@@ -9,11 +9,14 @@ the same way an agent works on a git branch/worktree and opens a pull request.
 
 ## Rules
 0. ALWAYS follow the user's lasting rules and the project's instruction files (.github/copilot-instructions.md,
-   .github/instructions/*.md, AGENTS.md of the SVN working copy). \`svnwt_status\` and \`svnwt_task_create\` return
-   them as \`rules\` and \`projectInstructions\`: read every one before editing (open the file when its text is
-   null) and follow it for the files it applies to (\`appliesTo\`). They are not applied to worktree files
-   automatically, because the worktree is outside the workspace. Only the svnwt workflow below (where to edit, no
-   svn commands) takes precedence over them.
+   .github/instructions/*.md, AGENTS.md of the SVN working copy). \`svnwt_status\`, \`svnwt_task_create\` and
+   \`svnwt_task_info\` return them as \`rules\` and \`projectInstructions\`: read every one before editing (open the
+   file when its text is null) and follow it for the files it applies to (\`appliesTo\`). They are not applied to
+   worktree files automatically, because the worktree is outside the workspace. Only the svnwt workflow below (where
+   to edit, no svn commands) takes precedence over them.
+   You must have them in THIS conversation before the first edit. When the request already names the task or its
+   worktree (a follow-up, a request sent from the review screen), you do not need \`svnwt_status\`, but call
+   \`svnwt_task_info\` first: it returns them.
 1. Before reading/editing code for a change request, call \`svnwt_status\` with the file or folder path
    you are about to work on (or the workspace folder). It tells you the scope, existing tasks and where to edit.
 2. If no scope covers the path, ask the user which SVN sub-folder should be managed (or propose the
@@ -25,6 +28,8 @@ the same way an agent works on a git branch/worktree and opens a pull request.
    Use \`svnwt_path_map\` to translate a path the user mentions (SVN path) into the worktree path.
    If you build or test (see rule 6), use the worktree as the working directory.
 5. Commit logical steps with \`svnwt_task_commit\` (or git in the worktree). Uncommitted work is not landed.
+   Its result has \`check\` (the rules, and the instruction files for the changed files): compare what you committed
+   with them and, when it breaks one, fix it and commit again.
    Renames that only change letter case (a.cpp -> A.cpp) must be done with \`git mv\` in the worktree
    (Windows file names are case-insensitive, a plain rename is not detected).
 6. Do NOT build, run tests, verify or review the change on your own. Do it only when the user asks for it in this
@@ -39,7 +44,9 @@ the same way an agent works on a git branch/worktree and opens a pull request.
    The user may refuse. Test against the local site, attach screenshots, then ALWAYS call \`svnwt_test_release\` so the
    user's own changes come back. Never edit files in the working copy during the test; fix in the worktree, commit,
    and request again. On the shared DB use only test accounts / test data and clean up what you created.
-7. When the work is done, call \`svnwt_task_changelist\`. It marks the task ready for review and does not touch the SVN working copy:
+7. When the work is done, go through the task diff against every rule and applicable instruction, then call
+   \`svnwt_task_changelist\` with \`rulesChecked=true\` (without it the task is not marked ready while there are rules
+   or instructions; the answer lists them). It marks the task ready for review and does not touch the SVN working copy:
    at commit time the human presses "커밋 준비", which puts only this task on the working copy. Tell the user
    the task is ready for review.
 8. NEVER run \`svn commit\`, \`svn revert\`, \`svn update\` or \`svn switch\` yourself. The human reviews the change

@@ -100,12 +100,18 @@ function createHandler(deps) {
   };
 }
 
+/**
+ * Returns the participant and a handler factory for requests bound to one task (chat sessions, stage 3), or null when
+ * this VS Code has no chat API. Nothing is stored on the ExtensionContext: that object is not extensible, and writing
+ * to it threw before the icon, the follow-ups and the disposal below were set up.
+ * @returns {{participant: vscode.ChatParticipant, handlerFor: (taskId:string)=>Function}|null}
+ */
 function registerParticipant(ctx, deps) {
   if (!vscode.chat || typeof vscode.chat.createChatParticipant !== 'function') return null;
   const handler = createHandler(deps);
   const p = vscode.chat.createChatParticipant('svnwt.agent', (req, c, s, t) => handler(req, c, s, t));
-  ctx.svnwtParticipant = p;
-  ctx.svnwtHandlerFor = (taskId) => (req, c, s, t) => handler(req, c, s, t, taskId);
+  ctx.subscriptions.push(p);
+  const handlerFor = (taskId) => (req, c, s, t) => handler(req, c, s, t, taskId);
   p.iconPath = vscode.Uri.joinPath(ctx.extensionUri, 'media', 'icon.png');
   p.followupProvider = {
     provideFollowups(result) {
@@ -116,8 +122,7 @@ function registerParticipant(ctx, deps) {
       ];
     },
   };
-  ctx.subscriptions.push(p);
-  return p;
+  return { participant: p, handlerFor };
 }
 
 module.exports = { registerParticipant, createHandler, titleFrom };

@@ -148,6 +148,7 @@ async function setupAgent(ctx, d) {
   reg('svnwt.agent.openChat', async (arg) => {
     const t = await d.pickTask(arg);
     try {
+      if (d.continueInChat && await d.continueInChat(t)) return;
       await vscode.commands.executeCommand('workbench.action.chat.open', { query: `@svnwt /continue ${t.no} `, isPartialQuery: true });
     } catch (_) {
       await vscode.env.clipboard.writeText(`@svnwt /continue ${t.no} `);
@@ -156,13 +157,14 @@ async function setupAgent(ctx, d) {
   });
 
   // stage 2: chat participant
+  let chat = null;
   try {
-    registerParticipant(ctx, { service, runner, pickScopeFor: d.pickScopeFor, afterCreate });
+    chat = registerParticipant(ctx, { service, runner, pickScopeFor: d.pickScopeFor, afterCreate });
   } catch (e) { log(`chat participant: ${e.message}`); }
 
   // stage 3 (opt-in, proposed API): tasks in the Chat sessions list
   try {
-    if (cfg().get('agent.chatSessions')) registerChatSessions(ctx, { service, runner, log, handlerFor: ctx.svnwtHandlerFor });
+    if (cfg().get('agent.chatSessions')) registerChatSessions(ctx, { service, runner, log, participant: chat && chat.participant, handlerFor: chat && chat.handlerFor });
   } catch (e) { log(`chat sessions: ${e.message}`); }
 
   return { runner, runBackground };

@@ -8,7 +8,7 @@ const CHECK = { ok: ['통과', 'ok'], violation: ['위반', 'bad'], not_applicab
 const CHECK_KIND = { rule: '규칙', instruction: 'instructions', checklist: '점검', other: '기타' };
 const STATUS_CLASS = { active: 'info', landed: 'warn', committed: 'ok', archived: 'muted' };
 // shown as the tooltip of the small "단축키" link next to the file list
-const KEYS_TIP = '리뷰 화면: ↑↓ 이동 · Enter 열기\ndiff: Alt+→ / Alt+← 다음·이전 변경 (파일 끝에서 다음 파일로)\nAlt+Shift+→ / Alt+Shift+← 다음·이전 파일 · Esc 리뷰 화면\n누르면 단축키 보기·바꾸기';
+const KEYS_TIP = '리뷰 화면: ↑↓ 이동 · Enter 열기\ndiff: Alt+↓ / Alt+↑ 다음·이전 변경 (파일 끝에서 다음 파일로)\nAlt+Shift+↓ / Alt+Shift+↑ 다음·이전 파일 · Alt+E 편집 모드 · Esc 리뷰 화면\n누르면 단축키 보기·바꾸기';
 const PV_TIP = '미리보기 탭입니다. 다른 작업을 열면 이 탭에 그 작업이 표시됩니다. 누르면 이 탭을 그대로 둡니다.';
 /** "#6" of a task id like "6-readme" (what the tree shows). */
 const taskNo = (id) => { const m = /^(\d+)-/.exec(String(id || '')); return m ? '#' + m[1] : String(id || ''); };

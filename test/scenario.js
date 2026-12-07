@@ -247,7 +247,7 @@ async function main() {
   assert(l1.ok, JSON.stringify(l1));
   log('사람(대행)', `작업 ${SN} changelist ${l1.changelist} (${l1.commit.files.join(', ')})`);
   await sleep(PACE);
-  const rqA = await A.tool('svnwt_task_changelist', { task: tA.id });
+  const rqA = await A.tool('svnwt_task_changelist', { task: tA.id, rulesChecked: true });
   assert(rqA.ready, 'agent only marks the task ready: ' + JSON.stringify(rqA));
   const lA = await humanLand({ task: tA.id });
   assert(lA.ok, JSON.stringify(lA));

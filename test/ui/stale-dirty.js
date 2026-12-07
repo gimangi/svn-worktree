@@ -140,6 +140,14 @@ async function main() {
     console.log('file row:', label);
     await d.waitFor(`!!document.querySelector('.editor.modified .view-lines')`, 15000, 'diff editor');
     await sleep(1500);
+    // a diff is read-only until the edit mode (Alt+E)
+    await rightEnd();
+    await d.type('// 보기 전용');
+    await sleep(500);
+    check('diff is read-only by default', !(await d.eval(`!!document.querySelector('.tab.dirty')`)));
+    await d.key('e', { alt: true });
+    await d.waitFor(`[...document.querySelectorAll('.tabs-container .tab.active')].some((t) => /— 편집/.test(t.getAttribute('aria-label') || ''))`, 10000, 'edit mode');
+    await sleep(800);
     console.log('right side lines before:', await rightEnd());
     await d.type('// 리뷰 메모');
     await sleep(500);

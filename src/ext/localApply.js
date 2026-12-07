@@ -102,6 +102,34 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
       '빌드 오류가 코드 문제면 working copy 를 고치지 말고 어떤 작업(worktree)에서 고쳐야 하는지 알려줘.', true);
   }
 
+  const WHAT = { modified: '수정', merged: '수정', added: '추가', deleted: '삭제', replaced: '교체', conflicted: '충돌', missing: '없음' };
+  /**
+   * 로컬 반영 takes the other local changes out of the working copy until it is taken back: list them, and what the
+   * user checks stays where it is (the local site's web.config etc.). The choice is remembered per scope and comes
+   * checked the next time. Nothing else changed locally: no list. undefined: the list was closed (do not apply).
+   */
+  async function chooseKeep(t) {
+    service._assertNoUnsavedWcOfTask(t.id, '로컬 반영을 하지'); // before the list: saving unsaved edits runs the command again
+    const plan = await withSteps(`#${t.no} 다른 로컬 변경 확인 중…`, false, () => service.localApplyPlan(t.id));
+    if (!plan.choices.length) return [];
+    const remembered = new Set(plan.remembered);
+    const items = plan.choices.map((c) => {
+      const dir = path.posix.dirname(c.path);
+      const what = c.movedFrom ? `이동 (${c.movedFrom} 에서)` : `${WHAT[c.item] || c.item}${c.inside ? ` (안의 ${c.inside}개 포함)` : ''}`;
+      return { label: path.posix.basename(c.path), description: [what, dir === '.' ? '' : dir, c.changelist ? `changelist ${c.changelist}` : ''].filter(Boolean).join(' · '), picked: remembered.has(c.path), p: c.path };
+    });
+    const picked = await vscode.window.showQuickPick(items, {
+      canPickMany: true, ignoreFocusOut: true, matchOnDescription: true,
+      title: `#${t.no} 로컬 반영: 다른 로컬 변경 ${items.length}개를 빼 둡니다${plan.always ? ` (이 작업과 겹치는 ${plan.always}개는 따로, 항상 빼 둠)` : ''}`,
+      placeHolder: '그대로 둘 파일을 체크 (나머지는 빼 두었다가 되돌릴 때 복구)',
+    });
+    if (!picked) return undefined;
+    const keep = picked.map((x) => x.p);
+    const shown = new Set(plan.choices.map((c) => c.path));
+    service.setLocalKeep(t.scopeId, [...plan.remembered.filter((p) => !shown.has(p)), ...keep]);
+    return keep;
+  }
+
   /** "이 작업을 로컬에 반영" (the user's own: not asked again). Already applied at an older commit: re-apply. */
   async function applyLocal(t) {
     if (!t) return undefined;
@@ -119,12 +147,14 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
       if (!(await endLocal(t, { quiet: true }))) return undefined;
     } else if (!(await freeFor(t, st, '반영'))) return undefined;
     if (!(await ensureBuildChoice(t))) return undefined;
+    const keep = await chooseKeep(t);
+    if (!keep) return undefined;
     const scope = service.resolveScope(t.scopeId);
     const buildOut = buildOutput(`── #${t.no} 로컬 반영 후 빌드${scope.localBuild && !scope.localBuildAuto ? `: ${scope.localBuild}` : ' (MSBuild·.sln 자동 찾기)'}`);
     let r;
     try {
       const q = await service.testRequest(t.id, { by: 'user' });
-      r = await withCancel(`#${t.no} 로컬에 반영하는 중…`, (token) => service.testApplyItem(q.id, { token, onOutput: buildOut })).finally(refreshAll);
+      r = await withCancel(`#${t.no} 로컬에 반영하는 중…`, (token) => service.testApplyItem(q.id, { token, onOutput: buildOut, keep })).finally(refreshAll);
     } catch (e) {
       if (e.cancelled) { vscode.window.showInformationMessage(e.message); return undefined; }
       output.show(true);
@@ -136,7 +166,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
   }
 
   async function reportApplied(t, r, { byAgent = false } = {}) {
-    const msg = `#${t.no} 을(를) 로컬에 반영했습니다 (파일 ${r.files.length}개${r.setAside ? `, 빼 둔 변경 ${r.setAside}개` : ''}${showBuild(r.build)}).` +
+    const msg = `#${t.no} 을(를) 로컬에 반영했습니다 (파일 ${r.files.length}개${r.setAside ? `, 빼 둔 변경 ${r.setAside}개` : ''}${r.left && r.left.length ? `, 그대로 둔 변경 ${r.left.length}개` : ''}${showBuild(r.build)}).` +
       (byAgent ? ' 에이전트가 테스트를 끝내면 되돌립니다.' : ' 확인한 뒤 커밋 준비하거나 되돌리세요.');
     const buttons = byAgent ? ['지금 되돌리기'] : ['커밋 준비', '되돌리기'];
     if (r.build && !r.build.ok) buttons.unshift('에이전트에게 빌드 맡기기');
@@ -266,7 +296,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     const scope = service.resolveScope(t.scopeId);
     // an agent's test: the build output is written, the panel stays as it is (the user did not ask for this build)
     if (scope.localBuild) output.appendLine(`── #${t.no} 로컬 반영 (에이전트 테스트) 후 빌드: ${scope.localBuild}`);
-    const r = await withCancel(`#${t.no} 로컬에 반영하는 중 (에이전트 테스트)…`, (token) => service.testApplyItem(it.id, { token, onOutput: (line) => output.appendLine(`  │ ${line}`) }));
+    const r = await withCancel(`#${t.no} 로컬에 반영하는 중 (에이전트 테스트)…`, (token) => service.testApplyItem(it.id, { token, keep: scope.localKeep || [], onOutput: (line) => output.appendLine(`  │ ${line}`) }));
     refreshAll();
     if (!r.ok) { vscode.window.showWarningMessage(`#${t.no}: 로컬에 반영하지 못했습니다. 에이전트에게 이유를 전달했습니다. ${(r.blocked || []).map((b) => b.path).join(', ')}`); return; }
     reportApplied(t, r, { byAgent: true }).catch((e) => log(`로컬 반영 알림: ${e.message}`));

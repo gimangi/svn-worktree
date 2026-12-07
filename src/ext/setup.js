@@ -82,17 +82,22 @@ function installInstructions(ctx, { force = false } = {}) {
 
 const RULES_FILE = 'svnwt-rules.instructions.md';
 
-/** The user's lasting rules as a user-level Copilot instructions file (rewritten when the rules change). */
+/**
+ * The user's lasting rules as a user-level Copilot instructions file (rewritten when the rules change), and as svnwt's
+ * block in <Copilot home>/copilot-instructions.md: a "Copilot" chat session reads only the latter (`copilot` in the
+ * result; svnwt.rulesInCopilotHome = false takes the block out).
+ */
 function installRules(ctx) {
   const file = path.join(userPromptsDir(ctx), RULES_FILE);
   const content = require('../core/rules').instructionsMarkdown();
+  const copilot = require('../core/copilotHome').sync({ enabled: vscode.workspace.getConfiguration('svnwt').get('rulesInCopilotHome') !== false });
   try {
-    if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === content) return { file, changed: false };
+    if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === content) return { file, changed: false, copilot };
     store.ensureDir(path.dirname(file));
     fs.writeFileSync(file, content, 'utf8');
-    return { file, changed: true };
+    return { file, changed: true, copilot };
   } catch (e) {
-    return { file, changed: false, error: e.message };
+    return { file, changed: false, error: e.message, copilot };
   }
 }
 
@@ -118,6 +123,8 @@ function instructionFiles(ctx, { roots = [], worktrees = [] } = {}) {
   try {
     for (const n of fs.readdirSync(pd)) if (/\.instructions\.md$/i.test(n) && !own.has(n.toLowerCase())) push(path.join(pd, n), '사용자 전체');
   } catch (_) { /* no prompts folder */ }
+  const ch = require('../core/copilotHome');
+  if (ch.hasOwnText()) push(ch.file(), 'Copilot 홈 (Copilot 세션·CLI)');
   const inRoot = (root) => {
     const list = [path.join(root, '.github', 'copilot-instructions.md'), path.join(root, 'AGENTS.md')];
     try {

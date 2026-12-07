@@ -618,6 +618,46 @@ async function main() {
     ok('rules: add (normalized, task linked, no duplicates), edit, remove, Copilot instructions markdown');
   }
 
+  { // the rules in <Copilot home>/copilot-instructions.md (what a Copilot chat session and the Copilot CLI read)
+    const ch = require('../src/core/copilotHome');
+    assert.strictEqual(ch.file(), null, 'an svnwt home moved with SVNWT_HOME keeps out of the real ~/.copilot');
+    assert(ch.sync().skipped);
+    process.env.COPILOT_HOME = path.join(ROOT, 'copilot-home');
+    const f = ch.file();
+    try {
+      let r = ch.sync();
+      assert(r.changed && !r.error, JSON.stringify(r));
+      let txt = fs.readFileSync(f, 'utf8');
+      assert(txt.startsWith('<!-- svnwt:rules:start') && txt.includes('- printf 디버그 코드는 남기지 않는다') && txt.endsWith('<!-- svnwt:rules:end -->\n'), txt);
+      assert(!ch.sync().changed, 'unchanged rules: no write');
+      assert(!ch.hasOwnText());
+
+      // the user's own text (CRLF) around the block stays as it is
+      fs.writeFileSync(f, `내 지침\r\n- 답은 한국어로\r\n\r\n${txt.replace(/\n/g, '\r\n')}\r\n끝에 덧붙인 줄\r\n`);
+      const r2 = s.addRule('SQL 은 대문자로 쓴다', { by: 'user' });
+      r = ch.sync();
+      txt = fs.readFileSync(f, 'utf8');
+      assert(r.changed && txt.startsWith('내 지침\r\n- 답은 한국어로\r\n') && txt.includes('끝에 덧붙인 줄\r\n\r\n<!-- svnwt:rules:start'), JSON.stringify(txt));
+      assert(txt.includes('- SQL 은 대문자로 쓴다\r\n<!-- svnwt:rules:end -->\r\n') && txt.match(/svnwt:rules:start/g).length === 1 && !/[^\r]\n/.test(txt), JSON.stringify(txt));
+      assert(ch.hasOwnText());
+      assert(!ch.sync().changed);
+
+      // turned off (svnwt.rulesInCopilotHome = false) or no rules left: only the block goes
+      r = ch.sync({ enabled: false });
+      assert(r.changed && !r.removed, JSON.stringify(r));
+      assert.strictEqual(fs.readFileSync(f, 'utf8'), '내 지침\r\n- 답은 한국어로\r\n\r\n\r\n끝에 덧붙인 줄\r\n');
+      assert(!ch.sync({ enabled: false }).changed, 'a file without the block is left alone');
+      fs.writeFileSync(f, ch.block(s.listRules()));
+      r = ch.sync({ list: [] });
+      assert(r.changed && r.removed && !fs.existsSync(f), 'the block was all there was: the file goes');
+      assert(!ch.sync({ list: [] }).changed && !fs.existsSync(path.join(ROOT, 'copilot-home', 'x')), 'no rules, no file');
+      s.removeRule(r2.rule.id);
+    } finally {
+      delete process.env.COPILOT_HOME;
+    }
+    ok('rules in the Copilot home copilot-instructions.md: own block only, user text and CRLF kept, off / no rules removes it');
+  }
+
   { // per-commit changes (review panel / tree "커밋 N개")
     edT(SC, 'sp.txt', 's4\r\n', 's4 SC2\r\n');
     fs.writeFileSync(path.join(SC.workPath, 'sc-new.txt'), 'new\r\n');
@@ -828,6 +868,9 @@ async function main() {
   assert(status.rules.includes('printf 디버그 코드는 남기지 않는다') && res[2].result.tools.some((t) => t.name === 'svnwt_rule_add'), JSON.stringify(status.rules));
   const tinfo = JSON.parse(res[4].result.content[0].text);
   assert.strictEqual(tinfo.task.status, 'landed');
+  // a client that loads no instruction files and an agent that skips svnwt_status still get the rules
+  assert(tinfo.rules.includes('printf 디버그 코드는 남기지 않는다') && /ALL/.test(tinfo.mustFollow), JSON.stringify(tinfo.rules));
+  assert(res[1].result.instructions.includes('- printf 디버그 코드는 남기지 않는다'), res[1].result.instructions.slice(-300));
   assert(res[5].result.messages[0].content.text.includes('svnwt_task_review_get'));
   ok(`MCP stdio: ${res[2].result.tools.length} tools, status/info/prompt`);
 

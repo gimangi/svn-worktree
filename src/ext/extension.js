@@ -19,6 +19,7 @@ const { createMemoryGuard } = require('./memoryGuard');
 const unsaved = require('./unsaved');
 const { createNotify, createTaskStates } = require('./notify');
 const { shortStep, shortCommand } = require('./steps');
+const agentsWindow = require('./agentsWindow');
 
 const { unlessStale } = createNotify(vscode);
 let taskState = null; // why a late answer no longer applies (src/ext/notify.js), set in activate
@@ -168,6 +169,9 @@ const addRestartsHost = () => !vscode.workspace.workspaceFile;
  */
 async function addToWorkspaceThen(task, then) {
   if (workspaceHas(task.workPath) >= 0) return true;
+  // the Agents window owns its folder list (the folder of the shown session): a folder added here is gone again with
+  // the next session, and the sessions there do not need it to work in the worktree
+  if (agentsWindow.isAgentsWindow(vscode)) return false;
   if (!then || !extCtx || !addRestartsHost()) return !!addToWorkspace(task);
   const rec = Object.assign({ task: task.id, workPath: task.workPath, at: Date.now() }, then);
   const fresh = () => extCtx.globalState.get(RESUME_KEY, []).filter((r) => Date.now() - r.at < RESUME_MAX_MS);
@@ -185,15 +189,16 @@ async function addToWorkspaceThen(task, then) {
 
 /** "작업 #N 을 만들었습니다" with what to do next (also shown again after the restart above). */
 function offerCreated(t, { added, title, description }) {
-  const actions = ['Copilot으로 진행', ...(added ? [] : ['작업 영역에 추가']), '새 창에서 열기'];
+  const agents = agentsWindow.isAgentsWindow(vscode); // no worktree folders in that window's workspace
+  const actions = ['Copilot으로 진행', ...(added || agents ? [] : ['작업 영역에 추가']), '새 창에서 열기'];
   unlessStale(vscode.window.showInformationMessage(
     `작업 #${t.no} "${t.title}"을(를) 만들었습니다.${added ? ' worktree 를 작업 영역에 추가했습니다.' : ''}`, ...actions), () => taskState.open(t)).then(async (a) => {
     if (a === '작업 영역에 추가') addToWorkspace(t);
     if (a === '새 창에서 열기') vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(t.workPath), { forceNewWindow: true });
     if (a === 'Copilot으로 진행') {
       // the chat needs the folder; in a single-folder window that restarts the host, and the request follows then
-      const q = `svnwt 작업 ${t.id} (worktree: ${t.workPath}) 를 진행해줘. 목표: ${title || t.title}${description ? ' — ' + description : ''}`;
-      if (!added && !(await addToWorkspaceThen(t, { kind: 'copilot', query: q }))) return;
+      const q = `svnwt 작업 ${t.id} (worktree: ${t.workPath}) 를 진행해줘. ${RULES_FIRST} 목표: ${title || t.title}${description ? ' — ' + description : ''}`;
+      if (!added && !agents && !(await addToWorkspaceThen(t, { kind: 'copilot', query: q }))) return;
       await openChat(q);
     }
   }, (e) => log(`새 작업 알림: ${e.message}`));
@@ -273,7 +278,7 @@ async function autoAddWorktrees(ctx) {
     await nextFolderChange();
   }
   const mode = vscode.workspace.getConfiguration('svnwt').get('addWorktreeToWorkspace');
-  if (mode === 'never') return;
+  if (mode === 'never' || agentsWindow.isAgentsWindow(vscode)) return;
   const folders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
   if (!folders.length) return;
   const seen = new Set(ctx.workspaceState.get('svnwt.seenTasks', []));
@@ -295,13 +300,22 @@ async function autoAddWorktrees(ctx) {
 }
 
 // ------------------------------------------------------------------ diff helpers
-function diffUris(scope, task, base, f, tip) {
+/**
+ * The two sides of a task file diff. The right side is the worktree file read-only (GitFs.uriWork): a diff is for
+ * reading. `edit` (편집 모드): the file itself, as VS Code edits it.
+ */
+function diffUris(scope, task, base, f, tip, edit) {
   const left = f.status === 'A' ? GitFs.uri(scope.id, 'empty', f.path) : GitFs.uri(scope.id, base, f.from || f.path);
+  const file = () => path.join(task.workPath, ...f.path.split('/'));
   // archived: no worktree, the right side is the kept tip commit
   const right = f.status === 'D' ? GitFs.uri(scope.id, 'empty', f.path)
-    : task.status === 'archived' ? GitFs.uri(scope.id, tip, f.path) : vscode.Uri.file(path.join(task.workPath, ...f.path.split('/')));
+    : task.status === 'archived' ? GitFs.uri(scope.id, tip, f.path)
+      : edit ? vscode.Uri.file(file()) : GitFs.uriWork(scope.id, task.id, f.path, file());
   return { left, right };
 }
+const EDIT_MARK = ' — 편집';
+/** Tab title of a task file diff: "name (rN ↔ #no i/n)", in the edit mode with " — 편집" behind it. */
+const diffLabel = (scope, task, f, i, n, right) => `${path.posix.basename(f.path)} (r${scope.revision} ↔ #${task.no}${n > 1 ? ` ${i + 1}/${n}` : ''})${right.scheme === 'file' ? EDIT_MARK : ''}`;
 
 /**
  * Where a task's diff / file opens. Always in the window of the task's review panel (also when the panel was
@@ -311,7 +325,7 @@ function diffUris(scope, task, base, f, tip) {
  * - "beside": next to the review panel (narrow: VS Code may switch to the inline diff)
  * - "window": in a separate window of its own (the first diff is moved there, later ones reuse it)
  * Without an open review panel: the active editor group.
- * The diff title bar buttons 새 창으로 분리 / 리뷰 화면 탭으로 switch between "window" and "review" and save the
+ * 새 창으로 분리 / 리뷰 화면 탭으로 in the diff title bar's "…" menu switch between "window" and "review" and save the
  * choice in the setting, so the next diff opens the same way.
  */
 const diffPlacement = () => vscode.workspace.getConfiguration('svnwt').get('diffPlacement', 'review');
@@ -370,7 +384,7 @@ async function offerSideBySide(width) {
 const NAV_CMDS = ['svnwt.nextChange', 'svnwt.prevChange', 'svnwt.nextFile', 'svnwt.prevFile'];
 const normKey = (k) => { const p = String(k || '').toLowerCase().split('+').map((x) => x.trim()); const key = p.pop(); return [...p.sort(), key].join('+'); };
 const platKey = (b) => (process.platform === 'win32' ? b.win : process.platform === 'darwin' ? b.mac : b.linux) || b.key;
-const keyLabel = (k) => k.split('+').map((x) => ({ alt: 'Alt', shift: 'Shift', ctrl: 'Ctrl', cmd: 'Cmd', left: '←', right: '→' }[x] || x)).join('+');
+const keyLabel = (k) => k.split('+').map((x) => ({ alt: 'Alt', shift: 'Shift', ctrl: 'Ctrl', cmd: 'Cmd', left: '←', right: '→', up: '↑', down: '↓' }[x] || x)).join('+');
 function navKeyConflicts() {
   const own = ((extCtx.extension.packageJSON.contributes || {}).keybindings || []).map((b, i) => ({ b, w: i + 1 })).filter((x) => NAV_CMDS.includes(x.b.command));
   const appRoot = path.resolve(vscode.env.appRoot).toLowerCase();
@@ -400,6 +414,27 @@ function stripJsonComments(s) {
   }
   return out;
 }
+/** The user's keybindings.json of this profile (…/User[/profiles/<id>]/globalStorage/<extension> → ../../keybindings.json). */
+const userKeysFile = () => path.join(extCtx.globalStorageUri.fsPath, '..', '..', 'keybindings.json');
+const userKeysText = () => { try { return fs.readFileSync(userKeysFile(), 'utf8'); } catch (_) { return ''; } };
+const hasUserKey = (plain, b) => plain.includes(JSON.stringify(b.command)) && new RegExp(`"key"\\s*:\\s*"${platKey(b).replace(/[+]/g, '\\+')}"`, 'i').test(plain);
+const NAV_KEYS_MARK = '// svnwt: diff 에서 변경·파일 이동';
+/**
+ * 0.5.13 moved the diff keys from Alt(+Shift)+←/→ to Alt(+Shift)+↑/↓. The entries addNavKeysToUser wrote to the
+ * user's keybindings.json (below its own comment line) would keep the old keys alive: move those too.
+ */
+function migrateNavKeys() {
+  try {
+    const text = userKeysText();
+    const mark = text.indexOf(NAV_KEYS_MARK);
+    if (mark < 0) return;
+    const re = /("key"\s*:\s*"(?:shift\+alt|alt\+shift|alt)\+)(left|right)("\s*,\s*"command"\s*:\s*"svnwt\.(?:next|prev)(?:Change|File)")/gi;
+    const next = text.slice(0, mark) + text.slice(mark).replace(re, (_m, a, k, b) => a + (k.toLowerCase() === 'right' ? 'down' : 'up') + b);
+    if (next === text) return;
+    fs.writeFileSync(userKeysFile(), next);
+    log('사용자 단축키(keybindings.json)의 svnwt diff 단축키를 Alt(+Shift)+↑/↓ 로 옮겼습니다.');
+  } catch (e) { log('사용자 단축키 옮기기: ' + e.message); }
+}
 async function addNavKeysToUser(conflicts) {
   const mine = [...new Map(conflicts.map((x) => [x.mine.command, x.mine])).values()];
   await vscode.commands.executeCommand('workbench.action.openGlobalKeybindingsFile');
@@ -414,8 +449,7 @@ async function addNavKeysToUser(conflicts) {
   const doc = ed.document;
   const text = doc.getText();
   const plain = stripJsonComments(text);
-  const has = (b) => plain.includes(JSON.stringify(b.command)) && new RegExp(`"key"\\s*:\\s*"${platKey(b).replace(/[+]/g, '\\+')}"`, 'i').test(plain);
-  const add = mine.filter((b) => !has(b));
+  const add = mine.filter((b) => !hasUserKey(plain, b));
   if (add.length) {
     const body = add.map((b) => JSON.stringify({ key: platKey(b), command: b.command, when: b.when }, null, 2).replace(/^/gm, '  ')).join(',\n');
     const end = text.lastIndexOf(']');
@@ -423,7 +457,7 @@ async function addNavKeysToUser(conflicts) {
       if (end < 0 || !/\[/.test(plain)) { eb.replace(new vscode.Range(doc.positionAt(0), doc.positionAt(text.length)), `[\n${body}\n]\n`); return; }
       const before = stripJsonComments(text.slice(0, end)).trimEnd();
       const comma = before.endsWith('[') || before.endsWith(',') ? '' : ',';
-      eb.insert(doc.positionAt(end), `${comma}\n  // svnwt: diff 에서 변경·파일 이동 (다른 확장의 같은 단축키보다 먼저)\n${body}\n`);
+      eb.insert(doc.positionAt(end), `${comma}\n  ${NAV_KEYS_MARK} (다른 확장의 같은 단축키보다 먼저)\n${body}\n`);
     });
     if (!ok) throw new Error('keybindings.json 을 고치지 못했습니다');
     await doc.save();
@@ -432,13 +466,14 @@ async function addNavKeysToUser(conflicts) {
   log(`사용자 단축키에 추가: ${add.map((b) => `${platKey(b)} → ${b.command}`).join(', ') || '(이미 있음)'}`);
   vscode.window.showInformationMessage(`사용자 단축키(keybindings.json)에 추가했습니다: ${mine.map((b) => keyLabel(normKey(platKey(b)))).join(', ')}. svnwt diff 에서만 쓰고, 다른 곳에서는 원래 단축키가 동작합니다.`);
 }
-/** Asked once per set of extensions that take the diff keys. */
+/** Asked once per set of extensions and keys they take from the diff. */
 async function offerNavKeys() {
   try {
     if (!extCtx) return;
-    const c = navKeyConflicts();
+    const plain = stripJsonComments(userKeysText());
+    const c = navKeyConflicts().filter((x) => !hasUserKey(plain, x.mine)); // already the user's own keys: those win
     if (!c.length) return;
-    const ids = [...new Set(c.map((x) => x.ext.id))].sort().join(',');
+    const ids = [...new Set(c.map((x) => x.ext.id))].sort().join(',') + '|' + [...new Set(c.map((x) => x.key))].sort().join(',');
     if (extCtx.globalState.get('navKeysAsked') === ids) return;
     await extCtx.globalState.update('navKeysAsked', ids);
     const name = (e) => { const n = e.packageJSON.displayName; return n && !/^%.*%$/.test(n) ? n : e.id; };
@@ -473,16 +508,27 @@ function taskDiffOf(tab) {
   if (!tab || !isTaskDiffTab(tab)) return null;
   const m = /↔ #(\d+)/.exec(String(tab.label));
   const parts = tab.input.original.path.replace(/^\//, '').split('/');
-  return { scopeId: parts[0], no: m[1], rel: parts.slice(2).join('/'), left: tab.input.original.toString(), right: tab.input.modified.toString() };
+  const mod = tab.input.modified;
+  // edit: the right side is the worktree file itself. canEdit: its read-only view (not a deleted file, not an archived task)
+  return { scopeId: parts[0], no: m[1], rel: parts.slice(2).join('/'), left: tab.input.original.toString(), right: mod.toString(),
+    edit: mod.scheme === 'file', canEdit: mod.scheme === SCHEME && !!GitFs.parse(mod).work };
 }
 function updateDiffNavContext() {
   const tab = activeTab();
   const inp = tab && tab.input;
   // any task diff tab counts, not only the last one opened (an older tab, a tab restored after a reload)
-  const on = !!((diffNav && inp instanceof vscode.TabInputTextDiff && inp.modified.toString() === diffNav.right) || taskDiffOf(tab));
+  const k = taskDiffOf(tab);
+  const on = !!((diffNav && inp instanceof vscode.TabInputTextDiff && inp.modified.toString() === diffNav.right) || k);
+  const changes = on ? null : vscode.window.tabGroups.activeTabGroup.activeTab;
   vscode.commands.executeCommand('setContext', 'svnwt.diffNav', on);
-  vscode.commands.executeCommand('setContext', 'svnwt.changesNav', !on && !!changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab));
+  vscode.commands.executeCommand('setContext', 'svnwt.changesNav', !!changes && !!changesTaskOf(changes));
+  vscode.commands.executeCommand('setContext', 'svnwt.diffEditing', !!(k && k.edit));
+  vscode.commands.executeCommand('setContext', 'svnwt.diffCanEdit', !!(k && k.canEdit));
+  vscode.commands.executeCommand('setContext', 'svnwt.changesCanEdit', !!changes && changesCanEdit(changes));
+  // a diff tab from before 0.5.13 (restored after the upgrade): on the file itself without having been asked to
+  if (k && k.edit && !String(tab.label).endsWith(EDIT_MARK) && !legacyTried.has(k.right)) { legacyTried.add(k.right); setDiffEdit(false, { legacy: true }); }
 }
+const legacyTried = new Set(); // right-side URIs of old diff tabs already turned read-only (or left alone: unsaved edits)
 // multi-file diff tabs opened by openChanges / openCommit: tab label -> task id (Esc goes back to that task's review)
 const changesTabs = new Map();
 /** The task of a multi-file diff tab of ours ("#no title — 변경 사항 (n)", "#no sha subject (n)"), else null. */
@@ -498,6 +544,12 @@ function changesTaskOf(tab) {
     const hit = service.listTasks({ includeArchived: true }).filter((t) => String(t.no) === m[1]);
     return hit.length === 1 ? hit[0].id : null;
   } catch (_) { return null; }
+}
+/** A task's "변경 사항" multi-file diff (worktree files, read-only) whose files can be opened for editing. */
+function changesCanEdit(tab) {
+  if (!/ — 변경 사항 \(\d+\)/.test(String(tab.label || ''))) return false;
+  const id = changesTaskOf(tab);
+  try { return !!id && service.resolveTask(id).task.status !== 'archived'; } catch (_) { return false; }
 }
 /**
  * One row of the multi-file diff: [the file, original, modified]. The original gets the path of the modified one
@@ -525,10 +577,10 @@ async function syncDiffNav() {
     if (!task) return false;
     const info = await service.taskInfo(task.id, { checkSvn: false });
     const files = info.files || [];
-    let idx = files.findIndex((f) => diffUris(scope, task, info.base, f, info.tip).right.toString() === k.right);
+    let idx = files.findIndex((f) => diffUris(scope, task, info.base, f, info.tip, k.edit).right.toString() === k.right);
     if (idx < 0) idx = files.findIndex((f) => (f.from || f.path) === k.rel || f.path === k.rel);
     if (idx < 0) return false;
-    diffNav = { taskId: task.id, files, index: idx, right: k.right, left: k.left, fresh: false };
+    diffNav = { taskId: task.id, files, index: idx, right: k.right, left: k.left, fresh: false, edit: k.edit };
     return true;
   } catch (_) { return false; }
 }
@@ -538,15 +590,15 @@ async function openFileDiff(taskId, f, opts = {}) {
   const info = await service.taskInfo(task.id, { checkSvn: false });
   const files = info.files || [];
   const idx = Math.max(0, files.findIndex((x) => x.path === f.path));
-  const { left, right } = diffUris(scope, task, info.base, f, info.tip);
-  diffNav = { taskId: task.id, files, index: idx, right: right.toString(), left: left.toString(), fresh: true };
-  const pos = files.length > 1 ? ` ${idx + 1}/${files.length}` : '';
+  const { left, right } = diffUris(scope, task, info.base, f, info.tip, opts.edit);
+  diffNav = { taskId: task.id, files, index: idx, right: right.toString(), left: left.toString(), fresh: !opts.at, edit: !!opts.edit };
   let where;
   let detach = false;
   const own = diffPlacement() === 'window' ? detachedDiffGroup() : null;
   if (own) where = { preview: true, preserveFocus: false, viewColumn: own.viewColumn };
   else { where = await showOptions(task.id); detach = diffPlacement() === 'window'; }
-  await vscode.commands.executeCommand('vscode.diff', left, right, `${path.posix.basename(f.path)} (r${scope.revision} ↔ #${task.no}${pos})`, where);
+  if (opts.at) where.selection = new vscode.Range(opts.at, opts.at);
+  await vscode.commands.executeCommand('vscode.diff', left, right, diffLabel(scope, task, f, idx, files.length, right), where);
   if (right.scheme === 'file') unsaved.warnStale({ uri: right }, { force: true });
   if (detach) await moveDiffToNewWindow();
   updateDiffNavContext();
@@ -575,12 +627,14 @@ async function stepDiff(delta, edge) {
   // stay in the group the current diff is in
   const { scope, task } = service.resolveTask(diffNav.taskId);
   const info = await service.taskInfo(task.id, { checkSvn: false });
-  const { left, right } = diffUris(scope, task, info.base, f, info.tip);
+  // the edit mode stays on while walking the files in its tab
+  const edit = !!diffNav.edit;
+  const { left, right } = diffUris(scope, task, info.base, f, info.tip, edit);
   // stay in the tab group the current diff is in (wherever the focus is)
   const cur = diffNav.right;
   const home = vscode.window.tabGroups.all.find((g) => g.tabs.some((t) => t.input instanceof vscode.TabInputTextDiff && t.input.modified.toString() === cur));
-  diffNav = { taskId: task.id, files: info.files, index: i, right: right.toString(), left: left.toString(), fresh: true };
-  await vscode.commands.executeCommand('vscode.diff', left, right, `${path.posix.basename(f.path)} (r${scope.revision} ↔ #${task.no} ${i + 1}/${n})`,
+  diffNav = { taskId: task.id, files: info.files, index: i, right: right.toString(), left: left.toString(), fresh: true, edit };
+  await vscode.commands.executeCommand('vscode.diff', left, right, diffLabel(scope, task, f, i, n, right),
     { preview: true, viewColumn: home ? home.viewColumn : vscode.ViewColumn.Active });
   if (right.scheme === 'file') unsaved.warnStale({ uri: right }, { force: true });
   updateDiffNavContext();
@@ -611,7 +665,7 @@ async function gotoChange(edge) {
   const hunks = await changesOf(diffNav);
   if (ed && hunks.length) revealChange(ed, edge === 'last' ? hunks[hunks.length - 1] : hunks[0]);
 }
-/** 다음/이전 변경 (Alt+→ / Alt+←): past the last change of a file it continues in the next file. */
+/** 다음/이전 변경 (Alt+↓ / Alt+↑): past the last change of a file it continues in the next file. */
 async function stepChange(delta) {
   if (!(await syncDiffNav())) return;
   const ed = await diffEditor();
@@ -629,12 +683,89 @@ async function stepChange(delta) {
   await stepDiff(delta, delta > 0 ? 'first' : 'last');
 }
 
+/**
+ * 편집 모드 / 보기 전용: the active task diff again in the other mode, in its tab, the cursor where it was.
+ * Leaving the edit mode saves the file: the read-only side shows the file on disk.
+ * `legacy`: a diff tab opened by an older version, turned read-only without having been asked (not while it has edits).
+ */
+let switchingDiff = false;
+// right-side file URI of a diff in the edit mode -> its tab was a preview tab before (typing keeps a tab: the
+// read-only diff it turns back into is a preview again, replaced by the next file opened from the review)
+const previewBefore = new Map();
+async function setDiffEdit(edit, { legacy = false } = {}) {
+  if (switchingDiff) return;
+  switchingDiff = true;
+  let switched = false;
+  try {
+    const tab = activeTab();
+    const k = taskDiffOf(tab);
+    if (!k || k.edit === edit) return;
+    const doc = vscode.workspace.textDocuments.find((x) => x.uri.toString() === k.right);
+    if (legacy && doc && doc.isDirty) return;
+    if (!(await syncDiffNav()) || diffNav.right !== k.right) return;
+    const { taskId, files, index } = diffNav;
+    const f = files[index];
+    const { scope, task } = service.resolveTask(taskId);
+    if (edit && !k.canEdit) { vscode.window.showInformationMessage(task.status === 'archived' ? '보관된 작업의 diff 는 편집할 수 없습니다.' : '삭제된 파일의 diff 는 편집할 수 없습니다.'); return; }
+    if (!edit && doc && doc.isDirty) {
+      if (!(await doc.save())) { vscode.window.showWarningMessage(`${path.basename(doc.fileName)}: 저장하지 못해 편집 모드로 남습니다.`); return; }
+      vscode.window.setStatusBarMessage(`${path.basename(doc.fileName)} 저장함`, 3000);
+    }
+    const info = await service.taskInfo(task.id, { checkSvn: false });
+    const { left, right } = diffUris(scope, task, info.base, f, info.tip, edit);
+    if (right.toString() === k.right) return;
+    const shown = vscode.window.visibleTextEditors.find((e) => e.document.uri.toString() === k.right);
+    const at = shown ? shown.selection.active : null;
+    const col = tab.group.viewColumn;
+    diffNav = { taskId: task.id, files, index, right: right.toString(), left: left.toString(), fresh: false, edit };
+    switched = true;
+    const preview = !edit && previewBefore.has(k.right) ? previewBefore.get(k.right) : tab.isPreview;
+    previewBefore.delete(k.right);
+    if (edit) { previewBefore.set(right.toString(), preview); if (previewBefore.size > 50) previewBefore.delete(previewBefore.keys().next().value); }
+    await vscode.commands.executeCommand('vscode.diff', left, right, diffLabel(scope, task, f, index, files.length, right),
+      { preview, viewColumn: col, selection: at ? new vscode.Range(at, at) : undefined });
+    // a kept (not preview) tab is not replaced by the new diff: close it
+    for (const g of vscode.window.tabGroups.all) {
+      const old = g.tabs.find((t) => t.input instanceof vscode.TabInputTextDiff && t.input.modified.toString() === k.right && t.input.original.toString() === k.left);
+      if (old) await vscode.window.tabGroups.close(old, true);
+    }
+    if (right.scheme === 'file') unsaved.warnStale({ uri: right }, { force: true });
+    if (!legacy) vscode.window.setStatusBarMessage(edit ? '편집 모드: diff 오른쪽에서 파일을 고칩니다. Alt+E 로 보기 전용' : '보기 전용', 4000);
+  } catch (e) { log('diff 모드 전환: ' + e.message); } finally {
+    switchingDiff = false;
+    if (switched) updateDiffNavContext();
+  }
+}
+
+/** 편집 모드 from the multi-file diff: the file the cursor is in as a single diff in the edit mode, at that line. */
+async function editFromChanges() {
+  const taskId = changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab);
+  if (!taskId) return;
+  const { task } = service.resolveTask(taskId);
+  if (task.status === 'archived') { vscode.window.showInformationMessage('보관된 작업의 diff 는 편집할 수 없습니다.'); return; }
+  const info = await service.taskInfo(task.id, { checkSvn: false });
+  const files = (info.files || []).filter((x) => x.status !== 'D');
+  const ed = vscode.window.activeTextEditor;
+  let rel = null;
+  let right = false;
+  if (ed && ed.document.uri.scheme === SCHEME) { const p = GitFs.parse(ed.document.uri); rel = p.rel; right = !!p.work; }
+  else if (ed && ed.document.uri.scheme === 'file') { try { const m = service.mapPath(ed.document.uri.fsPath); if (m.from === 'worktree') { rel = m.rel.replace(/\\/g, '/'); right = true; } } catch (_) { /* not a task file */ } }
+  let f = rel && (files.find((x) => x.path === rel) || files.find((x) => x.from === rel));
+  if (!f) {
+    const pick = await vscode.window.showQuickPick(files.map((x) => ({ label: path.posix.basename(x.path), description: path.posix.dirname(x.path), x })), { title: `#${task.no} 편집할 파일` });
+    if (!pick) return;
+    f = pick.x;
+    right = false;
+  }
+  await openFileDiff(task.id, f, { edit: true, at: right ? ed.selection.active : undefined });
+}
+
 async function openChanges(taskId) {
   const { scope, task } = service.resolveTask(taskId);
   const info = await service.taskInfo(task.id, { checkSvn: false });
   if (!info.files.length) { vscode.window.showInformationMessage('커밋된 변경 사항이 없습니다.'); return; }
   const resources = info.files.map((f) => changesRow(scope, f, info.base,
-    task.status === 'archived' ? GitFs.uriNamed(scope.id, info.tip, f.path) : vscode.Uri.file(path.join(task.workPath, ...f.path.split('/')))));
+    task.status === 'archived' ? GitFs.uriNamed(scope.id, info.tip, f.path) : GitFs.uriWork(scope.id, task.id, f.path, path.join(task.workPath, ...f.path.split('/')))));
   await showChanges(task.id, `#${task.no} ${task.title} — 변경 사항 (${info.files.length})`, resources);
 }
 
@@ -663,7 +794,8 @@ async function taskOfEditor(editor) {
     return null;
   }
   if (uri.scheme === SCHEME) {
-    const { scopeId, rel } = GitFs.parse(uri);
+    const { scopeId, rel, work } = GitFs.parse(uri);
+    if (work) return { task: service.resolveTask(work).task, rel }; // the worktree file, read-only
     const cands = service.listTasks({ scope: scopeId }).filter((t) => ['active', 'landed'].includes(t.status));
     const active = vscode.window.tabGroups.activeTabGroup.activeTab;
     const label = active && active.label ? String(active.label) : '';
@@ -705,14 +837,15 @@ async function askAboutSelection() {
   const from = sel.start.line + 1;
   const to = sel.isEmpty ? from : sel.end.line + (sel.end.character === 0 && sel.end.line > sel.start.line ? 0 : 1);
   const code = sel.isEmpty ? ed.document.lineAt(sel.start.line).text : ed.document.getText(sel);
-  const side = ed.document.uri.scheme === SCHEME ? ' (SVN 기준 쪽)' : '';
+  const svnSide = ed.document.uri.scheme === SCHEME && !GitFs.parse(ed.document.uri).work;
+  const side = svnSide ? ' (SVN 기준 쪽)' : '';
   const text = await vscode.window.showInputBox({
     title: `#${task.no} ${rel}:${from}${to !== from ? `-${to}` : ''}${side} — 질문하거나 고칠 내용`,
     placeHolder: '예: 이 조건이 왜 필요해? / 여기 null 체크 추가하고 커밋해줘',
     ignoreFocusOut: true,
   });
   if (!text || !text.trim()) return;
-  const hunks = ed.document.uri.scheme === 'file' ? await hunksAround(task.id, rel, from, to) : '';
+  const hunks = svnSide ? '' : await hunksAround(task.id, rel, from, to);
   const lang = ed.document.languageId || '';
   const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}\n… (생략)` : s);
   const prompt = [
@@ -733,10 +866,14 @@ async function askAboutSelection() {
     vscode.commands.executeCommand('svnwt.openReview', task.id);
     return;
   }
-  const query = target === 'copilot'
-    ? `SVN Worktree 작업 #${task.no} "${task.title}" (worktree: ${task.workPath}) 에 대한 요청입니다. svnwt 규칙대로 이 worktree 에서만 작업하세요.\n\n${prompt}`
-    : `@svnwt /continue ${task.no} ${prompt}`;
+  // @svnwt (the extension's chat participant) answers only in Local sessions: a Copilot session gets the plain request
+  if (target === 'copilot' || await chatSessionTarget() !== 'local') {
+    await openChat(`SVN Worktree 작업 #${task.no} "${task.title}" (worktree: ${task.workPath}) 에 대한 요청입니다. svnwt 규칙대로 이 worktree 에서만 작업하세요. ${RULES_FIRST}\n\n${prompt}`);
+    return;
+  }
+  const query = `@svnwt /continue ${task.no} ${prompt}`;
   try {
+    await newLocalChat();
     await vscode.commands.executeCommand('workbench.action.chat.open', { query, isPartialQuery: false });
   } catch (_) {
     await vscode.env.clipboard.writeText(query);
@@ -899,6 +1036,17 @@ function registerCommands(ctx) {
     if (arg && arg.kind === 'task') treeTaskId = t.id; // clicked in the tree: F2 renames this one
     ReviewPanel.show(ctxApi, t.id, opts || {});
   });
+  // The task tree as a quick pick: the list of the Agents window (no extension views there), in any window from the palette.
+  reg('svnwt.showTasks', async () => {
+    const icon = ([id, color]) => new vscode.ThemeIcon(id, color ? new vscode.ThemeColor(color) : undefined);
+    const items = agentsWindow.taskListRows(service).map((r) => (r.kind === 'separator'
+      ? { label: r.label, kind: vscode.QuickPickItemKind.Separator }
+      : { label: r.label, description: r.description, iconPath: icon(r.icon), row: r }));
+    const pick = await vscode.window.showQuickPick(items, { title: 'SVN Worktree 작업', placeHolder: '작업을 고르면 리뷰 화면이 열립니다', matchOnDescription: true });
+    if (!pick) return;
+    if (pick.row.kind === 'task') ReviewPanel.show(ctxApi, pick.row.task.id, {});
+    else await vscode.commands.executeCommand(pick.row.command, ...(pick.row.args || []));
+  });
   reg('svnwt.openReviewNewTab', async (arg) => { const t = await pickTask(arg); ReviewPanel.show(ctxApi, t.id, { newTab: true }); });
 
   reg('svnwt.openWorktree', async (arg) => {
@@ -923,6 +1071,9 @@ function registerCommands(ctx) {
   ctx.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(() => { updateInTaskContext(); updateDiffNavContext(); }));
   ctx.subscriptions.push(vscode.window.tabGroups.onDidChangeTabs(() => updateDiffNavContext()));
   updateInTaskContext();
+  updateDiffNavContext();
+  reg('svnwt.diffEdit', () => (changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab) && !taskDiffOf(activeTab()) ? editFromChanges() : setDiffEdit(true)));
+  reg('svnwt.diffView', () => setDiffEdit(false));
   reg('svnwt.nextFile', () => stepDiff(1));
   reg('svnwt.prevFile', () => stepDiff(-1));
   reg('svnwt.nextChange', () => stepChange(1));
@@ -963,7 +1114,7 @@ function registerCommands(ctx) {
       const a = await vscode.window.showWarningMessage(`#${t.no}: 충돌 ${r.conflicts.length}개 — ${r.conflicts.slice(0, 5).join(', ')}. 에이전트에게 맡기거나 worktree에서 해결한 뒤 계속하세요.`, '에이전트에게 맡기기', 'Copilot에게 해결 요청', '취소(abort)');
       if (a === '에이전트에게 맡기기') return resolveRebaseWithAgent(t, r.conflicts);
       if (a === '취소(abort)') { await service.syncTask(t.id, { abort: true }); refreshAll(); }
-      if (a === 'Copilot에게 해결 요청') await openChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. 충돌 파일: ${r.conflicts.join(', ')}`, true);
+      if (a === 'Copilot에게 해결 요청') await openChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. ${RULES_FIRST} 충돌 파일: ${r.conflicts.join(', ')}`, true);
     }
   });
 
@@ -1052,7 +1203,7 @@ function registerCommands(ctx) {
       if (a === '에이전트에게 맡기기') return resolveRebaseWithAgent(t, r.conflicts);
       if (a === '취소(abort)') { await service.syncTask(t.id, { abort: true }); refreshAll(); }
       if (a === 'worktree 열기') vscode.commands.executeCommand('svnwt.openWorktree', t.id);
-      if (a === 'Copilot에게 해결 요청') await openChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. 충돌 파일: ${r.conflicts.join(', ')}`, true);
+      if (a === 'Copilot에게 해결 요청') await openChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. ${RULES_FIRST} 충돌 파일: ${r.conflicts.join(', ')}`, true);
       return undefined;
     }
     return vscode.commands.executeCommand('svnwt.land', t.id, { afterRebase: true });
@@ -1754,8 +1905,61 @@ async function afterCommit(t, res, output) {
   }
 }
 
+/**
+ * Newer VS Code (checked with 1.148): chat sessions have a type (Local, Copilot, Copilot CLI, Cloud), and
+ * "workbench.action.chat.open" only types into whatever session the chat view shows (queued behind its request,
+ * whatever its type). A new Copilot session is started with its own command, which takes the prompt; a new Local one
+ * is opened first and then typed into. Setting svnwt.chatSessionType: auto follows VS Code's default for new sessions
+ * (chat.defaultToCopilotHarness, on by default) when the Copilot session type is there.
+ * The Agents window has neither command: a request starts a new session of that window (src/ext/agentsWindow.js).
+ */
+const COPILOT_SESSION_CMD = 'workbench.action.chat.openNewSessionSidebar.agent-host-copilotcli';
+
+/**
+ * Goes into every chat request about an existing task. A Copilot session does not load the user-level instruction
+ * files (svnwt-rules.instructions.md), and an agent that is handed the worktree path edits right away, without
+ * svnwt_status: it then works without the user's rules. Told in the request, it does fetch them.
+ */
+const RULES_FIRST = '코드를 고치기 전에 svnwt_task_info 로 사용자가 정한 규칙(rules)과 프로젝트 지침(projectInstructions)을 받아서 모두 지킬 것.';
+
+/** A new Local session in the chat view, so the request does not land in another task's conversation. */
+async function newLocalChat() {
+  try {
+    await vscode.commands.executeCommand('workbench.action.chat.openNewChatSessionInPlace.local', 'sidebar');
+  } catch (_) { /* older VS Code: one chat, chat.open starts it */ }
+}
+
+/** @returns {Promise<'agents'|'copilot'|'local'>} */
+async function chatSessionTarget() {
+  if (agentsWindow.isAgentsWindow(vscode)) return 'agents';
+  const want = vscode.workspace.getConfiguration('svnwt').get('chatSessionType') || 'auto';
+  if (want === 'local') return 'local';
+  const has = (await vscode.commands.getCommands(true)).includes(COPILOT_SESSION_CMD);
+  if (!has) {
+    if (want === 'copilot') log('채팅: 이 VS Code 에는 Copilot 세션이 없어 Local 세션으로 보냅니다.');
+    return 'local';
+  }
+  if (want === 'copilot') return 'copilot';
+  return vscode.workspace.getConfiguration('chat').get('defaultToCopilotHarness') === false ? 'local' : 'copilot';
+}
+
+/** Start a new chat request in the session type the user works with; the clipboard when there is no chat. */
 async function openChat(query) {
   try {
+    const target = await chatSessionTarget();
+    if (target === 'agents') {
+      try {
+        if (await agentsWindow.newSession(vscode, query)) return;
+        log('채팅: 이 Agents 창에는 새 세션 명령이 없어 채팅 열기 명령으로 보냅니다.');
+      } catch (e) { log(`채팅: Agents 창에 새 세션을 열지 못해 채팅 열기 명령으로 보냅니다 (${e.message})`); }
+    }
+    if (target === 'copilot') {
+      try {
+        await vscode.commands.executeCommand(COPILOT_SESSION_CMD, { prompt: query });
+        return;
+      } catch (e) { log(`채팅: Copilot 세션을 열지 못해 Local 세션으로 보냅니다 (${e.message})`); }
+    }
+    await newLocalChat();
     // agent mode: svnwt MCP tools are only available to the agent.
     await vscode.commands.executeCommand('workbench.action.chat.open', { query, mode: 'agent' });
   } catch (_) {
@@ -1839,9 +2043,12 @@ function registerMcp(ctx) {
   ctx.subscriptions.push(vscode.lm.registerMcpServerDefinitionProvider('svnwt', {
     onDidChangeMcpServerDefinitions: changed.event,
     provideMcpServerDefinitions: async () => {
-      const folders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
+      // Agents window: the workspace folders are those of the session shown at this moment, and the definition is
+      // shared by every session. Without SVNWT_WORKSPACE the server uses its own working directory.
+      const folders = agentsWindow.isAgentsWindow(vscode) ? [] : (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
+      const where = folders.length ? { SVNWT_WORKSPACE: folders.join(';') } : {};
       const def = new vscode.McpStdioServerDefinition('SVN Worktree', setup.nodeRuntime(), [serverJs],
-        Object.assign({ ELECTRON_RUN_AS_NODE: '1', SVNWT_WORKSPACE: folders.join(';'), SVNWT_CLIENT: 'vscode' }, setup.toolEnv()),
+        Object.assign({ ELECTRON_RUN_AS_NODE: '1', SVNWT_CLIENT: 'vscode' }, where, setup.toolEnv()),
         ctx.extension.packageJSON.version);
       if (folders[0]) def.cwd = vscode.Uri.file(folders[0]);
       return [def];
@@ -1854,6 +2061,7 @@ function registerMcp(ctx) {
       service._tools = null;
       changed.fire();
     }
+    if (e.affectsConfiguration('svnwt.rulesInCopilotHome')) syncRules(ctx);
   }));
 }
 
@@ -1866,6 +2074,9 @@ function syncRules(ctx) {
   const r = setup.installRules(ctx);
   if (r.changed) log(`규칙 지침 파일 갱신 (${list.length}개): ${r.file}`);
   if (r.error) log(`규칙 지침 파일 쓰기 실패: ${r.error}`);
+  const c = r.copilot || {};
+  if (c.changed) log(c.removed ? `Copilot 홈 지침 파일 삭제 (svnwt 규칙 구간만 있었음): ${c.file}` : `Copilot 홈 지침 파일의 규칙 구간 갱신 (${list.length}개): ${c.file}`);
+  if (c.error) log(`Copilot 홈 지침 파일 쓰기 실패: ${c.error}`);
   const ids = new Set(list.map((x) => x.id));
   if (knownRules) {
     const added = list.filter((x) => !knownRules.has(x.id) && x.by !== 'user');
@@ -2055,6 +2266,18 @@ function statusBar(ctx) {
   update();
 }
 
+/** The Agents window shows no task tree: say once where the task list is (only when there is something to list). */
+function agentsWindowHint(ctx) {
+  const KEY = 'svnwt.agentsWindowHint';
+  if (!agentsWindow.isAgentsWindow(vscode) || ctx.globalState.get(KEY)) return;
+  let any = false;
+  try { any = service.listScopes().length > 0; } catch (_) { /* unreadable */ }
+  if (!any) return;
+  ctx.globalState.update(KEY, true);
+  vscode.window.showInformationMessage('Agents 창에는 SVN Worktree 작업 트리가 표시되지 않습니다. 작업 목록은 Ctrl+Alt+W 또는 명령 "SVN Worktree: 작업 목록" 으로 엽니다.', '작업 목록 열기')
+    .then((a) => { if (a) vscode.commands.executeCommand('svnwt.showTasks'); }, () => {});
+}
+
 /** Settings written by older versions -> current names (upgrade without user action). */
 async function migrateSettings() {
   const cfg = vscode.workspace.getConfiguration('svnwt');
@@ -2075,6 +2298,7 @@ async function activate(ctx) {
   ctx.subscriptions.push(output);
   setup.applyToolEnv();
   migrateSettings().catch((e) => log(`migrate: ${e.message}`));
+  migrateNavKeys();
   service = new Service();
   service.onLog = log;
   proc.setLogger(log);
@@ -2174,8 +2398,11 @@ async function activate(ctx) {
       try { return await pickScope(); } catch (_) { return null; }
     },
     openReview: (id) => ReviewPanel.show(ctxApi, id),
+    // "채팅에서 이어가기" where @svnwt is not the way (the Agents window): a new session with the task named, left to finish
+    continueInChat: (t) => agentsWindow.newSession(vscode, `SVN Worktree 작업 #${t.no} "${t.title}" (worktree: ${t.workPath}) 에 대한 요청입니다. svnwt 규칙대로 이 worktree 에서만 작업하세요. ${RULES_FIRST}\n\n`, { prefill: true }),
   }).then((a) => { agent = a; return a; }, (e) => { log(`agent: ${e && e.stack}`); return null; });
   registerAgentCommands(ctx);
+  agentsWindowHint(ctx);
   resumeAfterRestart(ctx, agentReady).catch((e) => log(`이어서 진행: ${e.message}`));
 
   log(`활성화됨 (MCP: ${path.join(ctx.extensionPath, 'src', 'mcp', 'server.js')})`);

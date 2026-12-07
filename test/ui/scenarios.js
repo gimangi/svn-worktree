@@ -94,7 +94,7 @@ async function scenarios(d, ctx) {
     assert(tabs.some((t) => /변경 사항/.test(t)), tabs.join(' | '));
     return { note: tabs.join(' | ') };
   });
-  await step({ scenario: S2, action: '"모든 변경 사항 보기" 에서 Alt+→ → Esc', expect: '파일 머리줄에 이름 한 번 (SVN 기준 쪽 경로·"R" 없음), 단일 diff 와 같은 키: Esc 로 리뷰 화면' }, async () => {
+  await step({ scenario: S2, action: '"모든 변경 사항 보기" 에서 Alt+↓ → Esc', expect: '파일 머리줄에 이름 한 번 (SVN 기준 쪽 경로·"R" 없음), 단일 diff 와 같은 키: Esc 로 리뷰 화면' }, async () => {
     const heads = await d.eval(`[...document.querySelectorAll('.multiDiffEntry .header-content')].map((e) => e.textContent.replace(/\\s+/g, ' ').trim())`);
     assert(heads.length >= 1 && !heads.some((x) => /[0-9a-f]{40}/.test(x)), 'file headers: ' + heads.join(' | '));
     const back = await d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].some((a) => /리뷰 화면으로/.test(a.getAttribute('aria-label') || ''))`);
@@ -103,7 +103,7 @@ async function scenarios(d, ctx) {
     assert(p, 'no editor in the multi-file diff');
     await d.mouse('mousePressed', p.x, p.y); await d.mouse('mouseReleased', p.x, p.y);
     await sleep(300);
-    await d.key('ArrowRight', { alt: true });
+    await d.key('ArrowDown', { alt: true });
     await sleep(400);
     await d.key('Escape');
     await d.waitFor(`[...document.querySelectorAll('.editor-group-container .tab.active')].some((a) => /^#\\d+ report mul output/.test(a.getAttribute('aria-label') || '') && !/변경 사항/.test(a.getAttribute('aria-label') || ''))`, 8000, 'back on the review');
@@ -146,13 +146,22 @@ async function scenarios(d, ctx) {
     }
   };
   const cursorLine = async () => Number((/Ln (\d+)/.exec(await d.eval(`[...document.querySelectorAll('.statusbar-item')].map((e) => e.textContent).join(' | ')`)) || [])[1] || 0);
-  const titleButtons = () => d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].map((a) => a.getAttribute('aria-label') || '').filter((x) => /변경 파일|리뷰 화면|새 창/.test(x))`);
+  const titleButtons = () => d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].map((a) => a.getAttribute('aria-label') || '').filter((x) => /변경 파일|리뷰 화면|편집 모드/.test(x))`);
+  const focusDiffNow = async () => { for (let i = 0; i < 20 && !(await d.eval(`!!(document.activeElement && document.activeElement.closest('.monaco-diff-editor'))`)); i++) await sleep(250); await sleep(300); };
   const clickTitleButton = async (re) => {
     const r = await d.eval(`(() => { const a = [...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].find((x) => ${re}.test(x.getAttribute('aria-label') || '')); if (!a) return null; const b = a.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`);
     assert(r, 'title button ' + re);
     await d.mouse('mousePressed', r.x, r.y); await d.mouse('mouseReleased', r.x, r.y);
   };
-  await step({ scenario: S2, action: '리뷰 화면에서 변경 파일 클릭', expect: '리뷰 화면과 같은 탭 그룹에 전체 폭 diff (좌우 비교), 제목줄에 이전/다음 파일 · 리뷰 화면 · 새 창으로 분리' }, async () => {
+  /** An entry of the title bar's "…" menu of the group showing a diff. */
+  const clickMoreAction = async (text) => {
+    const r = await d.eval(`(() => { const g = [...document.querySelectorAll('.editor-group-container')].find((x) => x.querySelector('.monaco-diff-editor')); const a = g && [...g.querySelectorAll('.editor-actions .action-label')].find((x) => /^More Actions/.test(x.getAttribute('aria-label') || '')); if (!a) return null; const b = a.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`);
+    assert(r, 'no "…" button in the diff title bar');
+    await d.mouse('mousePressed', r.x, r.y); await d.mouse('mouseReleased', r.x, r.y);
+    await d.waitFor(`[...document.querySelectorAll('.context-view .monaco-menu .action-label')].some((e) => e.textContent.includes(${JSON.stringify(text)}))`, 5000, `"…" menu entry ${text}`);
+    await d.click('.context-view .monaco-menu .action-label', text);
+  };
+  await step({ scenario: S2, action: '리뷰 화면에서 변경 파일 클릭', expect: '리뷰 화면과 같은 탭 그룹에 전체 폭 diff (좌우 비교), 제목줄에 이전/다음 파일 · 리뷰 화면 · 편집 모드' }, async () => {
     await d.webview(`(doc) => { doc.querySelector('tr.file').click(); return true; }`, 8000, P.sub);
     const g = await activeDiff(/main\.cpp .*1\/3/);
     assert(g.tabs.some((t) => /add sub function/.test(t)), 'diff not in the review group: ' + JSON.stringify(g.tabs));
@@ -172,23 +181,23 @@ async function scenarios(d, ctx) {
     assert(btns.length >= 4, JSON.stringify(btns));
     return { note: `탭 그룹: ${g.tabs.join(' | ')} · 버튼: ${btns.join(', ')}` };
   });
-  await step({ scenario: S2, action: 'diff 제목줄 버튼 툴팁', expect: '이전/다음 변경 · 이전/다음 파일 · 리뷰 화면 버튼에 단축키가 함께 표시됨 (Alt+←/→, Alt+Shift+←/→, Esc)' }, async () => {
+  await step({ scenario: S2, action: 'diff 제목줄 버튼 툴팁', expect: '이전/다음 변경 · 이전/다음 파일 · 리뷰 화면 버튼에 단축키가 함께 표시됨 (Alt+↑/↓, Alt+Shift+↑/↓, Esc)' }, async () => {
     const labels = await d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].map((a) => a.getAttribute('aria-label') || a.getAttribute('title') || '').filter(Boolean)`);
     const find = (re) => labels.find((x) => re.test(x)) || '';
-    const want = [[/^다음 변경 \(/, /\(Alt\+RightArrow\)$/], [/^이전 변경 \(/, /\(Alt\+LeftArrow\)$/], [/^다음 변경 파일/, /\(Shift\+Alt\+RightArrow\)$/], [/^이전 변경 파일/, /\(Shift\+Alt\+LeftArrow\)$/]];
+    const want = [[/^다음 변경 \(/, /\(Alt\+DownArrow\)$/], [/^이전 변경 \(/, /\(Alt\+UpArrow\)$/], [/^다음 변경 파일/, /\(Shift\+Alt\+DownArrow\)$/], [/^이전 변경 파일/, /\(Shift\+Alt\+UpArrow\)$/], [/^편집 모드/, /\(Alt\+E\)$/]];
     for (const [name, key] of want) assert(key.test(find(name)), `no key in tooltip ${name}: ${JSON.stringify(labels)}`);
     return { note: labels.filter((x) => /변경|리뷰 화면/.test(x)).join(' · ') };
   });
-  await step({ scenario: S2, action: 'Alt+→ → Alt+→ → Alt+←', expect: '첫 변경으로, 파일 끝에서는 다음 파일의 첫 변경으로, 거꾸로는 이전 파일의 마지막 변경으로' }, async () => {
-    await d.key('ArrowRight', { alt: true });
+  await step({ scenario: S2, action: 'Alt+↓ → Alt+↓ → Alt+↑', expect: '첫 변경으로, 파일 끝에서는 다음 파일의 첫 변경으로, 거꾸로는 이전 파일의 마지막 변경으로' }, async () => {
+    await d.key('ArrowDown', { alt: true });
     await sleep(500);
     const l1 = await cursorLine();
     assert(l1 > 1, 'cursor did not move to the change: Ln ' + l1);
-    await d.key('ArrowRight', { alt: true });
+    await d.key('ArrowDown', { alt: true });
     const g2 = await activeDiff(/2\/3/);
     await sleep(500);
     const l2 = await cursorLine();
-    await d.key('ArrowLeft', { alt: true });
+    await d.key('ArrowUp', { alt: true });
     const g3 = await activeDiff(/main\.cpp .*1\/3/);
     await sleep(500);
     const l3 = await cursorLine();
@@ -196,8 +205,68 @@ async function scenarios(d, ctx) {
     assert(g3.tabs.filter((t) => /↔/.test(t)).length === 1, 'one diff tab: ' + g3.tabs.join(' | '));
     return { note: `main.cpp Ln ${l1} → ${g2.active} Ln ${l2} → ${g3.active} Ln ${l3}` };
   });
-  await step({ scenario: S2, action: 'Alt+Shift+→ (다음 파일) → Esc', expect: '같은 탭에서 다음 파일 diff, Esc 로 리뷰 화면' }, async () => {
-    await d.key('ArrowRight', { alt: true, shift: true });
+  // real key events: the editor (EditContext) ignores CDP insertText
+  const typeKeys = async (text) => {
+    for (const ch of text) {
+      const code = ch === ' ' ? 'Space' : ch === '/' ? 'Slash' : 'Key' + ch.toUpperCase();
+      await d.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, code, text: ch, unmodifiedText: ch });
+      await d.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch, code });
+    }
+    await sleep(300);
+  };
+  const rightText = () => d.eval(`(() => { const e = [...document.querySelectorAll('.monaco-diff-editor .editor.modified .view-lines')].find((x) => x.getBoundingClientRect().width > 0); return e ? e.innerText : ''; })()`);
+  await step({ scenario: S2, action: 'diff 에서 입력 → Alt+E → 입력 → 실행 취소 → Alt+E', expect: 'diff 는 보기 전용 (입력해도 바뀌지 않음). Alt+E 로 편집 모드: 탭 제목에 "편집", 같은 줄에서 수정 가능. 다시 Alt+E 로 보기 전용 (미리보기 탭 그대로)' }, async () => {
+    const dirty = () => d.eval(`!!document.querySelector('.editor-group-container .tab.dirty')`);
+    const l0 = await cursorLine();
+    await typeKeys('zq');
+    assert(!(await dirty()) && !/zq/.test(await rightText()), 'the diff was edited without the edit mode');
+    await d.key('e', { alt: true });
+    const g1 = await activeDiff(/main\.cpp .*1\/3\) — 편집/);
+    await focusDiffNow();
+    const modeButtons = () => d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].map((a) => a.getAttribute('aria-label') || '').filter((x) => /^편집 모드|^보기 전용으로/.test(x)).map((x) => x.split(' (')[0])`);
+    const b1 = await modeButtons();
+    assert(b1.length === 1 && b1[0] === '보기 전용으로', 'title button in the edit mode: ' + JSON.stringify(b1));
+    const l1 = await cursorLine();
+    assert(l1 === l0, `cursor moved on entering the edit mode: Ln ${l1} (was ${l0})`);
+    await typeKeys('zq');
+    for (let i = 0; i < 20 && !(await dirty()); i++) await sleep(150);
+    assert(await dirty() && /zq/.test(await rightText()), 'typing in the edit mode did not change the file');
+    await d.key('z', { ctrl: true });
+    await d.key('z', { ctrl: true });
+    for (let i = 0; i < 20 && await dirty(); i++) await sleep(150);
+    assert(!(await dirty()), 'undo did not restore the file');
+    await d.key('e', { alt: true });
+    let g2 = null;
+    for (let i = 0; i < 30; i++) { await sleep(250); g2 = (await groupsNow()).find((x) => /main\.cpp .*1\/3\)/.test(x.active) && !/편집/.test(x.active)); if (g2) break; }
+    assert(g2, 'still in the edit mode: ' + JSON.stringify((await groupsNow()).map((x) => x.active)));
+    assert(g2.tabs.filter((t) => /↔/.test(t)).length === 1, 'one diff tab: ' + g2.tabs.join(' | '));
+    const aria = await d.eval(`([...document.querySelectorAll('.editor-group-container .tab.active')].map((x) => x.getAttribute('aria-label') || '').find((x) => /↔/.test(x)) || '')`);
+    assert(/preview/.test(aria), 'the diff is no longer a preview tab: ' + aria);
+    const b2 = await modeButtons();
+    assert(b2.length === 1 && b2[0] === '편집 모드', 'title button when read-only: ' + JSON.stringify(b2));
+    await focusDiffNow();
+    return { note: `${g1.active} → ${g2.active} · Ln ${l0}` };
+  });
+  await step({ scenario: S2, action: '보기 전용 diff 를 보는 동안 다른 프로그램이 worktree 파일을 고침', expect: 'diff 오른쪽이 디스크의 파일을 따라감 (에이전트가 고치는 내용이 보임)' }, async () => {
+    const t = ctx.svc.listTasks().find((x) => x.title === 'add sub function');
+    const f = (await ctx.svc.taskInfo(t.id, { checkSvn: false })).files.find((x) => /main\.cpp$/.test(x.path));
+    const abs = path.join(t.workPath, ...f.path.split('/'));
+    const fs = require('fs');
+    const orig = fs.readFileSync(abs);
+    try {
+      fs.writeFileSync(abs, Buffer.concat([Buffer.from('//written_by_the_agent\r\n'), orig]));
+      let seen = false;
+      for (let i = 0; i < 40 && !seen; i++) { await sleep(250); seen = /written_by_the_agent/.test(await rightText()); }
+      assert(seen, 'the read-only diff did not follow the file on disk');
+    } finally {
+      fs.writeFileSync(abs, orig);
+    }
+    let gone = false;
+    for (let i = 0; i < 40 && !gone; i++) { await sleep(250); gone = !/written_by_the_agent/.test(await rightText()); }
+    assert(gone, 'the read-only diff did not follow the file back');
+  });
+  await step({ scenario: S2, action: 'Alt+Shift+↓ (다음 파일) → Esc', expect: '같은 탭에서 다음 파일 diff, Esc 로 리뷰 화면' }, async () => {
+    await d.key('ArrowDown', { alt: true, shift: true });
     const g = await activeDiff(/2\/3/);
     // Esc goes back only from a focused diff (editorTextFocus): wait until the new diff has the focus
     for (let i = 0; i < 20 && !(await d.eval(`!!(document.activeElement && document.activeElement.closest('.monaco-diff-editor'))`)); i++) await sleep(250);
@@ -208,11 +277,11 @@ async function scenarios(d, ctx) {
     assert(now.some((x) => /add sub function/.test(x.active) && !/↔/.test(x.active)), 'review not active: ' + JSON.stringify(now.map((x) => x.active)));
     return { note: `${g.active} → Esc → ${now.find((x) => /add sub function/.test(x.active)).active}` };
   });
-  await step({ scenario: S2, action: '리뷰 화면 "변경된 파일" 옆 "단축키" 링크 (제목줄 키보드 버튼과 같음)', expect: '바로 가기 키 화면이 svnwt 명령으로 걸러져 열리고 Alt+→ 등이 보임' }, async () => {
+  await step({ scenario: S2, action: '리뷰 화면 "변경된 파일" 옆 "단축키" 링크 (제목줄 키보드 버튼과 같음)', expect: '바로 가기 키 화면이 svnwt 명령으로 걸러져 열리고 Alt+↓ 등이 보임' }, async () => {
     const hasBtn = await d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].some((a) => /단축키 보기/.test(a.getAttribute('aria-label') || ''))`);
     assert(hasBtn, 'no keyboard button in the review title bar');
     await d.webview(`(doc) => { const a = doc.querySelector('a[data-cmd="shortcuts"]'); if (!a) return null; a.click(); return true; }`, 8000, P.sub);
-    await d.waitFor(`(() => { const e = document.querySelector('.keybindings-editor'); return !!e && /다음 변경/.test(e.innerText) && /RightArrow/.test(e.innerText); })()`, 10000, 'keybindings editor');
+    await d.waitFor(`(() => { const e = document.querySelector('.keybindings-editor'); return !!e && /다음 변경/.test(e.innerText) && /DownArrow/.test(e.innerText); })()`, 10000, 'keybindings editor');
     const txt = await d.eval(`document.querySelector('.keybindings-editor').innerText`);
     assert(/@ext:svnwt\.svn-worktree/.test(txt) || !/파일 열기/.test(txt), 'not filtered to svnwt');
     await d.key('w', { ctrl: true });
@@ -229,8 +298,8 @@ async function scenarios(d, ctx) {
   const settingsFile = path.join(path.dirname(ctx.demo), 'ud', 'User', 'settings.json');
   const readSettings = () => { try { return JSON.parse(require('fs').readFileSync(settingsFile, 'utf8')); } catch (_) { return {}; } };
   const pages = async () => (await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json()).filter((t) => t.type === 'page').map((t) => t.title || t.url);
-  await step({ scenario: S2, action: 'diff 제목줄 "새 창으로 분리" → 리뷰 화면에서 다른 파일 클릭', expect: 'diff 가 별도 창으로 옮겨지고 다음 diff 도 그 창에 열림. 방식이 설정에 저장됨' }, async () => {
-    await clickTitleButton('/새 창으로 분리/');
+  await step({ scenario: S2, action: 'diff 제목줄 … 메뉴의 "새 창으로 분리" → 리뷰 화면에서 다른 파일 클릭', expect: 'diff 가 별도 창으로 옮겨지고 다음 diff 도 그 창에 열림. 방식이 설정에 저장됨' }, async () => {
+    await clickMoreAction('새 창으로 분리');
     let p = [];
     for (let i = 0; i < 30; i++) { await sleep(300); p = await pages(); if (p.length >= 2 && !(await groupsNow()).some((x) => x.tabs.some((t) => /↔/.test(t)))) break; }
     assert(p.length >= 2, 'no second window: ' + p.join(' | '));
@@ -246,7 +315,7 @@ async function scenarios(d, ctx) {
     assert(titles.some((t) => /mathutil\.h/.test(t)), 'the diff window does not show the next file: ' + titles.join(' | '));
     return { note: `창: ${titles.join(' | ')}` };
   });
-  await step({ scenario: S2, action: '분리한 diff 창에서 Alt+Shift+← → Alt+Shift+→ → Alt+←', expect: '새 창에서도 svnwt 단축키: 이전 파일, 다음 파일, 이전 변경 (VS Code 기본 동작이 아님)' }, async () => {
+  await step({ scenario: S2, action: '분리한 diff 창에서 Alt+Shift+↑ → Alt+Shift+↓ → Alt+↑', expect: '새 창에서도 svnwt 단축키: 이전 파일, 다음 파일, 이전 변경 (VS Code 기본 동작이 아님)' }, async () => {
     // the separate window is its own page: attach to it and send the keys there
     const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
     const win = list.find((x) => x.type === 'page' && /mathutil\.h/.test(x.title));
@@ -254,7 +323,7 @@ async function scenarios(d, ctx) {
     const { sessionId } = await d.cdp.send('Target.attachToTarget', { targetId: win.id, flatten: true });
     const ev = async (expr) => (await d.cdp.send('Runtime.evaluate', { expression: expr, returnByValue: true }, sessionId)).result.value;
     const press = async (key, mods) => {
-      const kc = { ArrowLeft: 37, ArrowRight: 39 }[key];
+      const kc = { ArrowUp: 38, ArrowDown: 40 }[key];
       const base = { modifiers: mods, key, code: key, windowsVirtualKeyCode: kc, nativeVirtualKeyCode: kc };
       await d.cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...base }, sessionId);
       await d.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base }, sessionId);
@@ -273,17 +342,17 @@ async function scenarios(d, ctx) {
     };
     const seen = [await title()];
     await focusEditor();
-    await press('ArrowLeft', 1 | 8); // Alt+Shift+←: previous file
+    await press('ArrowUp', 1 | 8); // Alt+Shift+↑: previous file
     seen.push(await waitTitle(/mathutil\.cpp/));
-    assert(/mathutil\.cpp/.test(seen[1]), 'Alt+Shift+← in the separate window did not go to the previous file: ' + seen.join(' → '));
+    assert(/mathutil\.cpp/.test(seen[1]), 'Alt+Shift+↑ in the separate window did not go to the previous file: ' + seen.join(' → '));
     await focusEditor();
-    await press('ArrowRight', 1 | 8); // Alt+Shift+→: next file
+    await press('ArrowDown', 1 | 8); // Alt+Shift+↓: next file
     seen.push(await waitTitle(/mathutil\.h/));
-    assert(/mathutil\.h/.test(seen[2]), 'Alt+Shift+→ in the separate window: ' + seen.join(' → '));
+    assert(/mathutil\.h/.test(seen[2]), 'Alt+Shift+↓ in the separate window: ' + seen.join(' → '));
     await focusEditor();
-    await press('ArrowLeft', 1); // Alt+←: previous change (first change of this file -> previous file)
+    await press('ArrowUp', 1); // Alt+↑: previous change (first change of this file -> previous file)
     seen.push(await waitTitle(/mathutil\.cpp/));
-    assert(/mathutil\.cpp/.test(seen[3]), 'Alt+← in the separate window: ' + seen.join(' → '));
+    assert(/mathutil\.cpp/.test(seen[3]), 'Alt+↑ in the separate window: ' + seen.join(' → '));
     await d.cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
     return { note: seen.join(' → ') };
   });
@@ -301,7 +370,7 @@ async function scenarios(d, ctx) {
   });
   const tabAt = (re) => d.eval(`(() => { const t = [...document.querySelectorAll('.editor-group-container .tab')].find((x) => ${re}.test(x.getAttribute('aria-label') || '')); if (!t) return null; t.scrollIntoView({ block: 'nearest', inline: 'nearest' }); const b = t.getBoundingClientRect(); const c = (t.closest('.tabs-and-actions-container .monaco-scrollable-element') || t.closest('.tabs-container')).getBoundingClientRect(); return { x: Math.min(Math.max(b.left + b.width / 2, c.left + 4), c.right - 4), y: b.top + b.height / 2, inView: b.left >= c.left - 1 && b.right <= c.right + 1 }; })()`);
   const focusDiff = async () => { for (let i = 0; i < 20 && !(await d.eval(`!!(document.activeElement && document.activeElement.closest('.monaco-diff-editor'))`)); i++) await sleep(250); await sleep(300); };
-  await step({ scenario: S2, action: 'diff 탭을 고정해 두고 다른 파일 diff 를 연 뒤, 고정한 탭으로 돌아가 Alt+Shift+→', expect: '마지막에 연 diff 가 아니어도 그 탭의 다음 파일로 (열린 탭 사이를 오가지 않음)' }, async () => {
+  await step({ scenario: S2, action: 'diff 탭을 고정해 두고 다른 파일 diff 를 연 뒤, 고정한 탭으로 돌아가 Alt+Shift+↓', expect: '마지막에 연 diff 가 아니어도 그 탭의 다음 파일로 (열린 탭 사이를 오가지 않음)' }, async () => {
     // activate a tab by clicking it (again if the click did not take)
     const clickTab = async (re, expect) => {
       for (let k = 0; k < 3; k++) {
@@ -320,7 +389,7 @@ async function scenarios(d, ctx) {
     await activeDiff(/mathutil\.h .*3\/3/);
     await clickTab('/^main\\.cpp \\(r/', /main\.cpp .*1\/3/);
     await focusDiff();
-    await d.key('ArrowRight', { alt: true, shift: true });
+    await d.key('ArrowDown', { alt: true, shift: true });
     const g = await activeDiff(/mathutil\.cpp .*2\/3/);
     // clean up: close the kept main.cpp tab and the preview diff
     for (const re of ['/^main\\.cpp \\(r/', '/^mathutil\\.(cpp|h) \\(r/']) {
@@ -331,7 +400,7 @@ async function scenarios(d, ctx) {
       await d.key('w', { ctrl: true });
       await sleep(400);
     }
-    return { note: `고정 탭 main.cpp → Alt+Shift+→ → ${g.active} · 탭: ${g.tabs.join(' | ')}` };
+    return { note: `고정 탭 main.cpp → Alt+Shift+↓ → ${g.active} · 탭: ${g.tabs.join(' | ')}` };
   });
 
 
@@ -685,12 +754,33 @@ async function scenarios(d, ctx) {
     assert(r.title === '리뷰 대기' && r.buttons[0] === '로컬에 반영' && r.buttons[1] === '커밋 준비', JSON.stringify(r));
     return { note: `${row.replace(/, has actions/, '')} / ${r.title} [${r.buttons.join(', ')}]` };
   });
-  await step({ scenario: S9, action: '"로컬에 반영" 클릭 (빌드 명령: echo)', expect: 'working copy 에는 B 만, changelist 없음, 빌드 출력, 상태 표시줄 "#N 로컬 반영됨", 상태 상자·헤더·트리 모두 "로컬 반영됨", 되돌리기는 상자의 하나만' }, async () => {
+  // two local changes of the user's that no task touches: 로컬 반영 lists them, the checked one stays in the working copy
+  const localCfg = path.join(ctx.wc, 'trunk', 'app', 'local.settings');
+  const localOther = path.join(ctx.wc, 'trunk', 'app', 'local-notes.txt');
+  await step({ scenario: S9, action: 'working copy 에 다른 로컬 변경 2개가 있을 때 "로컬에 반영" 클릭 (빌드 명령: echo)', expect: '빼 둘 변경 목록이 뜸 (체크한 파일은 그대로 둠). A 와 겹치는 README 는 목록에 없음. local.settings 를 체크' }, async () => {
     ctx.svc.setLocalBuild(scopeId, 'echo svnwt-local-build-ok');
+    fsx.writeFileSync(localCfg, 'local only\r\n');
+    fsx.writeFileSync(localOther, 'notes\r\n');
+    require('child_process').execFileSync(svnExe, ['add', '-q', localCfg, localOther]);
     await d.webview(`(doc) => { doc.querySelector('.next button[data-cmd="applyLocal"]').click(); return true; }`, 15000, String(OB.no) + '-');
+    await d.waitFor(`[...document.querySelectorAll('.quick-input-widget .quick-input-list .monaco-list-row')].some((r) => /local\\.settings/.test(r.getAttribute('aria-label') || ''))`, 60000, 'list of local changes');
+    const items = await quickPickItems();
+    const title = await d.eval(`(document.querySelector('.quick-input-widget .quick-input-title') || {}).textContent || ''`);
+    assert(items.some((i) => /local-notes\.txt/.test(i)) && !items.some((i) => /README/.test(i)), items.join(' | '));
+    assert(new RegExp(`다른 로컬 변경 ${items.length}개`).test(title), title);
+    await d.click('.quick-input-widget .quick-input-list .monaco-list-row', 'local.settings');
+    await sleep(300);
+    const count = await d.eval(`(document.querySelector('.quick-input-widget').textContent.match(/\\d+ Selected/) || [''])[0]`); // which one: the next step's working copy
+    assert(count === '1 Selected', 'selected: ' + count);
+    return { note: `${title} / ${items.join(' | ')} / ${count}` };
+  });
+  await step({ scenario: S9, action: '목록에서 Enter', expect: 'working copy 에는 B 와 체크한 local.settings, changelist 없음, 빌드 출력, 상태 표시줄 "#N 로컬 반영됨", 상태 상자·헤더·트리 모두 "로컬 반영됨", 되돌리기는 상자의 하나만' }, async () => {
+    await d.key('Enter');
     await d.waitFor(`[...document.querySelectorAll('.statusbar-item')].some((e) => /로컬 반영됨/.test(e.textContent))`, 90000, 'status bar');
     const readme = fsx.readFileSync(readmeWc, 'utf8');
     assert(/\(B\)/.test(readme) && !/\(A\)/.test(readme) && !/Changelist/.test(svnSt()), readme + svnSt());
+    assert(fsx.readFileSync(localCfg, 'utf8') === 'local only\r\n' && /^A\s.*local\.settings$/m.test(svnSt()), 'the checked change stays: ' + svnSt());
+    assert(!fsx.existsSync(localOther), 'the one not checked is set aside: ' + svnSt());
     let r = {};
     for (let i = 0; i < 120 && r.title !== '로컬 반영됨'; i++) { // the review refreshes after the status bar (slow git on a busy PC)
       await sleep(300);
@@ -705,6 +795,7 @@ async function scenarios(d, ctx) {
     const readme = fsx.readFileSync(readmeWc, 'utf8');
     const cls = [...svnSt().matchAll(/--- Changelist '([^']+)'/g)].map((m) => m[1]);
     assert(/\(B\)/.test(readme) && !/\(A\)/.test(readme) && cls.length === 1 && cls[0] === ctx.svc.resolveTask(OB.id).task.changelist, readme + svnSt());
+    assert(!fsx.existsSync(localCfg) && !/local\.settings/.test(svnSt()), 'the change left in place during 로컬 반영 is set aside for the commit: ' + svnSt());
     return { note: svnSt().split(/\r?\n/).filter((l) => /^[MAD?]/.test(l)).join(' ') };
   });
   await step({ scenario: S9, action: 'TortoiseSVN 으로 커밋 (svn commit 대행) → 자동 감지', expect: '"SVN 커밋 완료" 알림, B 는 커밋 완료, 빼 두었던 A 의 changelist 와 변경이 새 기준 위에 돌아옴' }, async () => {
@@ -715,6 +806,11 @@ async function scenarios(d, ctx) {
     assert(/\(A\)/.test(readme) && /\(B\)/.test(readme), readme);
     assert(new RegExp(ctx.svc.resolveTask(OA.id).task.changelist).test(st), st);
     assert(ctx.svc.resolveTask(OB.id).task.status === 'committed', ctx.svc.resolveTask(OB.id).task.status);
+    assert(fsx.readFileSync(localCfg, 'utf8') === 'local only\r\n' && fsx.readFileSync(localOther, 'utf8') === 'notes\r\n' && /^A\s.*local\.settings$/m.test(st) && /^A\s.*local-notes\.txt$/m.test(st), 'both local changes back: ' + st);
+    require('child_process').execFileSync(svnExe, ['revert', '-q', localCfg, localOther]);
+    fsx.rmSync(localCfg, { force: true });
+    fsx.rmSync(localOther, { force: true });
+    ctx.svc.setLocalKeep(scopeId, []);
     return { note: `README: A 변경 복구 + B 커밋됨 / changelist: ${(st.match(/--- Changelist '[^']+'/g) || []).join(', ')}` };
   });
 
@@ -893,6 +989,9 @@ async function scenarios(d, ctx) {
     await d.mouse('mousePressed', at.x, at.y);
     await d.mouse('mouseReleased', at.x, at.y);
     await sleep(300);
+    await d.key('e', { alt: true }); // a diff is read-only until the edit mode
+    await activeDiff(/report\.cpp .*— 편집/, 10000);
+    await focusDiffNow();
     for (const ch of '// hand edit ') { // real key events: the editor (EditContext) ignores CDP insertText
       const code = ch === ' ' ? 'Space' : ch === '/' ? 'Slash' : 'Key' + ch.toUpperCase();
       await d.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, code, text: ch, unmodifiedText: ch });

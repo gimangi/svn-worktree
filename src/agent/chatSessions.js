@@ -59,7 +59,7 @@ function historyOf(service, taskId) {
   return out;
 }
 
-function registerChatSessions(ctx, { service, log, handlerFor }) {
+function registerChatSessions(ctx, { service, log, participant, handlerFor }) {
   const chat = vscode.chat;
   if (!chat || typeof chat.registerChatSessionItemProvider !== 'function') {
     log('chat sessions: 이 VS Code 에서는 chatSessionsProvider 제안 API 를 쓸 수 없습니다 (argv.json enable-proposed-api 필요).');
@@ -79,7 +79,7 @@ function registerChatSessions(ctx, { service, log, handlerFor }) {
       },
     };
     try {
-      ctx.subscriptions.push(chat.registerChatSessionContentProvider(TYPE, provider, ctx.svnwtParticipant));
+      ctx.subscriptions.push(chat.registerChatSessionContentProvider(TYPE, provider, participant));
     } catch (e) { log(`chat session content: ${e.message}`); }
   }
   log('chat sessions: 작업 목록을 Chat 세션 목록에 등록했습니다.');

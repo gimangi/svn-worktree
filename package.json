@@ -2,11 +2,16 @@
   "name": "svn-worktree",
   "displayName": "SVN Worktree (svnwt)",
   "description": "SVN working copy에서 작업 단위 git worktree, PR 형태의 리뷰, 작업별 SVN changelist를 제공하고 Copilot에 MCP 도구로 노출합니다.",
-  "version": "0.5.12",
+  "version": "0.5.13",
   "publisher": "svnwt",
   "license": "MIT",
   "engines": {
     "vscode": "^1.101.0"
+  },
+  "capabilities": {
+    "agentsWindow": {
+      "supported": true
+    }
   },
   "categories": [
     "SCM Providers",
@@ -65,6 +70,12 @@
         "title": "새로 고침",
         "category": "SVN Worktree",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "svnwt.showTasks",
+        "title": "작업 목록",
+        "category": "SVN Worktree",
+        "icon": "$(list-tree)"
       },
       {
         "command": "svnwt.checkSvn",
@@ -334,13 +345,13 @@
         "category": "SVN Worktree",
         "command": "svnwt.prevFile",
         "title": "이전 변경 파일",
-        "icon": "$(chevron-left)"
+        "icon": "$(chevron-up)"
       },
       {
         "category": "SVN Worktree",
         "command": "svnwt.nextFile",
         "title": "다음 변경 파일",
-        "icon": "$(chevron-right)"
+        "icon": "$(chevron-down)"
       },
       {
         "category": "SVN Worktree",
@@ -364,13 +375,25 @@
         "category": "SVN Worktree",
         "command": "svnwt.nextChange",
         "title": "다음 변경 (파일 끝에서는 다음 파일로)",
-        "icon": "$(arrow-right)"
+        "icon": "$(arrow-down)"
       },
       {
         "category": "SVN Worktree",
         "command": "svnwt.prevChange",
         "title": "이전 변경 (파일 처음에서는 이전 파일로)",
-        "icon": "$(arrow-left)"
+        "icon": "$(arrow-up)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.diffEdit",
+        "title": "편집 모드 (diff 에서 파일 고치기)",
+        "icon": "$(edit)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.diffView",
+        "title": "보기 전용으로 (편집 모드 끝, 저장)",
+        "icon": "$(lock)"
       },
       {
         "category": "SVN Worktree",
@@ -785,6 +808,14 @@
           "when": "svnwt.diffNav"
         },
         {
+          "command": "svnwt.diffEdit",
+          "when": "svnwt.diffCanEdit || svnwt.changesCanEdit"
+        },
+        {
+          "command": "svnwt.diffView",
+          "when": "svnwt.diffEditing"
+        },
+        {
           "command": "svnwt.localApplyMenu",
           "when": "false"
         },
@@ -876,14 +907,29 @@
           "group": "navigation@-1"
         },
         {
+          "command": "svnwt.diffEdit",
+          "when": "svnwt.diffCanEdit",
+          "group": "navigation@1"
+        },
+        {
+          "command": "svnwt.diffEdit",
+          "when": "svnwt.changesCanEdit",
+          "group": "navigation@0"
+        },
+        {
+          "command": "svnwt.diffView",
+          "when": "svnwt.diffEditing",
+          "group": "navigation@1"
+        },
+        {
           "command": "svnwt.diffToWindow",
           "when": "svnwt.diffNav && config.svnwt.diffPlacement != 'window'",
-          "group": "navigation@0"
+          "group": "svnwt@0"
         },
         {
           "command": "svnwt.diffToReview",
           "when": "svnwt.diffNav && config.svnwt.diffPlacement == 'window'",
-          "group": "navigation@0"
+          "group": "svnwt@0"
         },
         {
           "command": "svnwt.showShortcuts",
@@ -928,12 +974,17 @@
             "never"
           ],
           "default": "always",
-          "description": "Copilot(MCP)이 작업을 만들면 해당 worktree 폴더를 현재 작업 영역에 추가합니다. Copilot이 worktree 파일을 편집하려면 작업 영역에 있어야 합니다."
+          "description": "Copilot(MCP)이 작업을 만들면 해당 worktree 폴더를 현재 작업 영역에 추가합니다. Copilot이 worktree 파일을 편집하려면 작업 영역에 있어야 합니다. Agents 창에서는 추가하지 않습니다 (세션마다 폴더가 정해지는 창)."
         },
         "svnwt.installCopilotInstructions": {
           "type": "boolean",
           "default": true,
           "description": "VS Code 사용자 프로필에 Copilot 지침 파일(svnwt.instructions.md)을 설치해 모든 작업 영역에서 svnwt 워크플로를 따르도록 합니다."
+        },
+        "svnwt.rulesInCopilotHome": {
+          "type": "boolean",
+          "default": true,
+          "description": "사이드바 \"규칙\"의 내용을 Copilot 홈의 copilot-instructions.md (%USERPROFILE%\\.copilot, COPILOT_HOME 이 있으면 그 폴더)에도 씁니다. Copilot 세션과 Copilot CLI 는 VS Code 사용자 지침 파일을 읽지 않고 이 파일을 읽습니다. svnwt 는 파일 안의 svnwt:rules 구간만 고치고, 끄면 그 구간을 지웁니다."
         },
         "svnwt.commitTool": {
           "type": "string",
@@ -998,12 +1049,27 @@
             "background"
           ],
           "enumDescriptions": [
-            "Copilot Chat 에 \"@svnwt /continue <번호>\" 로 보냄: 그 작업의 에이전트 세션에서 이어서 진행 (채팅에 보임)",
-            "Copilot Chat 기본 에이전트에 작업 번호·worktree 와 함께 보냄 (MCP 도구 사용)",
+            "Copilot Chat 에 \"@svnwt /continue <번호>\" 로 보냄: 그 작업의 에이전트 세션에서 이어서 진행 (채팅에 보임). @svnwt 는 Local 세션에서만 동작하므로, 채팅을 Copilot 세션으로 열 때(svnwt.chatSessionType)는 \"copilot\" 과 같이 보냄",
+            "Copilot Chat 에이전트에 작업 번호·worktree 와 함께 새 채팅으로 보냄 (MCP 도구 사용, 세션 종류는 svnwt.chatSessionType)",
             "백그라운드 에이전트에게 보냄 (끝나면 알림에 답변 첫 줄이 보임)"
           ],
           "default": "chat",
           "description": "\"이 부분 질문/수정 지시\" 요청을 보낼 곳. 선택한 코드, 파일·줄 위치, 그 부분의 작업 diff 가 함께 들어갑니다."
+        },
+        "svnwt.chatSessionType": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "copilot",
+            "local"
+          ],
+          "enumDescriptions": [
+            "VS Code 의 새 채팅 기본값을 따름: Copilot 세션이 있고 chat.defaultToCopilotHarness 가 켜져 있으면 Copilot, 아니면 Local",
+            "Copilot 세션 (VS Code 1.140 이상, 없으면 Local)",
+            "Local 세션"
+          ],
+          "default": "auto",
+          "description": "svnwt 가 Copilot Chat 에 요청을 보낼 때(Copilot으로 진행, 이 부분 질문/수정 지시, Copilot에게 리뷰·충돌 해결 요청 등) 새로 여는 채팅 세션의 종류. Agents 창에서는 이 설정과 관계없이 그 창의 새 세션으로 엽니다 (보고 있던 세션의 폴더·세션 종류)."
         },
         "svnwt.memoryWarnMB": {
           "type": "number",
@@ -1035,7 +1101,7 @@
             "리뷰 화면 옆 칸에 엽니다 (좁으면 VS Code 가 한 줄 diff 로 바꿈)"
           ],
           "default": "review",
-          "description": "변경 파일을 눌렀을 때 diff 를 여는 위치. diff 제목줄의 \"새 창으로 분리\" / \"리뷰 화면 탭으로\" 버튼을 누르면 그 방식이 여기에 저장되어 다음에도 같은 방식으로 열립니다."
+          "description": "변경 파일을 눌렀을 때 diff 를 여는 위치. diff 제목줄 … 메뉴의 \"새 창으로 분리\" / \"리뷰 화면 탭으로\" 를 누르면 그 방식이 여기에 저장되어 다음에도 같은 방식으로 열립니다."
         },
         "svnwt.localApply.agentRequests": {
           "type": "string",
@@ -1087,28 +1153,33 @@
     ],
     "keybindings": [
       {
+        "command": "svnwt.showTasks",
+        "key": "ctrl+alt+w",
+        "when": "isSessionsWindow"
+      },
+      {
         "command": "svnwt.renameTask",
         "key": "f2",
         "when": "focusedView == svnwt.tasks && !inputFocus"
       },
       {
         "command": "svnwt.nextChange",
-        "key": "alt+right",
+        "key": "alt+down",
         "when": "(svnwt.diffNav || (isInDiffEditor && (resourceScheme == svnwt-git || resourcePath =~ /svnwt[\\\\/](scopes[\\\\/])?[^\\\\/]+[\\\\/]wt[\\\\/]/i)))"
       },
       {
         "command": "svnwt.prevChange",
-        "key": "alt+left",
+        "key": "alt+up",
         "when": "(svnwt.diffNav || (isInDiffEditor && (resourceScheme == svnwt-git || resourcePath =~ /svnwt[\\\\/](scopes[\\\\/])?[^\\\\/]+[\\\\/]wt[\\\\/]/i)))"
       },
       {
         "command": "svnwt.nextFile",
-        "key": "shift+alt+right",
+        "key": "shift+alt+down",
         "when": "(svnwt.diffNav || (isInDiffEditor && (resourceScheme == svnwt-git || resourcePath =~ /svnwt[\\\\/](scopes[\\\\/])?[^\\\\/]+[\\\\/]wt[\\\\/]/i)))"
       },
       {
         "command": "svnwt.prevFile",
-        "key": "shift+alt+left",
+        "key": "shift+alt+up",
         "when": "(svnwt.diffNav || (isInDiffEditor && (resourceScheme == svnwt-git || resourcePath =~ /svnwt[\\\\/](scopes[\\\\/])?[^\\\\/]+[\\\\/]wt[\\\\/]/i)))"
       },
       {
@@ -1117,28 +1188,38 @@
         "when": "(svnwt.diffNav || (isInDiffEditor && (resourceScheme == svnwt-git || resourcePath =~ /svnwt[\\\\/](scopes[\\\\/])?[^\\\\/]+[\\\\/]wt[\\\\/]/i))) && editorTextFocus && !findWidgetVisible && !suggestWidgetVisible && !editorHasSelection && !editorHasMultipleSelections && !parameterHintsVisible && !renameInputVisible && !inSnippetMode && !inlineChatVisible && !inlineSuggestionVisible && !markersNavigationVisible && !codeActionMenuVisible && !isComposing"
       },
       {
+        "command": "svnwt.diffEdit",
+        "key": "alt+e",
+        "when": "svnwt.diffCanEdit || (isInDiffEditor && resourceScheme == svnwt-git) || (svnwt.changesCanEdit && editorFocus)"
+      },
+      {
+        "command": "svnwt.diffView",
+        "key": "alt+e",
+        "when": "svnwt.diffEditing || (isInDiffEditor && resourceScheme == file && resourcePath =~ /svnwt[\\\\/](scopes[\\\\/])?[^\\\\/]+[\\\\/]wt[\\\\/]/i)"
+      },
+      {
         "command": "svnwt.askAboutSelection",
         "key": "alt+q",
         "when": "svnwt.inTask && editorTextFocus"
       },
       {
         "command": "multiDiffEditor.goToNextChange",
-        "key": "alt+right",
+        "key": "alt+down",
         "when": "svnwt.changesNav && editorFocus"
       },
       {
         "command": "multiDiffEditor.goToPreviousChange",
-        "key": "alt+left",
+        "key": "alt+up",
         "when": "svnwt.changesNav && editorFocus"
       },
       {
         "command": "multiDiffEditor.goToNextChange",
-        "key": "shift+alt+right",
+        "key": "shift+alt+down",
         "when": "svnwt.changesNav && editorFocus"
       },
       {
         "command": "multiDiffEditor.goToPreviousChange",
-        "key": "shift+alt+left",
+        "key": "shift+alt+up",
         "when": "svnwt.changesNav && editorFocus"
       },
       {

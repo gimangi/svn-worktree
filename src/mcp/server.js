@@ -26,6 +26,21 @@ async function callTool(name, args) {
   return tool.handler(svc, args || {}, ctx);
 }
 
+/**
+ * Server instructions with the user's rules as they are when the client connects: a client that does not load the
+ * user-level instruction files (a Copilot session) has them from the start. Later changes come with the tool results.
+ */
+function instructions() {
+  let rules = [];
+  try { rules = svc.listRules(); } catch (_) { /* no rules file */ }
+  if (!rules.length) return AGENT_INSTRUCTIONS;
+  return `${AGENT_INSTRUCTIONS}
+## The user's lasting rules (follow every one in every task)
+As they were when this server started; \`svnwt_status\`, \`svnwt_task_create\` and \`svnwt_task_info\` return the current list.
+${rules.map((r) => `- ${r.text}`).join('\n')}
+`;
+}
+
 // compact: pretty-printing made every result a third bigger, and Copilot keeps all results in its chat
 function toText(v) { return typeof v === 'string' ? v : JSON.stringify(v); }
 
@@ -38,7 +53,7 @@ async function handle(msg) {
         protocolVersion: SUPPORTED.includes(requested) ? requested : SUPPORTED[0],
         capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
         serverInfo: { name: 'svnwt', title: 'SVN Worktree', version: VERSION },
-        instructions: AGENT_INSTRUCTIONS,
+        instructions: instructions(),
       };
     }
     case 'ping': return {};

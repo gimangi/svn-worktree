@@ -19,10 +19,10 @@ handoffs:
 You turn each user request into one svnwt task and finish it like a pull request.
 
 1. \`svnwt_status\` for the path the user talks about (or the workspace). If no scope covers it, ask which SVN folder to register and call \`svnwt_scope_init\`.
-2. New request -> \`svnwt_task_create\` (short title, the request as description). Continuing request -> reuse the active task. Tell the user the task number and worktree.
-3. Work ONLY inside the task \`workPath\`. Explore and edit there. Never touch the SVN working copy. Build, test or review only when the user asks for it.
-4. \`svnwt_task_commit\` after each logical step.
-5. When done: \`svnwt_task_changelist\` (dryRun first).
+2. New request -> \`svnwt_task_create\` (short title, the request as description). Continuing request -> reuse the active task and call \`svnwt_task_info\`. Tell the user the task number and worktree.
+3. Work ONLY inside the task \`workPath\`. Explore and edit there, following every entry of \`rules\` and \`projectInstructions\` from step 1 / 2. Never touch the SVN working copy. Build, test or review only when the user asks for it.
+4. \`svnwt_task_commit\` after each logical step; compare the commit with its \`check\` and fix what breaks a rule.
+5. When done: \`svnwt_task_changelist\` (dryRun first, then with rulesChecked=true after checking the diff against the rules).
 6. Report: what changed and the changelist name. The user commits from the SVN Worktree panel ("커밋 준비").
 
 ${AGENT_INSTRUCTIONS}`;

@@ -3,12 +3,8 @@ const vscode = require('vscode');
 const path = require('path');
 const fs = require('fs');
 
-const STATUS_LABEL = {
-  active: '진행 중',
-  landed: '커밋 대기',
-  committed: '커밋 완료',
-  archived: '보관됨',
-};
+// the state name, description and icon of a task row: shared with the task list quick pick
+const { STATUS_LABEL, stateLabel, scopeWcState, taskRow } = require('./taskRow');
 // longer wording for tooltips / review header
 const STATUS_TEXT = {
   active: '진행 중 (worktree 에서 작업)',
@@ -16,24 +12,8 @@ const STATUS_TEXT = {
   committed: 'SVN 커밋 완료',
   archived: '보관됨 (worktree 삭제, 커밋 기록 보관)',
 };
-const STATUS_ICON = {
-  active: new vscode.ThemeIcon('git-branch', new vscode.ThemeColor('charts.blue')),
-  landed: new vscode.ThemeIcon('checklist', new vscode.ThemeColor('charts.yellow')),
-  committed: new vscode.ThemeIcon('pass-filled', new vscode.ThemeColor('charts.green')),
-  archived: new vscode.ThemeIcon('archive'),
-};
-const LOCAL_ICON = new vscode.ThemeIcon('beaker', new vscode.ThemeColor('charts.orange'));
-const PREPARED_ICON = new vscode.ThemeIcon('repo-push', new vscode.ThemeColor('charts.orange'));
-/**
- * The one name of a task's state, shown the same in the tree, the review header and the review's status box.
- * local: the scope's local apply when it is this task's (service.testState), prepared: its commit is prepared.
- */
-function stateLabel(t, { local = null, prepared = false } = {}) {
-  if (local) return local.ready ? '로컬 반영됨' : (local.building ? '빌드 중…' : '로컬에 반영하는 중…');
-  if (prepared) return '커밋 준비됨';
-  if (t.status === 'active' && t.readyAt) return '리뷰 대기';
-  return STATUS_LABEL[t.status] || t.status;
-}
+/** [codicon, theme color] of a row (taskRow) as a ThemeIcon */
+const themeIcon = ([id, color]) => new vscode.ThemeIcon(id, color ? new vscode.ThemeColor(color) : undefined);
 /** Stored times are UTC ISO strings: shown in the local time of this PC. */
 const localTime = (s) => { const d = s ? new Date(s) : null; return d && !Number.isNaN(d.getTime()) ? d.toLocaleString() : (s || '-'); };
 const FILE_ICON = { A: 'diff-added', M: 'diff-modified', D: 'diff-removed', R: 'diff-renamed', C: 'diff-added' };
@@ -204,51 +184,13 @@ class TaskTree {
           return [{ kind: 'hint', item: it }, ...tail];
         }
         // what is on the scope's working copy now: a task applied for a local test, or a prepared commit (one small file each)
-        let local = null;
-        let commit = null;
-        try { local = this.service.testState(el.scope.id); } catch (_) { /* none */ }
-        try { commit = this.service.commitState(el.scope.id); } catch (_) { /* none */ }
-        const onWc = (local && local.task) || (commit && commit.task) || null;
+        const wc = scopeWcState(this.service, el.scope.id);
         return [...tasks.slice().reverse().map((t) => {
           const it = new vscode.TreeItem(`#${t.no} ${t.title}`, vscode.TreeItemCollapsibleState.Collapsed);
-          const mineLocal = local && local.task === t.id ? local : null;
-          const prepared = !mineLocal && !!commit && commit.task === t.id;
-          const open = t.status === 'active' || t.status === 'landed';
-          const state = mineLocal ? 'local' : prepared ? 'prepared' : t.status;
-          const label = stateLabel(t, { local: mineLocal, prepared });
-          const nFiles = t.landed && t.landed.files ? t.landed.files.length : null;
-          it.description = label + (state === 'landed' && nFiles !== null ? ` · ${nFiles}파일` : '') + (mineLocal && mineLocal.ready && mineLocal.by === 'agent' ? ' · 에이전트 테스트' : '');
-          it.iconPath = mineLocal ? (mineLocal.ready ? LOCAL_ICON : new vscode.ThemeIcon('loading~spin')) : prepared ? PREPARED_ICON : STATUS_ICON[t.status];
-          // context value: task.<state>[.empty][.busy][.leftovers][.waiting][.running] (the menus in package.json match on it)
-          it.contextValue = 'task.' + state;
-          // nothing committed yet: nothing to apply or commit
-          if (state === 'active' && this.service.taskHasNoCommits(el.scope, t)) it.contextValue += '.empty';
-          // another task is on the working copy (applied or its commit prepared): no one-click apply / commit here
-          if (open && !mineLocal && !prepared && onWc && onWc !== t.id) it.contextValue += '.busy';
-          if (t.status === 'active' && t.waitFor && t.waitFor.tasks.length) {
-            const pending = t.waitFor.tasks.filter((w) => { const o = tasks.find((x) => x.id === w.id); return o && o.status === 'landed'; });
-            it.description += pending.length ? ` · #${pending.map((w) => w.no).join(', #')} 커밋 후` : ' · rebase 후 반영';
-          }
-          if (state === 'landed' && tasks.some((o) => o.status === 'active' && o.waitFor && o.waitFor.tasks.some((w) => w.id === t.id))) it.description += ' · 먼저 커밋';
-          const nLeft = t.status === 'committed' && Array.isArray(t.leftovers) ? t.leftovers.length : 0;
-          if (nLeft) {
-            it.description += ` · 남은 변경 ${nLeft}`;
-            it.contextValue += '.leftovers';
-          }
-          const ag = t.agent && t.agent.state;
-          // "진행 중" says nothing next to what the agent is doing
-          const rest = it.description === STATUS_LABEL.active ? '' : ' · ' + it.description;
-          if (ag === 'running') {
-            it.iconPath = new vscode.ThemeIcon('loading~spin');
-            it.description = '에이전트 실행 중' + rest;
-            it.contextValue += '.running';
-          } else if (ag === 'waiting') {
-            it.iconPath = new vscode.ThemeIcon('bell-dot', new vscode.ThemeColor('charts.yellow'));
-            it.description = '명령 승인 대기' + rest;
-            it.contextValue += '.waiting.running';
-          } else if (ag === 'error') {
-            it.description = '에이전트 오류' + rest;
-          }
+          const { state, label, description, icon, contextValue } = taskRow(this.service, el.scope, t, tasks, wc);
+          it.description = description;
+          it.iconPath = themeIcon(icon);
+          it.contextValue = contextValue;
           it.tooltip = new vscode.MarkdownString(`**#${t.no} ${t.title}**\n\n${t.description || ''}\n\n- 상태: ${label}\n- 브랜치: \`${t.branch}\`\n- worktree: \`${t.workPath}\`\n- changelist: \`${t.changelist}\`\n- 생성: ${localTime(t.createdAt)}`);
           it.command = { command: 'svnwt.openReview', title: '리뷰', arguments: [{ kind: 'task', task: t }, { preserveFocus: true }] };
           it.id = 'task:' + t.id + ':' + state;

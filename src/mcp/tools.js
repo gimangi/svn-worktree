@@ -15,6 +15,24 @@ function safeInstructions(svc, scope, files = null) {
   try { return svc.projectInstructions(scope, { files }); } catch (_) { return []; }
 }
 
+const CHECK_TODO = 'Compare the change with every rule in `rules` and every file in `instructions` (their text came with svnwt_status / svnwt_task_create / svnwt_task_info; open a file you have not read in this conversation). When the change breaks one, fix it in the worktree and commit again.';
+
+/**
+ * What a committed change is checked against: every rule, and the instruction files that apply to the files the
+ * task changed (by name). An agent that was sent to an existing task edits and commits without svnwt_status, so
+ * this is where the rules reach it for sure.
+ */
+async function toCheck(svc, ref) {
+  let rules = [];
+  let instructions = [];
+  try {
+    rules = svc.listRules().map((r) => r.text);
+    const info = await svc.taskInfo(ref, { checkSvn: false });
+    instructions = safeInstructions(svc, info.task.scopeId, info.files.map((f) => f.path)).map((x) => ({ file: x.file, appliesTo: x.appliesTo }));
+  } catch (_) { /* never fails the tool */ }
+  return { rules, instructions };
+}
+
 /** `examples` field (good / bad examples from earlier reviews) for a result; {} when there is none. */
 async function examplesField(svc, opts) {
   try {
@@ -151,11 +169,14 @@ const TOOLS = [
   },
   {
     name: 'svnwt_task_info',
-    description: 'Detailed task state: commits, changed files with line stats, uncommitted files, whether the SVN base moved, reviews, and the SVN commit command when landed.',
+    description: 'CALL THIS before you continue work on an existing task (a follow-up request, a request that names a task or its worktree, a new chat): the result starts with the user\'s lasting `rules` and the `projectInstructions` you must follow in the task. Then the task state: commits, changed files with line stats, uncommitted files, whether the SVN base moved, reviews, and the SVN commit command when landed.',
     inputSchema: { type: 'object', required: ['task'], properties: { task: TASK } },
     async handler(svc, a) {
       const info = await svc.taskInfo(a.task);
-      return info.worktree ? Object.assign({}, info, { worktree: Object.assign({}, info.worktree, summarizeDirty(info.worktree.dirty)) }) : info;
+      const out = info.worktree ? Object.assign({}, info, { worktree: Object.assign({}, info.worktree, summarizeDirty(info.worktree.dirty)) }) : info;
+      // nothing is edited in a committed / archived task
+      if (!info.task || info.task.status === 'committed' || info.task.status === 'archived') return out;
+      return { mustFollow: MUST_FOLLOW, rules: svc.listRules().map((r) => r.text), projectInstructions: safeInstructions(svc, info.task.scopeId), ...out };
     },
   },
   {
@@ -166,9 +187,14 @@ const TOOLS = [
   },
   {
     name: 'svnwt_task_commit',
-    description: 'Stage all changes in the task worktree (git add -A) and commit them on the task branch.',
+    description: 'Stage all changes in the task worktree (git add -A) and commit them on the task branch. The result\'s `check` lists the user\'s rules and the project instruction files for the changed files: compare the commit with them and fix what breaks one.',
     inputSchema: { type: 'object', required: ['task', 'message'], properties: { task: TASK, message: str('Commit message (first line = summary).') } },
-    handler: (svc, a) => svc.commitTask(a.task, a.message),
+    async handler(svc, a) {
+      const r = await svc.commitTask(a.task, a.message);
+      if (!r.committed) return r;
+      const c = await toCheck(svc, a.task);
+      return c.rules.length || c.instructions.length ? { ...r, check: { ...c, todo: CHECK_TODO } } : r;
+    },
   },
   {
     name: 'svnwt_task_diff',
@@ -207,20 +233,32 @@ const TOOLS = [
   },
   {
     name: 'svnwt_rule_list',
-    description: 'List the lasting rules the user gave (also returned by svnwt_status). Follow them in every task.',
+    description: 'List the lasting rules the user gave (also returned by svnwt_status / svnwt_task_create / svnwt_task_info). Follow them in every task.',
     inputSchema: { type: 'object', properties: {} },
     handler: (svc) => ({ rules: svc.listRules() }),
   },
   {
     name: 'svnwt_task_changelist',
-    description: 'Finish a task: marks it ready for review (ready=true) and lists the files it changes. The SVN working copy is NOT touched: at commit time the human presses "커밋 준비", which puts only this task on the working copy as changelist "svnwt-<id>". Does NOT commit.',
+    description: 'Finish a task: marks it ready for review (ready=true) and lists the files it changes. Check the task diff against the user\'s rules and the project instructions first and pass rulesChecked=true. The SVN working copy is NOT touched: at commit time the human presses "커밋 준비", which puts only this task on the working copy as changelist "svnwt-<id>". Does NOT commit.',
     inputSchema: {
       type: 'object', required: ['task'], properties: {
         task: TASK, dryRun: bool('Only report what would happen.'), autoCommit: bool('Commit uncommitted worktree changes first.'),
         force: bool('Skip conflicting files instead of stopping.'),
+        rulesChecked: bool('true = you compared the whole task diff with every user rule and every project instruction that applies to the changed files, and fixed what broke one. While the user has rules or the project has instructions, the task is not marked ready without it: the first answer lists what to check.'),
       },
     },
-    handler: (svc, a) => svc.requestChangelist(a.task, { dryRun: !!a.dryRun, autoCommit: !!a.autoCommit, force: !!a.force }),
+    async handler(svc, a) {
+      const c = await toCheck(svc, a.task);
+      const has = c.rules.length || c.instructions.length;
+      if (has && !a.dryRun && !a.rulesChecked) {
+        return {
+          ok: false, ready: false, needs: 'rulesChecked', ...c,
+          message: `NOT marked ready yet. ${CHECK_TODO} Go through the whole task diff (svnwt_task_diff), then call svnwt_task_changelist again with rulesChecked=true.`,
+        };
+      }
+      const r = await svc.requestChangelist(a.task, { dryRun: !!a.dryRun, autoCommit: !!a.autoCommit, force: !!a.force });
+      return has && a.dryRun ? { ...r, beforeReady: { ...c, todo: `${CHECK_TODO} Then call svnwt_task_changelist with rulesChecked=true.` } } : r;
+    },
   },
   {
     name: 'svnwt_task_unland',
@@ -409,7 +447,7 @@ const PROMPTS = [
     name: 'finish_task',
     description: 'Finish an svnwt task and prepare the SVN changelist',
     arguments: [{ name: 'task', description: 'Task id', required: true }],
-    text: (a) => `Finish svnwt task "${a.task}": make sure everything is committed (svnwt_task_commit), sync with the latest SVN base if it moved (svnwt_task_sync), run svnwt_task_changelist with dryRun=true, then without dryRun. Report the changelist name and the svn commit command to the user. Do not run svn commit.`,
+    text: (a) => `Finish svnwt task "${a.task}": make sure everything is committed (svnwt_task_commit), sync with the latest SVN base if it moved (svnwt_task_sync), run svnwt_task_changelist with dryRun=true, check the task diff against the rules and instructions it lists (beforeReady), then run it without dryRun and with rulesChecked=true. Report the changelist name and the svn commit command to the user. Do not run svn commit.`,
   },
 ];
 

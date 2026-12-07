@@ -17,7 +17,7 @@ SVN working copy (D:\svn\proj)            svnwt 저장 위치 (D:\svn\proj.svnwt
 1. **Git for Windows** 설치: <https://git-scm.com/download/win> 또는 `winget install --id Git.Git -e`
 2. **SVN 명령줄 클라이언트** 설치: TortoiseSVN 설치 시 *command line client tools* 선택
    (`winget install --id TortoiseSVN.TortoiseSVN -e --override "/passive ADDLOCAL=ALL"`)
-3. 확장 설치: `code --install-extension svn-worktree-0.5.12.vsix`
+3. 확장 설치: `code --install-extension svn-worktree-0.5.13.vsix`
    (또는 VS Code 확장 보기 → `...` → *VSIX에서 설치*)
 4. VS Code 재시작
 
@@ -42,7 +42,8 @@ Git/SVN이 없으면 확장이 설치 안내를 띄웁니다. 다른 위치에 �
    - SVN 커밋 메시지 편집 (자동 저장)
 4. **로컬에 반영 (빌드까지)** — 로컬 IIS 처럼 SVN working copy 에서 도는 환경에서 확인하려면 리뷰 화면의 *로컬에 반영* 을 누릅니다.
    - 다른 로컬 변경은 잠시 빼 두고 SVN BASE 위에 이 작업만 올린 뒤 scope 의 빌드 명령을 실행합니다 (처음 반영할 때 한 번 묻고, scope 우클릭 *로컬 반영 빌드 명령 설정…* 으로 바꿈. scope 폴더에서 `cmd.exe` 로 실행).
-   - 확인한 뒤 *커밋 준비* 를 누르면 changelist 만 붙입니다. TortoiseSVN 으로 바로 커밋해도 svnwt 가 감지해서 정리합니다. *되돌리기* 하면 빼 둔 변경이 그대로 돌아옵니다. 반영 중에 working copy 에서 고친 작업 파일은 보관본에 복사한 뒤 되돌립니다.
+   - 빼 둘 로컬 변경이 있으면 목록이 먼저 뜹니다. 체크한 파일은 빼 두지 않고 working copy 에 그대로 둡니다 (로컬 사이트용 설정 파일 등). 이 작업이 고치는 파일은 목록에 없고 항상 빼 둡니다. 체크한 파일은 scope 별로 기억해 다음에는 체크된 채로 뜨고, 에이전트의 테스트 요청으로 반영할 때는 묻지 않고 그대로 둡니다.
+   - 확인한 뒤 *커밋 준비* 를 누르면 그대로 두었던 변경도 이때 빼 두고 changelist 만 붙입니다. TortoiseSVN 으로 바로 커밋해도 svnwt 가 감지해서 정리합니다. *되돌리기* 하면 빼 둔 변경이 그대로 돌아옵니다. 반영 중에 working copy 에서 고친 작업 파일은 보관본에 복사한 뒤 되돌립니다.
    - 한 번에 한 작업만 반영됩니다. 상태 표시줄 *#N 로컬 반영됨* 에서 커밋 준비 / 다시 빌드 / 되돌리기.
    - **에이전트 테스트**: 에이전트는 `svnwt_test_request` 로 반영을 요청하고, 요청은 차례로 처리됩니다. 반영 전에 *예 / 아니요 / 항상* 을 묻습니다 (설정 `svnwt.localApply.agentRequests`). 에이전트는 반영·빌드가 끝나면 로컬 사이트를 테스트하고 `svnwt_test_release` 로 돌려줍니다. DB 를 같이 쓰므로 데이터를 바꾸는 테스트는 요청에 표시하고 테스트 데이터만 씁니다.
 5. **커밋 준비 (사람)** — 리뷰 화면의 *커밋 준비* 를 누른 뒤, scope 폴더에서 TortoiseSVN 커밋 창을 열어 OK 를 누릅니다.
@@ -55,13 +56,17 @@ Git/SVN이 없으면 확장이 설치 안내를 띄웁니다. 다른 위치에 �
    - *SVN 남은 변경 정리…* (리뷰 화면, scope 우클릭, 명령 팔레트): scope 폴더에 남은 SVN 변경(되돌려 놓은 다른 로컬 수정, 커밋에서 뺀 파일 등)을 골라 버립니다. worktree 와 git 커밋은 그대로입니다. 버리기 전에 파일을 svnwt 저장 폴더의 `discarded\` 에 복사해 둡니다. 버전 관리 안 되는 파일은 기본으로 선택되지 않고, 커밋 대기 중인 작업 파일은 목록에서 빠집니다.
    - *보관 (worktree 정리)*: worktree 폴더와 브랜치를 지우고 진행 중 목록에서 뺍니다. 커밋 기록(`refs/svnwt/archive/<작업>`)·리뷰·에이전트 대화·테스트 화면은 남아서 scope 아래 *보관된 작업* 에서 커밋별 diff 까지 볼 수 있습니다 (돋보기 버튼으로 제목 검색). 커밋하지 않은 worktree 변경은 커밋해서 같이 보관합니다. 완전히 지우려면 보관된 작업 우클릭 → *보관 기록 삭제*.
 
-**일부만 고치거나 되돌리기** — 리뷰 화면에서 파일을 누르면 리뷰 화면이 있는 탭 그룹에 diff 가 전체 폭으로 열립니다 (양쪽 비교). 제목줄의 *이전/다음 변경 파일* 로 넘겨 보고 *리뷰 화면* 으로 돌아갑니다. *새 창으로 분리* 를 누르면 diff 전용 창에서 보고, 그 방식이 저장되어 다음에도 새 창에 열립니다 (*리뷰 화면 탭으로* 로 되돌림, 설정 `svnwt.diffPlacement`). 오른쪽은 worktree 의 실제 파일이라 바로 고칠 수 있고, 변경 블록 사이의 화살표(*Revert Block*)로 그 부분만 SVN 기준으로 되돌릴 수 있습니다. 특정 부분을 에이전트에게 묻거나 고치게 하려면 그 줄을 선택하고 우클릭 → *이 부분 질문/수정 지시…* (파일·줄 위치, 선택한 코드, 그 부분 diff 가 같이 전달됨). 저장한 변경은 *커밋 준비* 때 함께 올라갑니다 (git 커밋 여부를 물어봄).
+**일부만 고치거나 되돌리기** — 리뷰 화면에서 파일을 누르면 리뷰 화면이 있는 탭 그룹에 diff 가 전체 폭으로 열립니다 (양쪽 비교). 제목줄의 *이전/다음 변경 파일* 로 넘겨 보고 *리뷰 화면* 으로 돌아갑니다. 제목줄 *…* 메뉴의 *새 창으로 분리* 를 누르면 diff 전용 창에서 보고, 그 방식이 저장되어 다음에도 새 창에 열립니다 (*리뷰 화면 탭으로* 로 되돌림, 설정 `svnwt.diffPlacement`). diff 는 보기 전용으로 열리고, `Alt+E` (제목줄 연필 버튼) 로 편집 모드에 들어가면 오른쪽(worktree 의 실제 파일)을 바로 고칠 수 있습니다. 편집 모드에서는 변경 블록 사이의 화살표(*Revert Block*)로 그 부분만 SVN 기준으로 되돌릴 수 있습니다. 특정 부분을 에이전트에게 묻거나 고치게 하려면 그 줄을 선택하고 우클릭 → *이 부분 질문/수정 지시…* (파일·줄 위치, 선택한 코드, 그 부분 diff 가 같이 전달됨). 요청은 새 채팅 세션으로 열리고, Copilot / Local 중 어느 세션으로 열지는 설정 `svnwt.chatSessionType` 으로 정합니다 (기본은 VS Code 의 새 채팅 기본값을 따름). 저장한 변경은 *커밋 준비* 때 함께 올라갑니다 (git 커밋 여부를 물어봄).
 
-**키보드로 리뷰** — 리뷰 화면: `↑` `↓` (또는 `j` `k`) 로 파일·커밋 행 이동, `Enter` 로 열기. diff: `Alt+→` / `Alt+←` 다음·이전 변경 (파일 끝에서 다음 파일로 이어짐), `Alt+Shift+→` / `Alt+Shift+←` 다음·이전 파일, `Esc` 리뷰 화면으로 (보던 행에 그대로), `Alt+Q` 선택한 부분 질문/수정 지시. *모든 변경 사항 보기* 와 커밋별 diff 에서도 `Alt+→` / `Alt+←` 와 `Esc` 가 같습니다. diff 제목줄 버튼에 마우스를 올리면 툴팁에 키가 보입니다. 전체 목록은 리뷰 화면의 *변경된 파일* 옆 *단축키* 링크(마우스를 올리면 요약), 제목줄의 키보드 버튼, 명령 *SVN Worktree: 단축키 보기·바꾸기* 로 열고, 거기서 바로 바꿀 수 있습니다.
+**키보드로 리뷰** — 리뷰 화면: `↑` `↓` (또는 `j` `k`) 로 파일·커밋 행 이동, `Enter` 로 열기. diff: `Alt+↓` / `Alt+↑` 다음·이전 변경 (파일 끝에서 다음 파일로 이어짐), `Alt+Shift+↓` / `Alt+Shift+↑` 다음·이전 파일, `Alt+E` 편집 모드, `Esc` 리뷰 화면으로 (보던 행에 그대로), `Alt+Q` 선택한 부분 질문/수정 지시. *모든 변경 사항 보기* 와 커밋별 diff 에서도 `Alt+↓` / `Alt+↑` 와 `Esc` 가 같습니다. diff 제목줄 버튼에 마우스를 올리면 툴팁에 키가 보입니다. 전체 목록은 리뷰 화면의 *변경된 파일* 옆 *단축키* 링크(마우스를 올리면 요약), 제목줄의 키보드 버튼, 명령 *SVN Worktree: 단축키 보기·바꾸기* 로 열고, 거기서 바로 바꿀 수 있습니다.
 
-**규칙** — 작업 피드백 중 앞으로 항상 지킬 내용("앞으로 주석은 한국어로")은 Copilot 이 `svnwt_rule_add` 로 저장합니다. 피드백이 다른 작업에도 해당할 것 같으면 에이전트가 "규칙에 추가할까요?" 하고 묻고, 그렇다고 할 때만 저장합니다. 사이드바 *규칙* 에 목록과 추가 시각·작업 번호가 보이고, 추가/수정/삭제할 수 있습니다. 규칙은 사용자 지침 파일 `svnwt-rules.instructions.md` 로 모든 Copilot 채팅에 들어갑니다. Copilot 이 읽는 다른 지침 파일(`.github/copilot-instructions.md`, `AGENTS.md` 등)은 *규칙 → 다른 지침 파일* 에 나옵니다.
+**규칙** — 작업 피드백 중 앞으로 항상 지킬 내용("앞으로 주석은 한국어로")은 Copilot 이 `svnwt_rule_add` 로 저장합니다. 피드백이 다른 작업에도 해당할 것 같으면 에이전트가 "규칙에 추가할까요?" 하고 묻고, 그렇다고 할 때만 저장합니다. 사이드바 *규칙* 에 목록과 추가 시각·작업 번호가 보이고, 추가/수정/삭제할 수 있습니다. 규칙은 사용자 지침 파일 `svnwt-rules.instructions.md` 로 Local 채팅에 들어가고, svnwt 도구 결과에도 함께 나갑니다 (`svnwt_status`, `svnwt_task_create`, `svnwt_task_info`). Copilot 세션과 Copilot CLI 는 이 지침 파일을 읽지 않고 Copilot 홈의 `copilot-instructions.md` (`%USERPROFILE%\.copilot`, `COPILOT_HOME` 이 있으면 그 폴더)를 읽으므로, 규칙을 그 파일의 `svnwt:rules` 구간에도 씁니다. 파일에 직접 적어 둔 다른 내용은 건드리지 않고, 규칙이 없거나 `svnwt.rulesInCopilotHome` 을 끄면 그 구간만 지웁니다. 에이전트가 커밋하면 결과에 규칙이 다시 나오고(`check`), 규칙이 있는 동안에는 `svnwt_task_changelist` 가 규칙과 대조했다는 확인(`rulesChecked`) 없이 작업을 리뷰 대기로 넘기지 않습니다. Copilot 이 읽는 다른 지침 파일(`.github/copilot-instructions.md`, `AGENTS.md` 등)은 *규칙 → 다른 지침 파일* 에 나옵니다.
 
 **SVN 이 바뀌면 svnwt 가 묻습니다** — 백그라운드에서 SVN 을 확인합니다 (working copy 는 1분마다와 VS Code 로 돌아올 때 `svn info` 한 번, 서버는 10분마다). TortoiseSVN 으로 update 하면 SVN 기준을 조용히 다시 읽고, 진행 중인 작업이 옛 기준이면 "새 기준으로 rebase 할까요?" 하고 묻습니다. 서버에 남이 커밋한 것이 있으면 svn update 할지 묻습니다. 같은 줄을 고쳐 충돌하면 rebase 하지 않고 알려 줍니다. 설정 `svnwt.svnWatch`, `svnwt.svnServerCheckMinutes`. 바로 확인하려면 명령 *SVN 지금 확인*.
+
+**diff 는 보기 전용, 고칠 때만 편집 모드** — 작업 diff 는 읽기 전용으로 열립니다. 고치려면 `Alt+E` (제목줄의 연필 버튼) 로 편집 모드에 들어갑니다: 같은 탭, 같은 줄에서 오른쪽(worktree 파일)을 고칠 수 있고 탭 제목에 *편집* 이 붙습니다. 다시 `Alt+E` (자물쇠 버튼) 를 누르면 저장하고 보기 전용으로 돌아갑니다. 편집 모드는 `Alt+Shift+↓` / `↑` 로 파일을 넘겨도 유지되고, 리뷰 화면에서 새로 연 diff 는 다시 보기 전용입니다. *모든 변경 사항 보기* 에서는 커서가 있는 파일을 편집 모드의 단일 diff 로 엽니다. 보기 전용인 동안 오른쪽은 디스크의 파일을 그대로 보여 주므로 에이전트가 고치는 내용이 바로 반영되지만, 언어 확장 기능(정의로 이동 등)은 편집 모드에서만 동작합니다.
+
+**VS Code Agents 창** — Agents 창에서도 svnwt 가 켜지고 MCP 서버가 그 창의 세션에 등록됩니다 (VS Code 1.148 에서 확인). 그 창에는 확장의 사이드바 뷰와 상태 표시줄이 없어서 작업 트리 대신 명령 *SVN Worktree: 작업 목록* (`Ctrl+Alt+W`) 으로 작업을 고릅니다. 고르면 리뷰 화면이 열리고, 리뷰 화면·diff·알림은 편집기 창과 같습니다. Copilot 에 보내는 요청은 그 창의 새 세션으로 열립니다 (보고 있던 세션의 폴더·세션 종류). worktree 를 작업 영역에 추가하지는 않습니다.
 
 **작업 이름 변경** — 트리에서 `F2`, 우클릭 *작업 이름 변경…*, 리뷰 화면 제목 옆 ✎. 브랜치와 worktree 폴더 이름은 그대로입니다.
 
@@ -135,7 +140,11 @@ scripts\run-scenario.cmd           # 에이전트 3개 동시 작업 시나리�
 scripts\run-ui-test.cmd            # 격리 VS Code 를 CDP 로 조작하는 UI 테스트 → docs\ui-test\report.html
 test\agent.js                      # 에이전트 루프 (가짜 모델, 실제 SVN 저장소)
 test\svn-watch.js, test\notify.js  # 백그라운드 SVN 확인, 지난 알림의 버튼 (VS Code 없이)
+test\agents-window.js              # Agents 창 구분·새 세션·작업 목록 행 (VS Code 없이)
+test\participant.js                # @svnwt 채팅 참가자·Chat 세션 목록 등록 (VS Code 없이)
 test\ui\restart-restore.js         # 창 다시 로드·확장 다시 시작 뒤 리뷰·diff 탭, 첫 작업 흐름
+test\ui\diff-readonly.js           # 작업 diff 보기 전용·편집 모드, 업그레이드 직후의 diff 탭·단축키
+test\local-apply.js                # 로컬 반영: 빼 두기·그대로 두기·되돌리기, 빌드 찾기 (VS Code 없이)
 test\upgrade.js [ref]               # 이전 버전(git ref)이 만든 데이터를 현재 코드가 이어받는지
 test\ui\upgrade-ext.js old.vsix new.vsix  # 설치본 위에 새 vsix 를 덮어 설치하는 업그레이드
 ```

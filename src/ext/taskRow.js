@@ -1,0 +1,94 @@
+'use strict';
+/**
+ * One task as a row: the same state name, description and icon in the task tree (src/ext/tree.js) and in the task
+ * list quick pick (svnwt.showTasks, the list of the Agents window, which shows no extension views).
+ * No `vscode` here (test/agents-window.js).
+ */
+const STATUS_LABEL = {
+  active: '진행 중',
+  landed: '커밋 대기',
+  committed: '커밋 완료',
+  archived: '보관됨',
+};
+// [codicon, theme color]
+const STATUS_ICON = {
+  active: ['git-branch', 'charts.blue'],
+  landed: ['checklist', 'charts.yellow'],
+  committed: ['pass-filled', 'charts.green'],
+  archived: ['archive'],
+};
+const LOCAL_ICON = ['beaker', 'charts.orange'];
+const PREPARED_ICON = ['repo-push', 'charts.orange'];
+const SPIN_ICON = ['loading~spin'];
+
+/**
+ * The one name of a task's state, shown the same in the tree, the review header and the review's status box.
+ * local: the scope's local apply when it is this task's (service.testState), prepared: its commit is prepared.
+ */
+function stateLabel(t, { local = null, prepared = false } = {}) {
+  if (local) return local.ready ? '로컬 반영됨' : (local.building ? '빌드 중…' : '로컬에 반영하는 중…');
+  if (prepared) return '커밋 준비됨';
+  if (t.status === 'active' && t.readyAt) return '리뷰 대기';
+  return STATUS_LABEL[t.status] || t.status;
+}
+
+/** What is on the scope's working copy now: a task applied for a local test, or a prepared commit (one small file each). */
+function scopeWcState(service, scopeId) {
+  let local = null;
+  let commit = null;
+  try { local = service.testState(scopeId); } catch (_) { /* none */ }
+  try { commit = service.commitState(scopeId); } catch (_) { /* none */ }
+  return { local, commit };
+}
+
+/**
+ * @param {object} scope
+ * @param {object} t the task
+ * @param {object[]} tasks the scope's tasks (who waits for whom)
+ * @param {{local:object|null, commit:object|null}} wc scopeWcState of the scope
+ * @returns {{state:string, label:string, description:string, icon:string[], contextValue:string}}
+ *   contextValue: task.<state>[.empty][.busy][.leftovers][.waiting][.running] (the menus in package.json match on it)
+ */
+function taskRow(service, scope, t, tasks, { local, commit }) {
+  const onWc = (local && local.task) || (commit && commit.task) || null;
+  const mineLocal = local && local.task === t.id ? local : null;
+  const prepared = !mineLocal && !!commit && commit.task === t.id;
+  const open = t.status === 'active' || t.status === 'landed';
+  const state = mineLocal ? 'local' : prepared ? 'prepared' : t.status;
+  const label = stateLabel(t, { local: mineLocal, prepared });
+  const nFiles = t.landed && t.landed.files ? t.landed.files.length : null;
+  let description = label + (state === 'landed' && nFiles !== null ? ` · ${nFiles}파일` : '') + (mineLocal && mineLocal.ready && mineLocal.by === 'agent' ? ' · 에이전트 테스트' : '');
+  let icon = mineLocal ? (mineLocal.ready ? LOCAL_ICON : SPIN_ICON) : prepared ? PREPARED_ICON : (STATUS_ICON[t.status] || ['circle-outline']);
+  let contextValue = 'task.' + state;
+  // nothing committed yet: nothing to apply or commit
+  if (state === 'active' && service.taskHasNoCommits(scope, t)) contextValue += '.empty';
+  // another task is on the working copy (applied or its commit prepared): no one-click apply / commit here
+  if (open && !mineLocal && !prepared && onWc && onWc !== t.id) contextValue += '.busy';
+  if (t.status === 'active' && t.waitFor && t.waitFor.tasks.length) {
+    const pending = t.waitFor.tasks.filter((w) => { const o = tasks.find((x) => x.id === w.id); return o && o.status === 'landed'; });
+    description += pending.length ? ` · #${pending.map((w) => w.no).join(', #')} 커밋 후` : ' · rebase 후 반영';
+  }
+  if (state === 'landed' && tasks.some((o) => o.status === 'active' && o.waitFor && o.waitFor.tasks.some((w) => w.id === t.id))) description += ' · 먼저 커밋';
+  const nLeft = t.status === 'committed' && Array.isArray(t.leftovers) ? t.leftovers.length : 0;
+  if (nLeft) {
+    description += ` · 남은 변경 ${nLeft}`;
+    contextValue += '.leftovers';
+  }
+  const ag = t.agent && t.agent.state;
+  // "진행 중" says nothing next to what the agent is doing
+  const rest = description === STATUS_LABEL.active ? '' : ' · ' + description;
+  if (ag === 'running') {
+    icon = SPIN_ICON;
+    description = '에이전트 실행 중' + rest;
+    contextValue += '.running';
+  } else if (ag === 'waiting') {
+    icon = ['bell-dot', 'charts.yellow'];
+    description = '명령 승인 대기' + rest;
+    contextValue += '.waiting.running';
+  } else if (ag === 'error') {
+    description = '에이전트 오류' + rest;
+  }
+  return { state, label, description, icon, contextValue };
+}
+
+module.exports = { STATUS_LABEL, stateLabel, scopeWcState, taskRow };

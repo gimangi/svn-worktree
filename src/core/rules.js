@@ -59,9 +59,13 @@ function remove(id) {
   return { removed: id, total: left.length };
 }
 
+/** One markdown list item per rule. */
+function lines(rules = list()) {
+  return rules.map((r) => `- ${r.text}${r.why ? ` (이유: ${r.why})` : ''}`);
+}
+
 /** Copilot instructions file content (applies to every chat). */
 function instructionsMarkdown(rules = list()) {
-  const lines = rules.map((r) => `- ${r.text}${r.why ? ` (이유: ${r.why})` : ''}`);
   return [
     '---',
     "applyTo: '**'",
@@ -73,9 +77,9 @@ function instructionsMarkdown(rules = list()) {
     '모든 작업에서 반드시 지킨다 (svnwt 작업 worktree 에서 고칠 때도 마찬가지). 프로젝트의 .github/instructions 규칙과 함께 지킨다.',
     '작업이나 리뷰에 받은 피드백 중 스펙(이 작업이 무엇을 해야 하는지: 기능, 화면, 항목, 문구, 값)이 아닌 것은 모두 — 구현 방향(FK 사용 여부, 트랜잭션, 로직 위치, 라이브러리), 코드 작성, 린팅·포맷, 컨벤션, 테스트, 작업 방식 — 어느 작업에서 나왔든 반영한 뒤 묻지 말고 `svnwt_rule_add` 로 이 목록에 바로 추가하고 사용자에게 알린다. 한 가지씩, "<언제> 는 <어떻게> 한다 (<이유>)" 한 문장으로.',
     '',
-    ...(lines.length ? lines : ['(아직 없음)']),
+    ...(rules.length ? lines(rules) : ['(아직 없음)']),
     '',
   ].join('\n');
 }
 
-module.exports = { file, list, add, update, remove, instructionsMarkdown };
+module.exports = { file, list, add, update, remove, lines, instructionsMarkdown };
