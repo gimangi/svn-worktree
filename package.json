@@ -2,7 +2,7 @@
   "name": "svn-worktree",
   "displayName": "SVN Worktree (svnwt)",
   "description": "SVN working copy에서 작업 단위 git worktree, PR 형태의 리뷰, 작업별 SVN changelist를 제공하고 Copilot에 MCP 도구로 노출합니다.",
-  "version": "0.5.13",
+  "version": "0.5.14",
   "publisher": "svnwt",
   "license": "MIT",
   "engines": {
@@ -309,6 +309,11 @@
       {
         "command": "svnwt.locks",
         "title": "잠금 상태 확인/해제",
+        "category": "SVN Worktree"
+      },
+      {
+        "command": "svnwt.toggleChatSessionType",
+        "title": "채팅 세션 종류 바꾸기 (Copilot ↔ Local)",
         "category": "SVN Worktree"
       },
       {
@@ -1069,7 +1074,7 @@
             "Local 세션"
           ],
           "default": "auto",
-          "description": "svnwt 가 Copilot Chat 에 요청을 보낼 때(Copilot으로 진행, 이 부분 질문/수정 지시, Copilot에게 리뷰·충돌 해결 요청 등) 새로 여는 채팅 세션의 종류. Agents 창에서는 이 설정과 관계없이 그 창의 새 세션으로 엽니다 (보고 있던 세션의 폴더·세션 종류)."
+          "description": "svnwt 가 Copilot Chat 에 요청을 보낼 때(Copilot으로 진행, 이 부분 질문/수정 지시, Copilot에게 리뷰·충돌 해결 요청 등) 새로 여는 채팅 세션의 종류. 상태 표시줄의 svnwt: Copilot / svnwt: Local 을 누르면 바뀝니다. Agents 창에서는 이 설정과 관계없이 그 창의 새 세션으로 엽니다 (보고 있던 세션의 폴더·세션 종류)."
         },
         "svnwt.memoryWarnMB": {
           "type": "number",

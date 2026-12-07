@@ -53,6 +53,26 @@ async function scenarios(d, ctx) {
     const truncated = await d.eval(`[...document.querySelectorAll('.monaco-list-row .label-description')].some((e) => e.scrollWidth > e.clientWidth + 1)`);
     return { note: `행: ${rows.map((r) => r.replace(/, has actions/, '')).join(' / ')}${truncated ? ' (설명 잘림 있음)' : ''}` };
   });
+  await step({ scenario: S1, action: '상태 표시줄 "svnwt: Copilot" 클릭 → 다시 클릭', expect: '채팅 요청을 열 세션 종류가 Local 로, 다시 Copilot 으로 바뀌고 설정에 저장됨' }, async () => {
+    const userSettings = path.join(path.dirname(ctx.demo), 'ud', 'User', 'settings.json');
+    const saved = () => { try { return JSON.parse(require('fs').readFileSync(userSettings, 'utf8'))['svnwt.chatSessionType']; } catch (_) { return undefined; } };
+    const item = (name) => `[...document.querySelectorAll('.statusbar-item')].some((e) => (e.getAttribute('aria-label') || e.textContent || '').includes('svnwt: ${name}'))`;
+    await d.waitFor(item('Copilot'), 20000, 'svnwt: Copilot in the status bar');
+    await d.click('.statusbar-item', 'svnwt: Copilot');
+    await d.waitFor(item('Local'), 5000, 'svnwt: Local after a click');
+    for (let i = 0; i < 20 && saved() !== 'local'; i++) await sleep(250);
+    assert(saved() === 'local', `setting after the first click: ${saved()}`);
+    await d.click('.statusbar-item', 'svnwt: Local');
+    await d.waitFor(item('Copilot'), 5000, 'svnwt: Copilot after the second click');
+    for (let i = 0; i < 20 && saved() !== 'copilot'; i++) await sleep(250);
+    assert(saved() === 'copilot', `setting after the second click: ${saved()}`);
+    // back to the default (auto) for the steps that follow
+    const cfg = JSON.parse(require('fs').readFileSync(userSettings, 'utf8'));
+    delete cfg['svnwt.chatSessionType'];
+    require('fs').writeFileSync(userSettings, JSON.stringify(cfg, null, 2));
+    await sleep(800);
+    return { note: 'Copilot → Local → Copilot' };
+  });
 
   // ---------------------------------------------------------------- 2
   const S2 = '2. 리뷰 화면 (Pull Request 보기)';

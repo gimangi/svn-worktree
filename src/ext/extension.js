@@ -101,6 +101,7 @@ function syncWelcome() {
   if (none === noScope) return;
   noScope = none;
   vscode.commands.executeCommand('setContext', 'svnwt.noScope', none);
+  syncChatTypeItem();
 }
 
 async function withProgress(title, fn) {
@@ -1943,6 +1944,62 @@ async function chatSessionTarget() {
   return vscode.workspace.getConfiguration('chat').get('defaultToCopilotHarness') === false ? 'local' : 'copilot';
 }
 
+/**
+ * Status bar item: the session type svnwt opens for chat requests, a click switches Copilot <-> Local (writes
+ * svnwt.chatSessionType where it is set, else in user settings). Shown only where there is a choice: an editor window
+ * with the Copilot session type and at least one scope. The Copilot command may come a little after activation.
+ */
+let chatTypeItem = null;
+let hasCopilotSessions = false;
+function syncChatTypeItem() {
+  if (!chatTypeItem) return;
+  let any = false;
+  try { any = service.listScopes().length > 0; } catch (_) { /* unreadable */ }
+  if (!any || !hasCopilotSessions) { chatTypeItem.hide(); return; }
+  chatSessionTarget().then((target) => {
+    const auto = (vscode.workspace.getConfiguration('svnwt').get('chatSessionType') || 'auto') === 'auto';
+    const name = target === 'copilot' ? 'Copilot' : 'Local';
+    chatTypeItem.text = `$(comment-discussion) svnwt: ${name}`;
+    chatTypeItem.tooltip = `svnwt 가 채팅에 보내는 요청(Copilot으로 진행, 질문/수정 지시, 리뷰·충돌 해결 요청)을 새 ${name} 세션으로 엽니다${auto ? ' (VS Code 의 새 채팅 기본값)' : ''}.\n클릭: ${name === 'Copilot' ? 'Local' : 'Copilot'} 으로 바꾸기`;
+    chatTypeItem.show();
+  }, () => chatTypeItem.hide());
+}
+
+function chatTypeStatus(ctx) {
+  const look = async () => {
+    try { hasCopilotSessions = (await vscode.commands.getCommands(true)).includes(COPILOT_SESSION_CMD); } catch (_) { /* keep */ }
+    syncChatTypeItem();
+  };
+  ctx.subscriptions.push(vscode.commands.registerCommand('svnwt.toggleChatSessionType', async () => {
+    if (agentsWindow.isAgentsWindow(vscode)) {
+      vscode.window.showInformationMessage('Agents 창에서는 svnwt 요청이 이 창의 새 세션으로 열립니다 (설정과 관계없음).');
+      return;
+    }
+    if (!hasCopilotSessions) await look();
+    if (!hasCopilotSessions) {
+      vscode.window.showInformationMessage('이 VS Code 에는 Copilot 세션이 없어 svnwt 요청은 Local 세션으로 열립니다.');
+      return;
+    }
+    const next = (await chatSessionTarget()) === 'copilot' ? 'local' : 'copilot';
+    const cfg = vscode.workspace.getConfiguration('svnwt');
+    const i = cfg.inspect('chatSessionType') || {};
+    const where = i.workspaceFolderValue !== undefined ? vscode.ConfigurationTarget.WorkspaceFolder
+      : i.workspaceValue !== undefined ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+    await cfg.update('chatSessionType', next, where);
+    syncChatTypeItem();
+    vscode.window.setStatusBarMessage(`svnwt 요청을 이제 새 ${next === 'copilot' ? 'Copilot' : 'Local'} 세션으로 엽니다.`, 4000);
+  }));
+  if (agentsWindow.isAgentsWindow(vscode)) return; // the Agents window opens its own session type
+  chatTypeItem = vscode.window.createStatusBarItem('svnwt.chatSessionType', vscode.StatusBarAlignment.Left, 49);
+  chatTypeItem.name = 'SVN Worktree 채팅 세션 종류';
+  chatTypeItem.command = 'svnwt.toggleChatSessionType';
+  ctx.subscriptions.push(chatTypeItem);
+  look().then(() => { if (!hasCopilotSessions) { const t = setTimeout(look, 15000); ctx.subscriptions.push({ dispose: () => clearTimeout(t) }); } });
+  ctx.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
+    if (e.affectsConfiguration('svnwt.chatSessionType') || e.affectsConfiguration('chat.defaultToCopilotHarness')) syncChatTypeItem();
+  }));
+}
+
 /** Start a new chat request in the session type the user works with; the clipboard when there is no chat. */
 async function openChat(query) {
   try {
@@ -2343,6 +2400,7 @@ async function activate(ctx) {
   memoryGuard = createMemoryGuard({ vscode, log });
   if (!process.env.SVNWT_NO_MEMORY_GUARD) memoryGuard.start(ctx);
   statusBar(ctx);
+  chatTypeStatus(ctx);
 
   checkEnvironment(false).then(async () => {
     // a split commit interrupted by a crash: put the set-aside changes back
