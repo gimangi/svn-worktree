@@ -18,8 +18,10 @@ const ver = pkg.version;
 const name = `svnwt-${ver}`;
 
 // 1) fresh VSIX
-const r = spawnSync(process.execPath, [path.join(__dirname, 'build-vsix.js')], { env: process.env, encoding: 'utf8' });
+// --public is passed on: the VSIX then has no svnwt.config.json (update URL)
+const r = spawnSync(process.execPath, [path.join(__dirname, 'build-vsix.js'), ...process.argv.slice(2)], { env: process.env, encoding: 'utf8' });
 if (r.status !== 0) throw new Error(r.stderr || r.stdout);
+process.stdout.write(r.stdout);
 const vsix = path.join(root, 'dist', `${pkg.name}-${ver}.vsix`);
 
 function walk(rel, out, skip = () => false) {

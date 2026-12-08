@@ -2,3 +2,4 @@ dist/
 docs/ui-test/
 node_modules/
 *.log
+svnwt.config.json

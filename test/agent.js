@@ -127,6 +127,12 @@ async function main() {
   assert.strictEqual(s.resolveTask(task.id).task.agent.state, 'idle');
   ok(`session recorded (${sess.length} entries), streamed text/progress, state idle`);
 
+  // what the review's status box shows of the run: its last step and its answer
+  const act = s.agentActivity(task.id);
+  assert.strictEqual(act.answer.text, '완료: main.cpp 와 msg.txt 를 수정했습니다.');
+  assert.strictEqual(act.step, '완료: main.cpp 와 msg.txt 를 수정했습니다.');
+  ok('agentActivity: the answer of the last run');
+
   // second run continues the conversation (history includes the previous request/answer)
   const model2 = scriptedModel([{ text: '이어서 확인했습니다.' }]);
   let firstMessages = null;
@@ -145,6 +151,14 @@ async function main() {
   await p1;
   assert(!runner.isRunning(task.id));
   ok('one run per task at a time');
+  // a new request: the earlier answer is not this run's answer; a tool step shows as its label while it runs
+  s.appendSession(task.id, [{ role: 'user', text: '다음 요청' }]);
+  assert.deepStrictEqual(s.agentActivity(task.id), { step: null, answer: null, note: null });
+  s.appendSession(task.id, [{ role: 'assistant', text: '살펴보겠습니다.\n\n자세히' }, { role: 'tool', name: 'read_file', label: '읽기 main.cpp' }]);
+  const act2 = s.agentActivity(task.id);
+  assert.strictEqual(act2.step, '읽기 main.cpp');
+  assert.strictEqual(act2.answer.text, '살펴보겠습니다.\n\n자세히');
+  ok('agentActivity: only what followed the last request, the step in progress');
 
   // feedback: every point saved at once as a rule (no asking, whichever task), duplicates skipped
   const runner2 = new AgentRunner(vs, s, { gitExe: t.git.path, approveCommand: async () => true });

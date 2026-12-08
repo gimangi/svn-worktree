@@ -73,8 +73,8 @@ function createMemoryGuard({ vscode, log, mainPid = process.ppid, query = queryC
     log(`메모리: VS Code 창 프로세스 ${s.top.pid} ${s.max}MB (경고 기준 ${warnMB()}MB)`);
     try {
       const a = await vscode.window.showWarningMessage(
-        `VS Code 창${big > 1 ? ' 중 하나' : ''}의 메모리가 ${gb}GB 입니다. 약 ${(LIMIT_MB / 1024).toFixed(0)}GB 가 되면 창이 강제로 종료됩니다 (code -536870904). 지금 창을 다시 로드하면 메모리가 비워집니다.`,
-        { detail: `프로세스 ${s.top.pid}. 저장하지 않은 파일은 다시 로드해도 남습니다. Copilot 채팅이 진행 중이면 끝난 뒤에 하세요.${big > 1 ? ' 창이 여러 개면 도움말 > 프로세스 탐색기에서 어느 창인지 확인하세요.' : ''} 기록: ${file}` },
+        `VS Code 창${big > 1 ? ' 중 하나' : ''}의 메모리가 ${gb}GB입니다. 약 ${(LIMIT_MB / 1024).toFixed(0)}GB가 되면 VS Code가 창을 강제 종료합니다.`,
+        { detail: `프로세스 ${s.top.pid}. 저장하지 않은 편집은 다시 로드해도 남습니다. Copilot 채팅 중이면 끝난 뒤에 하세요.${big > 1 ? ' 어느 창인지는 프로세스 탐색기에서 확인하세요.' : ''} 기록: ${file}` },
         '창 다시 로드', '프로세스 탐색기', '나중에');
       if (a === '창 다시 로드') await vscode.commands.executeCommand('workbench.action.reloadWindow');
       else if (a === '프로세스 탐색기') await vscode.commands.executeCommand('workbench.action.openProcessExplorer');
@@ -103,13 +103,13 @@ function createMemoryGuard({ vscode, log, mainPid = process.ppid, query = queryC
     },
     /** For the command: sample now and show the numbers. */
     async show() {
-      if (process.platform !== 'win32') { vscode.window.showInformationMessage('메모리 확인은 Windows 에서만 됩니다.'); return; }
+      if (process.platform !== 'win32') { vscode.window.showInformationMessage('메모리 확인은 Windows에서만 됩니다.'); return; }
       const s = await sample();
       last = s;
       write(s);
       logged = { at: s.at, max: s.max };
       const a = await vscode.window.showInformationMessage(
-        `VS Code 창(renderer) 메모리: ${s.renderers.map((p) => `${p.mb.toLocaleString()}MB`).join(', ')} · 확장 호스트 등 ${s.node.toLocaleString()}MB. 창 하나가 약 ${LIMIT_MB / 1024}GB 가 되면 강제 종료됩니다${warnMB() ? ` (svnwt 는 ${warnMB().toLocaleString()}MB 에서 알림)` : ''}.`,
+        `VS Code 창(renderer) 메모리: ${s.renderers.map((p) => `${p.mb.toLocaleString()}MB`).join(', ')} · 확장 호스트 등 ${s.node.toLocaleString()}MB. 창 하나가 약 ${LIMIT_MB / 1024}GB가 되면 VS Code가 강제 종료합니다${warnMB() ? ` (${warnMB().toLocaleString()}MB부터 알림)` : ''}.`,
         { detail: `기록: ${file}` }, '프로세스 탐색기', '기록 폴더 열기');
       if (a === '프로세스 탐색기') vscode.commands.executeCommand('workbench.action.openProcessExplorer');
       else if (a === '기록 폴더 열기') vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(file));

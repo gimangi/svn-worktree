@@ -19,7 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const store = require('../core/store');
 
-function createSvnWatch({ vscode, service, refreshAll, log }) {
+function createSvnWatch({ vscode, service, refreshAll, log, onCommitted }) {
   const cfg = () => vscode.workspace.getConfiguration('svnwt');
   const enabled = () => cfg().get('svnWatch', true) !== false;
   const serverMinutes = () => Math.max(0, Number(cfg().get('svnServerCheckMinutes', 10)) || 0);
@@ -74,12 +74,12 @@ function createSvnWatch({ vscode, service, refreshAll, log }) {
   async function askConflict(conflicted) {
     const c = conflicted[0];
     const a = await vscode.window.showWarningMessage(
-      `${conflicted.map((t) => `#${t.no} "${t.title}"`).join(', ')}: SVN 에 새로 들어온 내용과 같은 줄을 고쳐서 rebase 하지 않았습니다 (작업은 그대로). 충돌 파일: ${[...new Set(conflicted.flatMap((t) => t.files))].slice(0, 5).join(', ')}`,
+      `${conflicted.map((t) => `#${t.no} "${t.title}"`).join(', ')}: SVN 변경과 충돌해 rebase하지 않았습니다. 충돌 파일: ${[...new Set(conflicted.flatMap((t) => t.files))].slice(0, 5).join(', ')}`,
       conflicted.length === 1 ? '에이전트에게 맡기기' : `#${c.no} 에이전트에게 맡기기`, '직접 해결하기', '리뷰 열기');
     if (!a) return;
     if (a === '리뷰 열기') { vscode.commands.executeCommand('svnwt.openReview', c.id); return; }
     // answered later, from the notification center: the task may be committed or archived by now
-    if (!stillActive(c.id)) { quiet(`#${c.no} 은(는) 이제 진행 중인 작업이 아니라 rebase 하지 않았습니다`); return; }
+    if (!stillActive(c.id)) { quiet(`#${c.no} 진행 중인 작업이 아니라 rebase하지 않았습니다`); return; }
     if (a === '직접 해결하기') vscode.commands.executeCommand('svnwt.syncTask', c.id);
     else vscode.commands.executeCommand('svnwt.resolveRebaseWithAgent', c.id);
   }
@@ -99,11 +99,11 @@ function createSvnWatch({ vscode, service, refreshAll, log }) {
     const names = (l) => l.slice(0, 4).map((t) => `#${t.no} "${t.title}"`).join(', ') + (l.length > 4 ? ` 외 ${l.length - 4}개` : '');
     const moved = fromRev && fromRev !== base.revision ? `r${fromRev} → r${base.revision}` : `r${base.revision}`;
     if (!ready.length) {
-      quiet(`SVN 기준 ${moved}: ${names(later)} 는 나중에 rebase (${later[0].blocked})`);
+      quiet(`SVN 기준 ${moved}: ${names(later)} 나중에 rebase (${later[0].blocked})`);
       return null;
     }
-    return `${scope.name || scope.id}: SVN 이 ${moved} 로 갱신됐습니다. 진행 중인 작업 ${names(ready)} 를 새 기준으로 rebase 할까요?` +
-      (later.length ? ` (${names(later)} 는 ${later.map((t) => t.blocked).filter((x, i, s) => s.indexOf(x) === i).join('/')}이라 제외)` : '');
+    return `${scope.name || scope.id}: SVN 기준 ${moved}. ${names(ready)} 작업을 새 기준으로 rebase할까요?` +
+      (later.length ? ` 제외: ${names(later)} (${later.map((t) => t.blocked).filter((x, i, s) => s.indexOf(x) === i).join('/')})` : '');
   }
 
   /** Ask; on a yes rebase the tasks that are behind at that moment (the answer may come much later). */
@@ -112,7 +112,7 @@ function createSvnWatch({ vscode, service, refreshAll, log }) {
     if (a !== 'rebase') return false;
     return serial(async () => {
       const now = (await service.tasksBehind(scope.id)).filter((t) => !t.blocked);
-      if (!now.length) { quiet('$(check) rebase 할 작업이 없습니다 (이미 새 기준이거나 지금은 rebase 할 수 없는 상태)'); return false; }
+      if (!now.length) { quiet('$(check) rebase할 작업이 없습니다'); return false; }
       await rebaseTasks(scope, now);
       return true;
     });
@@ -137,8 +137,9 @@ function createSvnWatch({ vscode, service, refreshAll, log }) {
       const r = await service.checkSvnState(t.id);
       for (const c of r.changed) {
         refreshAll();
-        if (c.to === 'committed') {
-          vscode.window.showInformationMessage(`#${c.no} "${c.title}" 이 SVN 에 커밋된 것을 확인했습니다.`, '리뷰 열기')
+        if (c.to === 'committed' && onCommitted) onCommitted(c); // "커밋 완료. 보관할까요?" (or archived at once)
+        else if (c.to === 'committed') {
+          vscode.window.showInformationMessage(`#${c.no} "${c.title}" SVN 커밋을 확인했습니다.`, '리뷰 열기')
             .then((a) => { if (a) vscode.commands.executeCommand('svnwt.openReview', c.id); });
         }
       }
@@ -179,7 +180,7 @@ function createSvnWatch({ vscode, service, refreshAll, log }) {
     const newest = pending[pending.length - 1].revision;
     const who = [...new Set(pending.map((p) => p.author).filter(Boolean))];
     const a = await vscode.window.showInformationMessage(
-      `${scope.name || scope.id}: SVN 서버에 새 커밋 ${pending.length}개가 있습니다 (r${first}${newest !== first ? `–r${newest}` : ''}${who.length ? ` · ${who.slice(0, 3).join(', ')}${who.length > 3 ? ' 외' : ''}` : ''}). 이 폴더를 svn update 할까요?`,
+      `${scope.name || scope.id}: SVN 서버에 새 커밋 ${pending.length}개가 있습니다 (r${first}${newest !== first ? `~r${newest}` : ''}${who.length ? ` · ${who.slice(0, 3).join(', ')}${who.length > 3 ? ' 외' : ''}` : ''}). svn update할까요?`,
       { detail: pending.slice(-5).map((p) => `r${p.revision} ${p.author}: ${p.msg.split('\n')[0]}`).join('\n') },
       'svn update', '나중에');
     if (a === 'svn update') return serial(() => runUpdate(scope.id));
@@ -191,7 +192,7 @@ function createSvnWatch({ vscode, service, refreshAll, log }) {
   /** svn update of the scope folder (the answer may come long after the question: the state is read now). */
   async function runUpdate(scopeId) {
     const scope = service.resolveScope(scopeId);
-    if (scopeBusy(scope)) { vscode.window.showWarningMessage('커밋 준비 중이거나 다른 svnwt 작업이 진행 중이라 지금은 update 할 수 없습니다. 끝난 뒤 다시 물어봅니다.'); askedServer.delete(scope.id); return false; }
+    if (scopeBusy(scope)) { vscode.window.showWarningMessage('커밋 준비 중이거나 다른 svnwt 작업 중이라 svn update할 수 없습니다. 끝나면 다시 묻습니다.'); askedServer.delete(scope.id); return false; }
     const from = scope.revision;
     const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 90);
     item.text = `$(sync~spin) svn update ${scope.name || scope.id}…`;
@@ -202,7 +203,7 @@ function createSvnWatch({ vscode, service, refreshAll, log }) {
     log(res.svnUpdate || '');
     refreshAll();
     const conflicts = String(res.svnUpdate || '').split(/\r?\n/).filter((l) => /^\s*C\s/.test(l) || /^C/.test(l));
-    if (conflicts.length) vscode.window.showWarningMessage(`svn update: 로컬 변경과 충돌 ${conflicts.length}개. TortoiseSVN 에서 해결하세요.`, { detail: conflicts.slice(0, 10).join('\n') });
+    if (conflicts.length) vscode.window.showWarningMessage(`svn update: 로컬 변경과 충돌 ${conflicts.length}개. TortoiseSVN에서 해결하세요.`, { detail: conflicts.slice(0, 10).join('\n') });
     else quiet(`$(check) svn update: r${res.revision}`);
     const message = await rebaseQuestion(service.resolveScope(scope.id), from, { always: true });
     if (message) detached(askRebase(scope, message));
@@ -232,7 +233,7 @@ function createSvnWatch({ vscode, service, refreshAll, log }) {
         }
       } finally { if (!verbose) roundQueued = false; }
       if (verbose && !found) {
-        quiet(skipped.length ? `SVN: ${skipped.join(', ')} 은(는) 커밋 준비·로컬 반영 중이라 확인하지 않았습니다` : '$(check) SVN: 새 커밋 없음, 모든 작업이 최신 기준');
+        quiet(skipped.length ? `SVN 확인 건너뜀: ${skipped.join(', ')} (커밋 준비·로컬 반영 중)` : '$(check) SVN: 새 커밋 없음, 모든 작업이 최신 기준');
       }
     });
   }

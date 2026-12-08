@@ -25,15 +25,15 @@ async function main() {
     ['[커밋 준비 #6] 보관본 저장 50/200 (+3.0s)', '다른 로컬 변경을 보관하는 중 (50/200)'],
     ['[로컬 반영 #6] working copy 전체 diff 저장 (추가 보관본) (+1.2s)', '다른 로컬 변경을 보관하는 중'],
     ['[로컬 반영 #6] 다른 변경 7개 revert, changelist 해제 (+1.6s)', '다른 로컬 변경을 빼 두는 중'],
-    ['[로컬 반영 #6] 이 작업 변경 (커밋 ddf48475) 을 working copy 에 반영 (+2.0s)', '이 작업을 working copy 에 올리는 중'],
-    ['[로컬 반영 #6] 완료: 이 작업 파일 1개만 working copy 에 있음 (빼 둔 변경 8개) (+4.5s)', 'working copy 에 올림'],
+    ['[로컬 반영 #6] 이 작업 변경 (커밋 ddf48475) 을 working copy 에 반영 (+2.0s)', 'working copy에 반영하는 중'],
+    ['[로컬 반영 #6] 완료: 이 작업 파일 1개만 working copy 에 있음 (빼 둔 변경 8개) (+4.5s)', 'working copy 반영 완료'],
     ['[로컬 반영 #6] 반영 불가 (app/a.cpp, app/b.cpp): 원래 상태로 되돌리는 중 (+2.2s)', '원래 상태로 되돌리는 중'],
     ['[커밋 준비 #6] 실패: svn: E155004: Working copy locked. 원래 상태로 되돌리는 중 (+2.2s)', '원래 상태로 되돌리는 중'],
     ['[커밋 정리 #6] 시작 (커밋 판정, 남은 변경 정리, 빼 두었던 변경 복구)', '준비 중'],
     ['[커밋 정리 #6] 커밋 여부 확인 (+0.1s)', 'SVN 커밋 여부를 확인하는 중'],
-    ['[커밋 정리 #6] 빼 두었던 변경 7개 복구 (+0.8s)', '빼 두었던 변경을 되돌려 놓는 중'],
+    ['[커밋 정리 #6] 빼 두었던 변경 7개 복구 (+0.8s)', '빼 둔 변경을 되돌리는 중'],
     ['[커밋 정리 #6] 완료: 커밋됨, 복구 7개, 보관본에 남김 1개', '마무리 중'],
-    ['[커밋 준비 갱신 #6] 새 커밋까지 working copy 에 반영 (+1.0s)', '이 작업을 working copy 에 올리는 중'],
+    ['[커밋 준비 갱신 #6] 새 커밋까지 working copy 에 반영 (+1.0s)', 'working copy에 반영하는 중'],
     ['[로컬 빌드] 빌드 방법을 찾음: "C:\\Program Files\\Microsoft Visual Studio\\MSBuild.exe" Web.sln', '빌드 준비 중'],
     ['빌드 중', '빌드 중'],
     ['[로컬 빌드] 실패 (exit 1) 12.3s — 로그 C:\\Users\\me\\wc.svnwt\\demo\\builds\\x.log', '빌드 실패'],
@@ -80,17 +80,17 @@ async function main() {
   assert(/로컬에 반영돼 있지 않습니다/.test(st.applied(t)));
   marker = { task: '6-a', kind: 'test' };
   assert.strictEqual(st.applied(t), null);
-  assert(/커밋 준비된 상태가 아닙니다/.test(st.prepared(t)));
+  assert(/커밋 준비 상태가 아닙니다/.test(st.prepared(t)));
   marker = { task: '7-b', kind: 'stash' }; // another task is prepared now
-  assert(/커밋 준비된 상태가 아닙니다/.test(st.prepared(t)));
+  assert(/커밋 준비 상태가 아닙니다/.test(st.prepared(t)));
   marker = null;
   t.status = 'committed';
   assert.strictEqual(st.committed(t), null);
-  assert(/이미 SVN 에 커밋했습니다/.test(st.prepared(t)));
-  assert(/이미 SVN 에 커밋했습니다/.test(st.open(t)));
+  assert(/이미 SVN에 커밋한 작업입니다/.test(st.prepared(t)));
+  assert(/이미 SVN에 커밋한 작업입니다/.test(st.open(t)));
   t.status = 'archived';
-  assert(/이미 보관했습니다/.test(st.committed(t)));
-  assert(/이미 보관했습니다/.test(st.open(t)));
+  assert(/이미 보관한 작업입니다/.test(st.committed(t)));
+  assert(/이미 보관한 작업입니다/.test(st.open(t)));
   t.status = 'active'; // 커밋 완료 취소
   assert(/다시 진행 중/.test(st.committed(t)));
   assert(/작업이 없습니다/.test(st.open({ id: 'gone', no: 9 })));

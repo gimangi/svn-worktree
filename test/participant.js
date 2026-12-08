@@ -79,7 +79,7 @@ async function main() {
   ok('확장 컨텍스트에 속성을 추가하지 않고 등록: 아이콘, 후속 제안, 해제 등록까지 됨');
 
   assert.deepStrictEqual(reg.participant.followupProvider.provideFollowups({}), []);
-  assert.deepStrictEqual(reg.participant.followupProvider.provideFollowups({ metadata: { svnwtTask: '3-t' } }).map((f) => f.label), ['계속', '마무리 (커밋 → changelist)']);
+  assert.deepStrictEqual(reg.participant.followupProvider.provideFollowups({ metadata: { svnwtTask: '3-t' } }).map((f) => f.label), ['계속', '커밋하고 마무리']);
   ok('후속 제안은 작업이 걸린 응답에만');
 
   // ---- a request bound to one task (chat sessions)
@@ -88,7 +88,7 @@ async function main() {
   const res = await reg.handlerFor('3-t')({ prompt: '이어서', command: undefined }, { history: [{}] }, stream, {});
   assert.deepStrictEqual(calls, [['resolve', '3-t']]);
   assert.deepStrictEqual(res, { metadata: { svnwtTask: '3-t' } });
-  assert.ok(said.join('').includes('작업 #3 에이전트가 이미 실행 중'));
+  assert.ok(said.join('').includes('#3 에이전트가 이미 실행 중'));
   ok('handlerFor(작업) 은 그 작업으로 요청을 넘김');
 
   // ---- the chat session list gets the participant and the handler
@@ -114,6 +114,17 @@ async function main() {
   assert.strictEqual(m.registerChatSessions(extensionContext(), { service, log: (x) => logs2.push(x), participant: null, handlerFor: null }), false);
   assert.strictEqual(logs2.length, 1);
   ok('제안 API 가 없으면 세션 목록은 등록하지 않고 로그만');
+
+  // ---- task title from the request
+  const { titleFrom } = m;
+  assert.strictEqual(titleFrom('README 에 에이전트가 수정했다는 설명을 추가해줘'), 'README 에 에이전트가 수정했다는 설명을 추가');
+  assert.strictEqual(titleFrom('\n  로그인 오류 수정 부탁드립니다.\n자세한 내용…'), '로그인 오류 수정');
+  assert.strictEqual(titleFrom('Fix the login redirect'), 'Fix the login redirect');
+  assert.strictEqual(titleFrom('해줘'), '해줘'); // nothing left without the ending: kept as it is
+  assert.strictEqual(titleFrom(''), '새 작업');
+  const long = titleFrom('주문 목록 화면에서 날짜 필터를 바꾸면 페이지 번호가 초기화되지 않는 문제를 고쳐주세요');
+  assert.ok(long.length === 36 && long.endsWith('…'), long);
+  ok('작업 제목: 요청 첫 줄에서 "~해줘" 같은 어미를 떼고 36자까지');
 
   console.log(`\nparticipant: ${step} checks passed`);
 }

@@ -35,7 +35,7 @@ function createTaskStates(service) {
       const cur = task(t.id);
       if (!cur) return `${name(t)} 작업이 없습니다.`;
       if (service.pendingCommits().some((m) => m.task === t.id && m.kind !== 'test')) return null;
-      return cur.status === 'committed' || cur.status === 'archived' ? `${name(t)} 은(는) 이미 SVN 에 커밋했습니다.` : `${name(t)} 은(는) 지금 커밋 준비된 상태가 아닙니다.`;
+      return cur.status === 'committed' || cur.status === 'archived' ? `${name(t)}: 이미 SVN에 커밋한 작업입니다.` : `${name(t)}: 커밋 준비 상태가 아닙니다.`;
     },
     /** 로컬 반영됨 */
     applied(t) {
@@ -43,21 +43,21 @@ function createTaskStates(service) {
       if (!cur) return `${name(t)} 작업이 없습니다.`;
       let st = null;
       try { st = service.testState(cur.scopeId); } catch (_) { /* scope gone */ }
-      return st && st.task === t.id ? null : `${name(t)} 은(는) 지금 로컬에 반영돼 있지 않습니다.`;
+      return st && st.task === t.id ? null : `${name(t)}: 로컬에 반영돼 있지 않습니다.`;
     },
     /** 커밋 완료, not archived yet */
     committed(t) {
       const cur = task(t.id);
       if (!cur) return `${name(t)} 작업이 없습니다.`;
       if (cur.status === 'committed') return null;
-      return cur.status === 'archived' ? `${name(t)} 은(는) 이미 보관했습니다.` : `${name(t)} 은(는) 다시 진행 중인 작업입니다.`;
+      return cur.status === 'archived' ? `${name(t)}: 이미 보관한 작업입니다.` : `${name(t)}: 다시 진행 중인 작업입니다.`;
     },
     /** 진행 중 / 커밋 대기, with its worktree */
     open(t) {
       const cur = task(t.id);
       if (!cur) return `${name(t)} 작업이 없습니다.`;
       if (cur.status === 'active' || cur.status === 'landed') return null;
-      return cur.status === 'archived' ? `${name(t)} 은(는) 이미 보관했습니다.` : `${name(t)} 은(는) 이미 SVN 에 커밋했습니다.`;
+      return cur.status === 'archived' ? `${name(t)}: 이미 보관한 작업입니다.` : `${name(t)}: 이미 SVN에 커밋한 작업입니다.`;
     },
   };
 }

@@ -1,8 +1,19 @@
 'use strict';
 const path = require('path');
 const { summarizeDirty } = require('../core/service');
-const { REVIEW_STEPS } = require('./instructions');
+const { REVIEW_STEPS, AGENT_INSTRUCTIONS } = require('./instructions');
+const vsTools = require('./vsTools');
 const examples = require('../core/examples');
+
+/**
+ * Visual Studio client only: the workflow inside the tool result. Whether its Copilot puts the MCP server
+ * `instructions` in front of the model is not documented, and it has no svnwt instruction file; a tool result it
+ * surely reads. `full`: the whole workflow (svnwt_status, where every request starts), else the Visual Studio part.
+ */
+function vsWorkflow(ctx, full) {
+  if (!ctx || ctx.client !== vsTools.CLIENT) return {};
+  return { workflow: full ? AGENT_INSTRUCTIONS + vsTools.VS_WORKFLOW : vsTools.VS_WORKFLOW.trim() };
+}
 
 const str = (description) => ({ type: 'string', description });
 const bool = (description) => ({ type: 'boolean', description });
@@ -114,6 +125,7 @@ const TOOLS = [
         projectInstructions: instructionScopes.map((id) => ({ scope: id, files: safeInstructions(svc, id) })).filter((x) => x.files.length),
         ...ex,
         mustFollow: MUST_FOLLOW,
+        ...vsWorkflow(ctx, true),
         hint: scopes.length === 0
           ? 'No scope yet: ask the user which SVN folder to manage, then call svnwt_scope_init.'
           : 'Create a task with svnwt_task_create (or reuse an active one) and edit only inside its workPath.',
@@ -148,15 +160,18 @@ const TOOLS = [
         description: str('What the task should achieve (used for review and the SVN commit message).'),
       },
     },
-    async handler(svc, a) {
-      const t = await svc.createTask(a.scope, { title: a.title, description: a.description });
+    async handler(svc, a, ctx) {
+      const t = await svc.createTask(a.scope, { title: a.title, description: a.description, client: (ctx && ctx.client) || null });
       return {
         ...t,
         rules: svc.listRules().map((r) => r.text),
         projectInstructions: safeInstructions(svc, t.scopeId),
         ...(await examplesField(svc, { scope: t.scopeId, files: [] })),
         mustFollow: MUST_FOLLOW,
-        next: `Edit files only under ${t.workPath}, following every rule and project instruction above. Commit with svnwt_task_commit. When done: svnwt_task_changelist. Build, test or review only when the user asks.`,
+        ...vsWorkflow(ctx, false),
+        next: ctx && ctx.client === vsTools.CLIENT
+          ? `The task's files are under ${t.workPath}. Visual Studio edits only the open solution: unless that folder is what is open now, call svnwt_task_open and tell the user to continue in the new window (see workflow V1). There: edit following every rule and project instruction above, commit with svnwt_task_commit, when done svnwt_task_changelist. Build, test or review only when the user asks.`
+          : `Edit files only under ${t.workPath}, following every rule and project instruction above. Commit with svnwt_task_commit. When done: svnwt_task_changelist. Build, test or review only when the user asks.`,
       };
     },
   },
@@ -171,12 +186,12 @@ const TOOLS = [
     name: 'svnwt_task_info',
     description: 'CALL THIS before you continue work on an existing task (a follow-up request, a request that names a task or its worktree, a new chat): the result starts with the user\'s lasting `rules` and the `projectInstructions` you must follow in the task. Then the task state: commits, changed files with line stats, uncommitted files, whether the SVN base moved, reviews, and the SVN commit command when landed.',
     inputSchema: { type: 'object', required: ['task'], properties: { task: TASK } },
-    async handler(svc, a) {
+    async handler(svc, a, ctx) {
       const info = await svc.taskInfo(a.task);
       const out = info.worktree ? Object.assign({}, info, { worktree: Object.assign({}, info.worktree, summarizeDirty(info.worktree.dirty)) }) : info;
       // nothing is edited in a committed / archived task
       if (!info.task || info.task.status === 'committed' || info.task.status === 'archived') return out;
-      return { mustFollow: MUST_FOLLOW, rules: svc.listRules().map((r) => r.text), projectInstructions: safeInstructions(svc, info.task.scopeId), ...out };
+      return { mustFollow: MUST_FOLLOW, rules: svc.listRules().map((r) => r.text), projectInstructions: safeInstructions(svc, info.task.scopeId), ...vsWorkflow(ctx, false), ...out };
     },
   },
   {
@@ -428,6 +443,8 @@ const TOOLS = [
     inputSchema: { type: 'object', required: ['path'], properties: { path: str('Absolute path.'), task: str('Optional task id to narrow results.') } },
     handler: (svc, a) => svc.mapPath(path.resolve(a.path), a.task),
   },
+  // listed only for a Visual Studio client (`clients`): open a worktree / a task's changes in Visual Studio
+  ...vsTools.TOOLS,
 ];
 
 const PROMPTS = [

@@ -7,10 +7,10 @@ const fs = require('fs');
 const { STATUS_LABEL, stateLabel, scopeWcState, taskRow } = require('./taskRow');
 // longer wording for tooltips / review header
 const STATUS_TEXT = {
-  active: '진행 중 (worktree 에서 작업)',
-  landed: 'SVN changelist 준비됨 · 사람의 커밋 대기',
+  active: 'worktree에서 작업 중',
+  landed: 'working copy에 반영됨, SVN 커밋 대기',
   committed: 'SVN 커밋 완료',
-  archived: '보관됨 (worktree 삭제, 커밋 기록 보관)',
+  archived: 'worktree를 지우고 커밋 기록만 보관',
 };
 /** [codicon, theme color] of a row (taskRow) as a ThemeIcon */
 const themeIcon = ([id, color]) => new vscode.ThemeIcon(id, color ? new vscode.ThemeColor(color) : undefined);
@@ -45,7 +45,7 @@ class TaskTree {
           const fresh = rules.filter((r) => Date.now() - Date.parse(r.at) < 24 * 3600 * 1000).length;
           const it = new vscode.TreeItem('규칙', vscode.TreeItemCollapsibleState.Collapsed);
           it.description = `${rules.length}개${fresh ? ` · 오늘 추가 ${fresh}` : ''}`;
-          it.tooltip = '작업·리뷰에서 준 피드백이 작업 구분 없이 쌓이는 규칙. Copilot·에이전트가 묻지 않고 바로 저장하고, 모든 작업과 Copilot 채팅에 지침으로 들어갑니다. 필요 없는 규칙은 여기서 삭제.';
+          it.tooltip = '작업과 리뷰에서 준 피드백을 Copilot·에이전트가 규칙으로 저장합니다. 규칙은 모든 작업에 지침으로 들어갑니다.';
           it.iconPath = new vscode.ThemeIcon('law');
           it.contextValue = 'rules';
           it.id = 'rules';
@@ -70,10 +70,12 @@ class TaskTree {
           it.tooltip = new vscode.MarkdownString(`**${r.text}**${r.why ? `\n\n이유: ${r.why}` : ''}\n\n- 추가: ${r.at.replace('T', ' ').slice(0, 16)} (${r.by})${r.taskNo ? `\n- 작업: #${r.taskNo} ${r.taskTitle || ''}` : ''}${r.updatedAt ? `\n- 수정: ${r.updatedAt.replace('T', ' ').slice(0, 16)}` : ''}`);
           it.contextValue = 'rule';
           it.id = 'rule:' + r.id;
-          return { kind: 'rule', rule: r, item: it };
+          const node = { kind: 'rule', rule: r, item: it };
+          it.command = { command: 'svnwt.editRule', title: '규칙 수정', arguments: [node] }; // a click shows the whole rule, ready to edit
+          return node;
         });
         if (!out.length) {
-          const it = new vscode.TreeItem('아직 없음 — 작업이나 리뷰에 피드백을 주면 여기에 저장됩니다');
+          const it = new vscode.TreeItem('아직 없음. 작업이나 리뷰에서 피드백을 주면 저장됩니다');
           it.iconPath = new vscode.ThemeIcon('info');
           out.push({ kind: 'hint', item: it });
         }
@@ -86,7 +88,7 @@ class TaskTree {
           try { if (d.dir) n = fs.readdirSync(d.dir).filter((x) => /\.md$/i.test(x)).length; } catch (_) { /* gone */ }
           const it = new vscode.TreeItem(`프로젝트 지침${this.service.listScopes().length > 1 ? ` (${s.id})` : ''}: ${shown}`);
           it.description = d.dir ? `${n}개${d.auto ? ' · 자동' : ''}` : '';
-          it.tooltip = `${d.dir || ''}\n\nCopilot·에이전트가 반드시 지키도록 작업마다 전달하는 .github/instructions 폴더입니다. 눌러서 바꾸기 (working copy 아래에서 찾은 것 중 고름, 여러 개면 기본은 첫 번째).`;
+          it.tooltip = `${d.dir || ''}\n\n작업마다 Copilot·에이전트에게 전달하는 .github/instructions 폴더. 누르면 다른 폴더를 고릅니다.`;
           it.iconPath = new vscode.ThemeIcon('law');
           it.command = { command: 'svnwt.setInstructionsFolder', title: '프로젝트 지침 폴더 선택', arguments: [s.id] };
           out.unshift({ kind: 'hint', item: it });
@@ -95,7 +97,7 @@ class TaskTree {
         if (files.length) {
           const it = new vscode.TreeItem('다른 지침 파일', vscode.TreeItemCollapsibleState.Collapsed);
           it.description = `${files.length}개`;
-          it.tooltip = 'Copilot 이 읽는 다른 지침 파일 (svnwt 가 관리하지 않음)';
+          it.tooltip = 'Copilot이 읽는 다른 지침 파일. svnwt가 관리하지 않습니다.';
           it.iconPath = new vscode.ThemeIcon('files');
           it.id = 'instrFiles';
           out.push({ kind: 'instrFiles', files, item: it });
@@ -105,7 +107,7 @@ class TaskTree {
           const bad = ex.filter((e) => e.kind === 'bad').length;
           const it = new vscode.TreeItem('리뷰 예시', ex.length ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
           it.description = ex.length ? `고친 예 ${bad} · 좋은 예 ${ex.length - bad}` : '아직 없음';
-          it.tooltip = '에이전트가 처음 리뷰 대기로 올린 코드와 SVN 에 커밋된 코드를 비교해 작업이 커밋될 때 자동으로 쌓입니다. 고친 예: 리뷰에서 바뀐 부분 (처음 → 최종). 좋은 예: 바뀌지 않고 커밋된 부분. 같은 파일·폴더를 고치는 작업에 Copilot·에이전트가 참고하도록 전달합니다.';
+          it.tooltip = '에이전트가 처음 올린 코드와 SVN에 커밋한 코드를 비교해 만듭니다.\n고친 예: 리뷰에서 바뀐 부분\n좋은 예: 바뀌지 않고 커밋한 부분\n같은 파일·폴더를 고치는 작업에 참고 자료로 전달합니다.';
           it.iconPath = new vscode.ThemeIcon('mortar-board');
           it.id = 'examples';
           out.push({ kind: 'examples', item: it });
@@ -117,7 +119,7 @@ class TaskTree {
         return this.service.listExamples().slice().reverse().map((e) => {
           const it = new vscode.TreeItem(`${e.kind === 'bad' ? '고친 예' : '좋은 예'}: ${e.file}`);
           it.description = `#${e.taskNo} · ${String(e.at).slice(0, 10)}`;
-          it.tooltip = `${e.kind === 'bad' ? '리뷰에서 바뀐 부분' : '바뀌지 않고 커밋된 부분'}\n작업 #${e.taskNo} ${e.taskTitle || ''}\n${e.file}\n\n눌러서 보기`;
+          it.tooltip = `${e.kind === 'bad' ? '리뷰에서 바뀐 부분' : '바뀌지 않고 커밋한 부분'}\n작업 #${e.taskNo} ${e.taskTitle || ''}\n${e.file}\n\n눌러서 보기`;
           it.iconPath = new vscode.ThemeIcon(e.kind === 'bad' ? 'diff-modified' : 'pass', new vscode.ThemeColor(e.kind === 'bad' ? 'charts.orange' : 'charts.green'));
           it.contextValue = 'example';
           it.id = 'example:' + e.id;
@@ -155,7 +157,7 @@ class TaskTree {
           it.iconPath = new vscode.ThemeIcon(a ? 'history' : 'archive');
           const lines = [`**#${t.no} ${t.title}**`, '', t.description || '', '', `- 생성: ${localTime(t.createdAt)}`, `- 보관: ${localTime(t.archivedAt)}`];
           if (t.committedAt) lines.push(`- SVN 커밋: ${localTime(t.committedAt)}`);
-          lines.push(a ? `- 커밋 ${a.commits}개 · 파일 ${a.files}개` : '- 0.4.7 이하 버전에서 정리되어 커밋 기록이 없습니다');
+          lines.push(a ? `- 커밋 ${a.commits}개 · 파일 ${a.files}개` : '- 0.4.7 이하 버전에서 보관해 커밋 기록이 없습니다');
           it.tooltip = new vscode.MarkdownString(lines.join('\n'));
           it.contextValue = 'task.archived';
           it.command = { command: 'svnwt.openReview', title: '기록 보기', arguments: [{ kind: 'task', task: t }, { preserveFocus: true }] };
@@ -170,7 +172,7 @@ class TaskTree {
         if (archived.length) {
           const it = new vscode.TreeItem('보관된 작업', vscode.TreeItemCollapsibleState.Collapsed);
           it.description = `${archived.length}개`;
-          it.tooltip = '정리한 작업의 커밋 기록, 리뷰, 에이전트 대화';
+          it.tooltip = '보관한 작업의 커밋 기록, 리뷰, 에이전트 대화';
           it.accessibilityInformation = { label: `보관된 작업 ${archived.length}개` };
           it.iconPath = new vscode.ThemeIcon('history');
           it.contextValue = 'archive';
@@ -178,7 +180,7 @@ class TaskTree {
           tail.push({ kind: 'archive', scope: el.scope, item: it });
         }
         if (!tasks.length) {
-          const it = new vscode.TreeItem('작업 없음 — + 버튼으로 새 작업 만들기');
+          const it = new vscode.TreeItem('작업 없음. 눌러서 새 작업 만들기');
           it.command = { command: 'svnwt.createTask', title: '새 작업', arguments: [el] };
           it.iconPath = new vscode.ThemeIcon('info');
           return [{ kind: 'hint', item: it }, ...tail];
@@ -232,9 +234,9 @@ class TaskTree {
           out.push({ kind: 'file', item: it });
         }
         if (info.files.length > TREE_FILES_MAX) {
-          const it = new vscode.TreeItem(`나머지 ${(info.files.length - TREE_FILES_MAX).toLocaleString()}개 — 모든 변경 사항 보기`);
+          const it = new vscode.TreeItem(`나머지 ${(info.files.length - TREE_FILES_MAX).toLocaleString()}개: 모든 변경 사항 보기`);
           it.iconPath = new vscode.ThemeIcon('ellipsis');
-          it.tooltip = `변경된 파일 ${info.files.length.toLocaleString()}개 중 ${TREE_FILES_MAX}개만 표시했습니다. 리뷰 화면에서 모두 표시할 수 있습니다.`;
+          it.tooltip = `변경된 파일 ${info.files.length.toLocaleString()}개 중 ${TREE_FILES_MAX}개만 표시했습니다. 전체는 리뷰 화면에서 봅니다.`;
           it.command = { command: 'svnwt.openChanges', title: '모든 변경 사항 보기', arguments: [el.task.id] };
           out.push({ kind: 'hint', item: it });
         }

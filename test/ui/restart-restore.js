@@ -7,9 +7,9 @@ require('../hide-windows');
  * 1. Window reload with a review tab and a task diff tab open: the review comes back with its task, the diff
  *    opens without "The editor could not be opened".
  * 2. A window with a single folder open: adding the first worktree folder turns it into a workspace and VS Code
- *    restarts the extension host. After "새 작업 (직접)" the review of the new task is open and the notification
+ *    restarts the extension host. After "새 작업 만들기" the review of the new task is open and the notification
  *    with "Copilot으로 진행" is there; the tree never shows "폴더를 scope로 등록" on the way.
- * 3. The same with "새 작업 (에이전트에게 맡기기)" (VS Code started again on the single folder): the agent runs.
+ * 3. The same with "에이전트에게 새 작업 맡기기" (VS Code started again on the single folder): the agent runs.
  * 4. Without any scope the tree still shows "폴더를 scope로 등록".
  */
 const fs = require('fs');
@@ -115,7 +115,7 @@ const shot = async (d, name) => {
     fs.writeFileSync(path.join(ROOT, 'shots', `${name}.jpg`), Buffer.from(data, 'base64'));
   } catch (_) { /* diagnostics only */ }
 };
-/** A button of the task view's title bar ("새 작업 (직접)", "새 작업 (에이전트에게 맡기기)"), then its input box. */
+/** A button of the task view's title bar ("새 작업 만들기", "에이전트에게 새 작업 맡기기"), then its input box. */
 const titleButton = async (d, text) => {
   await d.click('.sidebar .title-actions .action-label, .pane-header .actions .action-label', text);
   await d.waitFor(`(() => { const w = document.querySelector('.quick-input-widget'); const i = w && w.querySelector('input'); return !!i && w.style.display !== 'none' && document.activeElement === i; })()`, 8000, 'input box');
@@ -161,10 +161,10 @@ async function main() {
     check('reload: the restored review still opens a diff', again);
     await d.command('View: Close All Editors');
 
-    // ---------------------------------------------------------------- 2. 새 작업 (직접) in a single-folder window
+    // ---------------------------------------------------------------- 2. 새 작업 만들기 in a single-folder window
     await d.command('SVN Worktree: Focus on 작업 View');
     check('before: the window has a single folder open', !(await d.eval(`/Workspace/.test(document.title)`)), await d.eval('document.title'));
-    await titleButton(d, '새 작업 (직접)');
+    await titleButton(d, '새 작업 만들기');
     await d.type('첫 작업');
     await shot(d, '2-title');
     await d.key('Enter');
@@ -175,12 +175,12 @@ async function main() {
     let w = await watch(d, 60000, (s) => s.workspace && s.rows > 1 && s.toasts.some((t) => /Copilot으로 진행/.test(t)));
     await shot(d, '2-after');
     const created = svc.listTasks().find((t) => t.title === '첫 작업');
-    check('새 작업 (직접): the task was created and the window became a workspace', !!created && w.last.workspace, JSON.stringify({ rows: w.last.rows, ms: w.ms }));
-    check('새 작업 (직접): the tree never showed "폴더를 scope로 등록"', !w.welcome);
-    check('새 작업 (직접): the notification with "Copilot으로 진행" is there after the restart', w.last.toasts.some((t) => /Copilot으로 진행/.test(t)), w.last.toasts.join(' / '));
+    check('새 작업 만들기: the task was created and the window became a workspace', !!created && w.last.workspace, JSON.stringify({ rows: w.last.rows, ms: w.ms }));
+    check('새 작업 만들기: the tree never showed "폴더를 scope로 등록"', !w.welcome);
+    check('새 작업 만들기: the notification with "Copilot으로 진행" is there after the restart', w.last.toasts.some((t) => /Copilot으로 진행/.test(t)), w.last.toasts.join(' / '));
     let review = '';
     try { review = await d.webview(`(doc) => (doc.querySelector('h1') || {}).innerText || ''`, 20000, created.id); } catch (e) { review = `(${e.message})`; }
-    check('새 작업 (직접): the review of the new task is open', review.includes('첫 작업'), review);
+    check('새 작업 만들기: the review of the new task is open', review.includes('첫 작업'), review);
   } finally {
     try { await Promise.race([cdp.send('Browser.close'), sleep(5000)]); } catch (_) { /* ignore */ }
     cdp.close();
@@ -195,7 +195,7 @@ async function main() {
   ({ cdp, d } = await connect());
   try {
     check('started again: a single folder (worktree folders are not kept)', !(await d.eval(`/Workspace/.test(document.title)`)), await d.eval('document.title'));
-    await titleButton(d, '에이전트에게 맡기기');
+    await titleButton(d, '에이전트에게 새 작업 맡기기');
     await d.type('아무것도 하지 말고 확인만');
     await d.key('Enter');
     const agentTask = () => svc.listTasks().find((t) => /확인만/.test(t.title));

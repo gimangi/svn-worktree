@@ -9,6 +9,7 @@ const path = require('path');
 const root = path.resolve(__dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const INCLUDE = ['package.json', 'README.md', 'LICENSE', 'media', 'src'];
+const CONFIG = 'svnwt.config.json';
 
 function walk(rel, out) {
   const abs = path.join(root, rel);
@@ -19,10 +20,10 @@ function walk(rel, out) {
 
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-const manifest = `<?xml version="1.0" encoding="utf-8"?>
+const manifest = (ver) => `<?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Language="en-US" Id="${esc(pkg.name)}" Version="${esc(pkg.version)}" Publisher="${esc(pkg.publisher)}" />
+    <Identity Language="en-US" Id="${esc(pkg.name)}" Version="${esc(ver)}" Publisher="${esc(pkg.publisher)}" />
     <DisplayName>${esc(pkg.displayName)}</DisplayName>
     <Description xml:space="preserve">${esc(pkg.description)}</Description>
     <Tags>${esc((pkg.keywords || []).join(','))}</Tags>
@@ -81,16 +82,45 @@ function contentTypesFor(names) {
 
 const { zip } = require('./zip');
 
-const files = [];
-for (const i of INCLUDE) walk(i, files);
-const partNames = ['extension.vsixmanifest', ...files.map((f) => 'extension/' + f)];
-const entries = [
-  { name: '[Content_Types].xml', data: Buffer.from(contentTypesFor(partNames)) },
-  { name: 'extension.vsixmanifest', data: Buffer.from(manifest) },
-  ...files.map((f) => ({ name: 'extension/' + f, data: fs.readFileSync(path.join(root, f)) })),
-];
-const outDir = path.join(root, 'dist');
-fs.mkdirSync(outDir, { recursive: true });
-const out = path.join(outDir, `${pkg.name}-${pkg.version}.vsix`);
-fs.writeFileSync(out, zip(entries));
-console.log(`${out}  (${files.length} files, ${fs.statSync(out).size} bytes)`);
+/**
+ * @param {{publicBuild?:boolean, configFile?:string, outDir?:string, version?:string}} [opts] version: tests only
+ * @returns {{out:string, files:number, config:string|null}} config: the update URL packed, or null
+ */
+function build(opts = {}) {
+  const files = [];
+  for (const i of INCLUDE) walk(i, files);
+  const version = opts.version || pkg.version;
+  const entries = files.map((f) => {
+    let data = fs.readFileSync(path.join(root, f));
+    if (f === 'package.json' && version !== pkg.version) data = Buffer.from(data.toString('utf8').replace(/("version"\s*:\s*")[^"]+"/, `$1${version}"`));
+    return { name: 'extension/' + f, data };
+  });
+  let config = null;
+  const configFile = opts.configFile || path.join(root, CONFIG);
+  if (!opts.publicBuild && fs.existsSync(configFile)) {
+    const data = fs.readFileSync(configFile);
+    const j = JSON.parse(data.toString('utf8').replace(/^﻿/, '')); // a broken file fails the build, not the update later
+    if (!j || typeof j.updateUrl !== 'string' || !j.updateUrl.trim()) throw new Error(`${CONFIG}: "updateUrl" 이 없습니다.`);
+    config = j.updateUrl.trim();
+    entries.push({ name: 'extension/' + CONFIG, data });
+  }
+  const partNames = ['extension.vsixmanifest', ...entries.map((e) => e.name)];
+  const all = [
+    { name: '[Content_Types].xml', data: Buffer.from(contentTypesFor(partNames)) },
+    { name: 'extension.vsixmanifest', data: Buffer.from(manifest(version)) },
+    ...entries,
+  ];
+  const outDir = opts.outDir || path.join(root, 'dist');
+  fs.mkdirSync(outDir, { recursive: true });
+  const out = path.join(outDir, `${pkg.name}-${version}.vsix`);
+  fs.writeFileSync(out, zip(all));
+  return { out, files: entries.length, config };
+}
+
+if (require.main === module) {
+  const r = build({ publicBuild: process.argv.includes('--public') });
+  console.log(`${r.out}  (${r.files} files, ${fs.statSync(r.out).size} bytes)`);
+  console.log(r.config ? `  업데이트 위치 포함 (${CONFIG}): ${r.config}` : `  업데이트 위치 없음 (${CONFIG} ${process.argv.includes('--public') ? '제외' : '없음'}) — 자동 업데이트하지 않는 빌드`);
+}
+
+module.exports = { build, CONFIG };

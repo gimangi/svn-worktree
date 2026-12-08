@@ -9,13 +9,29 @@ const path = require('path');
 const { Service } = require('../core/service');
 const { TOOLS, PROMPTS } = require('./tools');
 const { AGENT_INSTRUCTIONS } = require('./instructions');
+const { VS_WORKFLOW, CLIENT: VS_CLIENT } = require('./vsTools');
 
 const VERSION = (() => { try { return require('../../package.json').version; } catch (_) { return '0.0.0'; } })();
 const SUPPORTED = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
+/**
+ * The program on the other end: SVNWT_CLIENT (set by whoever registered this server: the VS Code extension, the
+ * Visual Studio entry in %USERPROFILE%\.mcp.json), else the name the MCP client gives itself.
+ */
+function clientOf(info) {
+  const env = String(process.env.SVNWT_CLIENT || '').trim().toLowerCase();
+  if (env) return env;
+  const n = String((info && info.name) || '').trim().toLowerCase();
+  if (!n) return null;
+  if (/visual\s*studio(?!\s*code)/.test(n) || n === 'visualstudio') return 'visualstudio';
+  if (/vs\s*code|vscode|visual\s*studio\s*code/.test(n)) return 'vscode';
+  return n.replace(/[^a-z0-9._-]+/g, '-').slice(0, 40);
+}
+
 const svc = new Service();
 const ctx = {
   workspaceFolders: (process.env.SVNWT_WORKSPACE || process.cwd()).split(';').filter(Boolean).map((p) => path.resolve(p)),
+  client: clientOf(null),
 };
 
 function log(...a) { process.stderr.write('[svnwt] ' + a.join(' ') + '\n'); }
@@ -33,8 +49,9 @@ async function callTool(name, args) {
 function instructions() {
   let rules = [];
   try { rules = svc.listRules(); } catch (_) { /* no rules file */ }
-  if (!rules.length) return AGENT_INSTRUCTIONS;
-  return `${AGENT_INSTRUCTIONS}
+  const workflow = ctx.client === VS_CLIENT ? AGENT_INSTRUCTIONS + VS_WORKFLOW : AGENT_INSTRUCTIONS;
+  if (!rules.length) return workflow;
+  return `${workflow}
 ## The user's lasting rules (follow every one in every task)
 As they were when this server started; \`svnwt_status\`, \`svnwt_task_create\` and \`svnwt_task_info\` return the current list.
 ${rules.map((r) => `- ${r.text}`).join('\n')}
@@ -49,6 +66,7 @@ async function handle(msg) {
   switch (method) {
     case 'initialize': {
       const requested = params && params.protocolVersion;
+      ctx.client = clientOf(params && params.clientInfo);
       return {
         protocolVersion: SUPPORTED.includes(requested) ? requested : SUPPORTED[0],
         capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
@@ -58,7 +76,8 @@ async function handle(msg) {
     }
     case 'ping': return {};
     case 'tools/list':
-      return { tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) };
+      // a tool with `clients` is only for those programs (the Visual Studio tools open things in Visual Studio)
+      return { tools: TOOLS.filter((t) => !t.clients || t.clients.includes(ctx.client)).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) };
     case 'tools/call': {
       try {
         const res = await callTool(params.name, params.arguments);

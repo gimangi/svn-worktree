@@ -120,8 +120,8 @@ async function withLock(lockDir, fn, { op = 'svnwt 작업', timeoutMs = 15 * 60 
         continue;
       }
       if (Date.now() - start > timeoutMs) {
-        throw new LockTimeoutError(`잠금 대기 시간 초과: "${info.op}" 이(가) ${fmtDuration(info.since)}째 진행 중입니다 (pid ${info.pid || '?'}${info.host && info.host !== os.hostname() ? ` @${info.host}` : ''}). ` +
-          `끝난 뒤 다시 시도하세요. 진행 중인 작업이 없는데 계속되면 "SVN Worktree: 잠금 상태 확인/해제" 를 실행하거나 폴더를 지우세요: ${lockDir}`);
+        throw new LockTimeoutError(`잠금 대기 시간 초과: "${info.op}" ${fmtDuration(info.since)}째 진행 중 (pid ${info.pid || '?'}${info.host && info.host !== os.hostname() ? ` @${info.host}` : ''}). ` +
+          `끝난 뒤 다시 하세요. 진행 중인 것이 없는데 계속되면 "SVN Worktree: 잠금 상태 확인/해제"를 실행하거나 이 폴더를 지우세요: ${lockDir}`);
       }
       await sleep(250);
     }

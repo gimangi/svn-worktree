@@ -48,8 +48,8 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     const scope = service.resolveScope(t.scopeId);
     if (typeof scope.localBuild === 'string') return true;
     const a = await vscode.window.showInformationMessage(
-      `로컬에 반영한 뒤 빌드할 명령을 정할까요? (scope ${scope.id}, 처음 한 번만 묻습니다)`,
-      { modal: true, detail: '예: dotnet build Web\\Web.csproj\n또는 msbuild 경로가 들어 있는 build-local.cmd\nscope 폴더에서 cmd.exe 로 실행합니다. 나중에 명령 "로컬 반영 빌드 명령 설정…" 으로 바꿀 수 있습니다.' },
+      `로컬 반영 후 실행할 빌드 명령을 정할까요? (scope ${scope.id})`,
+      { modal: true, detail: '예: dotnet build Web\\Web.csproj\n또는 msbuild 경로가 들어 있는 build-local.cmd\nscope 폴더에서 cmd.exe로 실행합니다.' },
       '빌드 명령 설정…', '빌드 없이 반영');
     if (!a) return false;
     if (a === '빌드 없이 반영') { service.setLocalBuild(scope.id, ''); return true; }
@@ -60,7 +60,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     const scope = service.resolveScope(scopeId || (await pickScopeId()));
     const v = await vscode.window.showInputBox({
       title: `로컬 반영 후 빌드 명령 (${scope.id})`,
-      prompt: `${scope.svnPath} 에서 cmd.exe 로 실행합니다. 비우면 빌드하지 않습니다.`,
+      prompt: `${scope.svnPath}에서 cmd.exe로 실행합니다. 비우면 빌드하지 않습니다.`,
       value: scope.localBuild || '',
       placeHolder: 'dotnet build Web\\Web.csproj',
     });
@@ -74,14 +74,14 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     const list = service.listScopes();
     if (list.length === 1) return list[0].id;
     const p = await vscode.window.showQuickPick(list.map((s) => ({ label: s.id, description: s.svnPath })), { title: 'scope 선택' });
-    if (!p) throw new Error('scope 를 고르지 않았습니다.');
+    if (!p) throw new Error('scope를 고르지 않았습니다.');
     return p.label;
   }
 
   /** Another task holds the working copy: offer to take it back out first. */
   async function freeFor(t, st, what) {
     if (!st || st.task === t.id) return true;
-    const a = await vscode.window.showWarningMessage(`#${st.no} "${st.title}" 이(가) 로컬에 반영돼 있습니다. 되돌리고 #${t.no} 을(를) ${what}할까요?`, { modal: true }, `#${st.no} 되돌리고 ${what}`);
+    const a = await vscode.window.showWarningMessage(`#${st.no} "${st.title}" 작업이 로컬에 반영돼 있습니다. 되돌리고 #${t.no} 작업을 ${what}할까요?`, { modal: true }, `#${st.no} 되돌리고 ${what}`);
     if (!a) return false;
     const r = await endLocal(service.resolveTask(st.task).task, { quiet: true });
     return !!r;
@@ -115,13 +115,13 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     const remembered = new Set(plan.remembered);
     const items = plan.choices.map((c) => {
       const dir = path.posix.dirname(c.path);
-      const what = c.movedFrom ? `이동 (${c.movedFrom} 에서)` : `${WHAT[c.item] || c.item}${c.inside ? ` (안의 ${c.inside}개 포함)` : ''}`;
+      const what = c.movedFrom ? `${c.movedFrom}에서 이동` : `${WHAT[c.item] || c.item}${c.inside ? ` (하위 ${c.inside}개 포함)` : ''}`;
       return { label: path.posix.basename(c.path), description: [what, dir === '.' ? '' : dir, c.changelist ? `changelist ${c.changelist}` : ''].filter(Boolean).join(' · '), picked: remembered.has(c.path), p: c.path };
     });
     const picked = await vscode.window.showQuickPick(items, {
       canPickMany: true, ignoreFocusOut: true, matchOnDescription: true,
-      title: `#${t.no} 로컬 반영: 다른 로컬 변경 ${items.length}개를 빼 둡니다${plan.always ? ` (이 작업과 겹치는 ${plan.always}개는 따로, 항상 빼 둠)` : ''}`,
-      placeHolder: '그대로 둘 파일을 체크 (나머지는 빼 두었다가 되돌릴 때 복구)',
+      title: `#${t.no} 로컬 반영: 다른 로컬 변경 ${items.length}개를 빼 둡니다${plan.always ? ` (이 작업과 겹치는 ${plan.always}개는 항상 빼 둠)` : ''}`,
+      placeHolder: '그대로 둘 파일을 선택하세요. 나머지는 되돌릴 때 복구합니다.',
     });
     if (!picked) return undefined;
     const keep = picked.map((x) => x.p);
@@ -134,12 +134,12 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
   async function applyLocal(t) {
     if (!t) return undefined;
     const pending = service.pendingCommits().find((m) => m.kind === 'stash' && service.resolveTask(m.task).task.scopeId === t.scopeId);
-    if (pending) { vscode.window.showWarningMessage(`#${service.resolveTask(pending.task).task.no} 의 커밋 준비가 진행 중입니다. 커밋하거나 커밋 취소한 뒤 반영하세요.`); return undefined; }
+    if (pending) { vscode.window.showWarningMessage(`#${service.resolveTask(pending.task).task.no} 작업이 커밋 준비된 상태입니다. 커밋하거나 커밋 준비를 취소한 뒤 반영하세요.`); return undefined; }
     const st = stateOf(t);
     if (st && st.task === t.id) {
       const info = await service.taskInfo(t.id, { checkSvn: false });
       if (info.tip === st.sha) {
-        const a = await unlessStale(vscode.window.showInformationMessage(`#${t.no} 은(는) 이미 로컬에 반영돼 있습니다 (${short(st.sha)}).`, '다시 빌드', '되돌리기'), () => taskState.applied(t));
+        const a = await unlessStale(vscode.window.showInformationMessage(`#${t.no} 이미 로컬에 반영돼 있습니다 (${short(st.sha)}).`, '다시 빌드', '되돌리기'), () => taskState.applied(t));
         if (a === '다시 빌드') return rebuild(t);
         if (a === '되돌리기') return endLocal(t);
         return undefined;
@@ -166,8 +166,8 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
   }
 
   async function reportApplied(t, r, { byAgent = false } = {}) {
-    const msg = `#${t.no} 을(를) 로컬에 반영했습니다 (파일 ${r.files.length}개${r.setAside ? `, 빼 둔 변경 ${r.setAside}개` : ''}${r.left && r.left.length ? `, 그대로 둔 변경 ${r.left.length}개` : ''}${showBuild(r.build)}).` +
-      (byAgent ? ' 에이전트가 테스트를 끝내면 되돌립니다.' : ' 확인한 뒤 커밋 준비하거나 되돌리세요.');
+    const msg = `#${t.no} 로컬에 반영했습니다 (파일 ${r.files.length}개${r.setAside ? `, 빼 둔 변경 ${r.setAside}개` : ''}${r.left && r.left.length ? `, 그대로 둔 변경 ${r.left.length}개` : ''}${showBuild(r.build)}).` +
+      (byAgent ? ' 에이전트 테스트가 끝나면 되돌립니다.' : '');
     const buttons = byAgent ? ['지금 되돌리기'] : ['커밋 준비', '되돌리기'];
     if (r.build && !r.build.ok) buttons.unshift('에이전트에게 빌드 맡기기');
     if (r.build && !r.build.ok && r.build.logFile) buttons.unshift('빌드 로그');
@@ -199,7 +199,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
   async function endLocal(t, { quiet = false } = {}) {
     const st = t ? stateOf(t) : states()[0];
     if (!st) { if (!quiet) vscode.window.showInformationMessage('로컬에 반영된 작업이 없습니다.'); refreshAll(); return null; }
-    if (t && st.task !== t.id) { vscode.window.showInformationMessage(`#${t.no} 은(는) 로컬에 반영돼 있지 않습니다 (반영된 작업: #${st.no}).`); return null; }
+    if (t && st.task !== t.id) { vscode.window.showInformationMessage(`#${t.no} 로컬에 반영돼 있지 않습니다 (반영된 작업: #${st.no}).`); return null; }
     const task = service.resolveTask(st.task).task;
     if (!st.ready) {
       vscode.window.showInformationMessage(`#${task.no} ${st.building ? '빌드 중' : '로컬에 반영하는 중'}입니다. 진행 알림에서 취소하거나 끝난 뒤 되돌리세요.`);
@@ -221,7 +221,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     if (edited.length || kept.length) {
       const parts = [];
       if (edited.length) parts.push(`반영 중에 고친 작업 파일 ${edited.length}개(${edited.map((e) => e.path).join(', ')})는 보관본에 복사하고 되돌렸습니다`);
-      if (kept.length) parts.push(`빼 두었던 변경 ${kept.length}개(${kept.map((k) => k.path).join(', ')})는 되돌리지 못해 보관본에 있습니다`);
+      if (kept.length) parts.push(`빼 둔 변경 ${kept.length}개(${kept.map((k) => k.path).join(', ')})는 되돌리지 못해 보관본에 있습니다`);
       vscode.window.showWarningMessage(`#${task.no}: ${parts.join('. ')}.`, '보관본 열기')
         .then((a) => { if (a && res.stash) vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(res.stash)); });
     } else if (!quiet) {
@@ -237,9 +237,9 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     try { await vscode.env.clipboard.writeText(require('fs').readFileSync(r.messageFile, 'utf8').trim()); } catch (_) { /* no message file */ }
     startCommitWatch(t);
     unlessStale(vscode.window.showInformationMessage(
-      `#${t.no} 커밋 준비 완료. TortoiseSVN 커밋 창에는 이 작업 파일 ${r.files.length}개만 changelist "${service.resolveTask(t.id).task.changelist}" 로 묶여 있습니다. 커밋 메시지는 클립보드에 있습니다.` +
-      (r.setAside ? ` 다른 로컬 변경 ${r.setAside}개는 커밋이 끝나면 돌아옵니다.` : ''),
-      '커밋 취소'), () => taskState.prepared(t)).then((a) => { if (a) vscode.commands.executeCommand('svnwt.cancelCommit', t.id); });
+      `#${t.no} 커밋 준비 완료. TortoiseSVN 커밋 창에 이 작업 파일 ${r.files.length}개만 있고, 커밋 메시지는 클립보드에 있습니다.` +
+      (r.setAside ? ` 빼 둔 변경 ${r.setAside}개는 커밋 뒤에 되돌립니다.` : ''),
+      '커밋 준비 취소'), () => taskState.prepared(t)).then((a) => { if (a) vscode.commands.executeCommand('svnwt.cancelCommit', t.id); });
     return undefined;
   }
 
@@ -253,7 +253,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
       if (!done) continue;
       const task = service.resolveTask(st.task).task;
       log(`#${task.no}: 로컬 반영 중에 SVN 커밋됨 → 정리`);
-      const res = await withSteps(`#${task.no} 커밋됨: 정리하는 중…`, false, () => service.endCommit(task.id));
+      const res = await withSteps(`#${task.no} 커밋 완료: 마무리하는 중…`, false, () => service.endCommit(task.id));
       refreshAll();
       await afterCommit(task, res, '');
     }
@@ -275,12 +275,12 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     let a = mode === 'always' ? '예' : mode === 'never' ? '아니요' : null;
     if (!a) {
       a = await vscode.window.showInformationMessage(
-        `에이전트가 #${it.no} "${it.title}" 을(를) 로컬에 반영해 테스트하려고 합니다 (커밋 ${short(it.sha)}${it.writes ? ', DB 에 쓰는 테스트' : ''}${it.note ? `: ${it.note}` : ''}). 반영할까요? 다른 로컬 변경은 잠시 빼 두었다가 테스트가 끝나면 되돌립니다.`,
+        `에이전트가 #${it.no} "${it.title}" 작업을 로컬에 반영해 테스트하려고 합니다 (커밋 ${short(it.sha)}${it.writes ? ', DB에 쓰는 테스트' : ''}${it.note ? `: ${it.note}` : ''}). 다른 로컬 변경은 테스트가 끝날 때까지 빼 둡니다. 반영할까요?`,
         '예', '아니요', '항상');
     }
     if (a === '항상') {
       await cfg().update('localApply.agentRequests', 'always', vscode.ConfigurationTarget.Global);
-      vscode.window.setStatusBarMessage('에이전트의 로컬 반영 요청을 묻지 않고 반영합니다 (설정 svnwt.localApply.agentRequests)', 8000);
+      vscode.window.setStatusBarMessage('앞으로 에이전트의 로컬 반영 요청은 묻지 않고 반영합니다 (svnwt.localApply.agentRequests 설정)', 8000);
     }
     if (a !== '예' && a !== '항상') { await service.testReject(it.id, a === '아니요' ? '사용자가 거절했습니다.' : '사용자가 답하지 않고 닫았습니다.'); return; }
     const t = service.resolveTask(it.task).task;
@@ -298,7 +298,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     if (scope.localBuild) output.appendLine(`── #${t.no} 로컬 반영 (에이전트 테스트) 후 빌드: ${scope.localBuild}`);
     const r = await withCancel(`#${t.no} 로컬에 반영하는 중 (에이전트 테스트)…`, (token) => service.testApplyItem(it.id, { token, keep: scope.localKeep || [], onOutput: (line) => output.appendLine(`  │ ${line}`) }));
     refreshAll();
-    if (!r.ok) { vscode.window.showWarningMessage(`#${t.no}: 로컬에 반영하지 못했습니다. 에이전트에게 이유를 전달했습니다. ${(r.blocked || []).map((b) => b.path).join(', ')}`); return; }
+    if (!r.ok) { vscode.window.showWarningMessage(`#${t.no} 로컬에 반영하지 못했고, 이유는 에이전트에게 전달했습니다. ${(r.blocked || []).map((b) => b.path).join(', ')}`); return; }
     reportApplied(t, r, { byAgent: true }).catch((e) => log(`로컬 반영 알림: ${e.message}`));
   }
 
@@ -309,7 +309,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     if (!item) item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 101);
     item.text = st.ready ? `$(beaker) #${st.no} 로컬 반영됨${st.by === 'agent' ? ' (에이전트 테스트)' : ''}`
       : `$(sync~spin) #${st.no} ${st.building ? '빌드 중' : '로컬에 반영하는 중'}`;
-    item.tooltip = `"${st.title}" (커밋 ${short(st.sha)}) 이 SVN working copy 에 올라가 있습니다.\n${st.svnPath}\n클릭: 커밋 준비 / 다시 빌드 / 되돌리기`;
+    item.tooltip = `"${st.title}" (커밋 ${short(st.sha)}) 로컬 반영됨\n${st.svnPath}\n클릭: 커밋 준비 / 다시 빌드 / 되돌리기`;
     item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     item.command = 'svnwt.localApplyMenu';
     item.show();
@@ -323,9 +323,9 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     const p = await vscode.window.showQuickPick([
       { label: '$(check) 커밋 준비', v: 'prepare', description: 'changelist 만들기' },
       { label: '$(tools) 다시 빌드', v: 'build' },
-      { label: '$(discard) 되돌리기', v: 'end', description: '빼 둔 다른 변경을 되돌려 놓음' },
+      { label: '$(discard) 되돌리기', v: 'end', description: '빼 둔 변경 복구' },
       { label: '$(preview) 리뷰 열기', v: 'review' },
-    ], { title: `#${t.no} ${t.title} — 로컬 반영됨 (${short(st.sha)})` });
+    ], { title: `#${t.no} ${t.title}: 로컬 반영됨 (${short(st.sha)})` });
     if (!p) return undefined;
     if (p.v === 'prepare') return prepare(t);
     if (p.v === 'build') return rebuild(t);
@@ -353,7 +353,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
         const inside = doc.uri.fsPath.toLowerCase().startsWith(st.svnPath.toLowerCase() + path.sep);
         if (!inside || savedWarned === st.at) continue;
         savedWarned = st.at;
-        vscode.window.showWarningMessage(`#${st.no} 이(가) 로컬에 반영된 상태에서 SVN working copy 파일을 저장했습니다. 되돌릴 때 이 작업 파일의 수정은 보관본으로 옮기고, 다른 파일의 수정은 그대로 둡니다. 작업 수정은 worktree 에서 하세요.`);
+        vscode.window.showWarningMessage(`#${st.no} 로컬 반영 중에 working copy 파일을 저장했습니다. 이 작업 파일의 수정은 되돌릴 때 보관본으로 옮기니 worktree에서 고치세요.`);
       }
     }));
     service.testResetAsking().catch((e) => log(`테스트 큐: ${e.message}`)).finally(tick);

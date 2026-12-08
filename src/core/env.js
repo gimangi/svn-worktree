@@ -25,14 +25,14 @@ const TORTOISE_CANDIDATES = [
 ];
 
 const GIT_MISSING_MESSAGE =
-  'Git for Windows가 설치되어 있지 않습니다. SVN Worktree는 Git for Windows가 필요합니다.\n' +
+  'Git for Windows가 설치되어 있지 않습니다.\n' +
   '설치: https://git-scm.com/download/win  또는 PowerShell에서 `winget install --id Git.Git -e`\n' +
-  '설치 후 VS Code를 다시 시작하세요. (다른 위치에 설치했다면 설정 svnwt.gitPath 지정)';
+  '설치 후 VS Code를 다시 시작하세요. 다른 위치에 설치했다면 svnwt.gitPath 설정에 경로를 지정하세요.';
 
 const SVN_MISSING_MESSAGE =
   'SVN 명령줄 클라이언트(svn.exe)를 찾을 수 없습니다.\n' +
-  'TortoiseSVN 설치 시 "command line client tools" 항목을 선택하거나, `winget install --id Slik.Subversion -e` 로 설치하세요.\n' +
-  '설치 후 VS Code를 다시 시작하세요. (다른 위치에 설치했다면 설정 svnwt.svnPath 지정)';
+  'TortoiseSVN 설치 시 "command line client tools" 항목을 선택하거나 `winget install --id Slik.Subversion -e`로 설치하세요.\n' +
+  '설치 후 VS Code를 다시 시작하세요. 다른 위치에 설치했다면 svnwt.svnPath 설정에 경로를 지정하세요.';
 
 function findOnPath(exe) {
   const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);

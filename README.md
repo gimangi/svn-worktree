@@ -5,7 +5,7 @@ SVN working copy 하나를 여러 작업이 같이 쓸 때 생기는 충돌을 �
 커밋 전에는 GitHub Pull Request처럼 변경 내용을 확인하고, 에이전트에게 리뷰를 맡길 수 있습니다. SVN 커밋은 사람이 합니다.
 
 ```
-SVN working copy (D:\svn\proj)            svnwt 저장 위치 (D:\svn\proj.svnwt\<scope>)
+SVN working copy (D:\svn\proj)            svnwt 저장 위치 (%LOCALAPPDATA%\svnwt\scopes\<scope>)
  └ trunk\app  ← scope (git 관리 범위)  ──►  repo.git   (svn-base 브랜치 = SVN BASE 상태)
                                           wt\1-fix-login\   ← task 1 worktree (Copilot 작업)
                                           wt\2-add-export\  ← task 2 worktree
@@ -32,15 +32,16 @@ Git/SVN이 없으면 확장이 설치 안내를 띄웁니다. 다른 위치에 �
 
 1. **scope 등록** — 활동 표시줄 *SVN Worktree* → *폴더를 scope로 등록* (탐색기 폴더 우클릭도 가능).
    큰 checkout 안에서 작업에 필요한 폴더만 고릅니다. 빌드가 `..\common` 같은 바깥 경로를 참조하면 *이 폴더 + 옆 폴더 연결*을 고르세요(옆 폴더를 복사하지 않고 junction으로 연결). 보통은 *이 폴더만* 으로 충분합니다.
+   scope가 없는 창에서 SVN working copy 폴더를 열면 시작할 때 등록할지 묻습니다.
    Copilot에게 "이 폴더를 svnwt scope로 등록해줘"라고 해도 됩니다.
 2. **작업 요청** — Copilot Chat(Agent 모드)에서 평소처럼 요청합니다. Copilot이 `svnwt_task_create`로 작업을 만들고, worktree가 작업 영역에 자동으로 추가되며, 그 안에서만 수정·빌드·커밋합니다.
    처음 도구를 쓸 때 승인 창이 뜨면 *항상 허용*을 선택하면 편합니다.
 3. **리뷰** — 트리에서 작업을 클릭하면 PR 형태의 리뷰 화면이 열립니다. 위쪽 상자에 작업 상태에 맞는 다음 단계 버튼이 있습니다.
    - *모든 변경 사항 보기*: 다중 파일 diff (SVN 기준 ↔ worktree)
-   - *Copilot 리뷰 요청*: 에이전트가 diff를 검토해 verdict·코멘트를 남기고 이 화면에 표시
+   - *Copilot 리뷰 요청*: 에이전트가 diff를 검토해 verdict·코멘트를 남기고 이 화면에 표시. 결과가 *변경 요청* 이면 *리뷰 지적 반영 요청* 으로 지적 내용을 에이전트에게 넘깁니다. 반영하지 않고 *커밋 준비* 를 누르면 한 번 확인합니다.
+   - 백그라운드 에이전트가 일하는 동안에는 지금 하는 단계, 승인을 기다리는 명령(*실행 / 거부*), *에이전트 중지* 가 상태 상자에 나오고, 끝나면 마지막 답변이 남습니다.
    - *테스트 화면*: 에이전트가 Playwright 등 UI 테스트를 worktree에서 돌린 뒤 `svnwt_task_attach_screenshots`로 첨부한 스크린샷·동영상과 통과/실패 (실행별로 보관)
-   - SVN 커밋 메시지 편집 (자동 저장)
-4. **로컬에 반영 (빌드까지)** — 로컬 IIS 처럼 SVN working copy 에서 도는 환경에서 확인하려면 리뷰 화면의 *로컬에 반영* 을 누릅니다.
+4. **로컬에 반영** — 로컬 IIS 처럼 SVN working copy 에서 도는 환경에서 확인하려면 리뷰 화면의 *로컬에 반영* 을 누릅니다.
    - 다른 로컬 변경은 잠시 빼 두고 SVN BASE 위에 이 작업만 올린 뒤 scope 의 빌드 명령을 실행합니다 (처음 반영할 때 한 번 묻고, scope 우클릭 *로컬 반영 빌드 명령 설정…* 으로 바꿈. scope 폴더에서 `cmd.exe` 로 실행).
    - 빼 둘 로컬 변경이 있으면 목록이 먼저 뜹니다. 체크한 파일은 빼 두지 않고 working copy 에 그대로 둡니다 (로컬 사이트용 설정 파일 등). 이 작업이 고치는 파일은 목록에 없고 항상 빼 둡니다. 체크한 파일은 scope 별로 기억해 다음에는 체크된 채로 뜨고, 에이전트의 테스트 요청으로 반영할 때는 묻지 않고 그대로 둡니다.
    - 확인한 뒤 *커밋 준비* 를 누르면 그대로 두었던 변경도 이때 빼 두고 changelist 만 붙입니다. TortoiseSVN 으로 바로 커밋해도 svnwt 가 감지해서 정리합니다. *되돌리기* 하면 빼 둔 변경이 그대로 돌아옵니다. 반영 중에 working copy 에서 고친 작업 파일은 보관본에 복사한 뒤 되돌립니다.
@@ -50,11 +51,11 @@ Git/SVN이 없으면 확장이 설치 안내를 띄웁니다. 다른 위치에 �
    - scope 안의 다른 로컬 변경(다른 작업, 직접 고친 것, 기존 changelist)은 잠시 따로 보관하고 SVN BASE 로 되돌립니다. scope 밖은 건드리지 않습니다.
    - 깨끗한 BASE 위에 git 의 **이 작업만** 올립니다. 커밋 창에는 이 작업 파일만 작업 이름 changelist (`svnwt-<번호>-<제목>`) 로 묶여 체크돼 있습니다. 커밋 메시지는 클립보드에 있습니다.
    - 오래 걸리면 진행 알림의 *취소* 로 멈출 수 있습니다 (빼 둔 변경을 되돌림). 단계별 진행과 실행한 svn/git 명령은 출력 패널 *SVN Worktree* 에 남습니다.
-   - 커밋이 감지되거나 *커밋 취소* 를 누르면, 보관했던 변경을 changelist 까지 그대로 되돌립니다. 커밋된 내용과 겹쳐 되돌릴 수 없는 파일은 보관본을 남기고 알려 줍니다.
+   - 커밋이 감지되거나 *커밋 준비 취소* 를 누르면, 보관했던 변경을 changelist 까지 그대로 되돌립니다. 커밋된 내용과 겹쳐 되돌릴 수 없는 파일은 보관본을 남기고 알려 줍니다.
    - 작업끼리 working copy 에서 부딪히지 않습니다. 막히는 경우는 SVN 에 새로 커밋된 내용과 같은 줄을 고쳤을 때뿐이며, 이때는 *rebase 후 커밋 준비* 로 이어집니다.
 6. **커밋 후 정리** — 커밋이 끝나면 두 가지를 따로 할 수 있습니다.
    - *SVN 남은 변경 정리…* (리뷰 화면, scope 우클릭, 명령 팔레트): scope 폴더에 남은 SVN 변경(되돌려 놓은 다른 로컬 수정, 커밋에서 뺀 파일 등)을 골라 버립니다. worktree 와 git 커밋은 그대로입니다. 버리기 전에 파일을 svnwt 저장 폴더의 `discarded\` 에 복사해 둡니다. 버전 관리 안 되는 파일은 기본으로 선택되지 않고, 커밋 대기 중인 작업 파일은 목록에서 빠집니다.
-   - *보관 (worktree 정리)*: worktree 폴더와 브랜치를 지우고 진행 중 목록에서 뺍니다. 커밋 기록(`refs/svnwt/archive/<작업>`)·리뷰·에이전트 대화·테스트 화면은 남아서 scope 아래 *보관된 작업* 에서 커밋별 diff 까지 볼 수 있습니다 (돋보기 버튼으로 제목 검색). 커밋하지 않은 worktree 변경은 커밋해서 같이 보관합니다. 완전히 지우려면 보관된 작업 우클릭 → *보관 기록 삭제*.
+   - *보관*: worktree 폴더와 브랜치를 지우고 진행 중 목록에서 뺍니다. 커밋 기록(`refs/svnwt/archive/<작업>`)·리뷰·에이전트 대화·테스트 화면은 남아서 scope 아래 *보관된 작업* 에서 커밋별 diff 까지 볼 수 있습니다 (돋보기 버튼으로 제목 검색). 커밋하지 않은 worktree 변경은 커밋해서 같이 보관합니다. 완전히 지우려면 보관된 작업 우클릭 → *보관 기록 삭제*.
 
 **일부만 고치거나 되돌리기** — 리뷰 화면에서 파일을 누르면 리뷰 화면이 있는 탭 그룹에 diff 가 전체 폭으로 열립니다 (양쪽 비교). 제목줄의 *이전/다음 변경 파일* 로 넘겨 보고 *리뷰 화면* 으로 돌아갑니다. 제목줄 *…* 메뉴의 *새 창으로 분리* 를 누르면 diff 전용 창에서 보고, 그 방식이 저장되어 다음에도 새 창에 열립니다 (*리뷰 화면 탭으로* 로 되돌림, 설정 `svnwt.diffPlacement`). diff 는 보기 전용으로 열리고, `Alt+E` (제목줄 연필 버튼) 로 편집 모드에 들어가면 오른쪽(worktree 의 실제 파일)을 바로 고칠 수 있습니다. 편집 모드에서는 변경 블록 사이의 화살표(*Revert Block*)로 그 부분만 SVN 기준으로 되돌릴 수 있습니다. 특정 부분을 에이전트에게 묻거나 고치게 하려면 그 줄을 선택하고 우클릭 → *이 부분 질문/수정 지시…* (파일·줄 위치, 선택한 코드, 그 부분 diff 가 같이 전달됨). 요청은 새 채팅 세션으로 열리고, Copilot / Local 중 어느 세션으로 열지는 상태 표시줄의 *svnwt: Copilot* / *svnwt: Local* 을 눌러 바꿉니다 (설정 `svnwt.chatSessionType`, 기본은 VS Code 의 새 채팅 기본값을 따름). 저장한 변경은 *커밋 준비* 때 함께 올라갑니다 (git 커밋 여부를 물어봄).
 
@@ -66,7 +67,7 @@ Git/SVN이 없으면 확장이 설치 안내를 띄웁니다. 다른 위치에 �
 
 **diff 는 보기 전용, 고칠 때만 편집 모드** — 작업 diff 는 읽기 전용으로 열립니다. 고치려면 `Alt+E` (제목줄의 연필 버튼) 로 편집 모드에 들어갑니다: 같은 탭, 같은 줄에서 오른쪽(worktree 파일)을 고칠 수 있고 탭 제목에 *편집* 이 붙습니다. 다시 `Alt+E` (자물쇠 버튼) 를 누르면 저장하고 보기 전용으로 돌아갑니다. 편집 모드는 `Alt+Shift+↓` / `↑` 로 파일을 넘겨도 유지되고, 리뷰 화면에서 새로 연 diff 는 다시 보기 전용입니다. *모든 변경 사항 보기* 에서는 커서가 있는 파일을 편집 모드의 단일 diff 로 엽니다. 보기 전용인 동안 오른쪽은 디스크의 파일을 그대로 보여 주므로 에이전트가 고치는 내용이 바로 반영되지만, 언어 확장 기능(정의로 이동 등)은 편집 모드에서만 동작합니다.
 
-**VS Code Agents 창** — Agents 창에서도 svnwt 가 켜지고 MCP 서버가 그 창의 세션에 등록됩니다 (VS Code 1.148 에서 확인). 그 창에는 확장의 사이드바 뷰와 상태 표시줄이 없어서 작업 트리 대신 명령 *SVN Worktree: 작업 목록* (`Ctrl+Alt+W`) 으로 작업을 고릅니다. 고르면 리뷰 화면이 열리고, 리뷰 화면·diff·알림은 편집기 창과 같습니다. Copilot 에 보내는 요청은 그 창의 새 세션으로 열립니다 (보고 있던 세션의 폴더·세션 종류). worktree 를 작업 영역에 추가하지는 않습니다.
+**VS Code Agents 창** — Agents 창에서도 svnwt 가 켜지고 MCP 서버가 그 창의 세션에 등록됩니다 (VS Code 1.148 에서 확인). 그 창에는 확장의 사이드바 뷰와 상태 표시줄이 없어서 작업 트리 대신 명령 *SVN Worktree: 작업 목록* (`Ctrl+Alt+W`) 으로 작업을 고릅니다. 고르면 리뷰 화면이 열리고, 리뷰 화면과 diff 는 그 세션의 *Changes* / *Files* 옆 탭으로 열립니다. diff 의 단축키(`Alt+↑/↓`, `Alt+E`, `Alt+Q`, `Esc`)와 알림은 편집기 창과 같습니다. 작업에 대한 요청(`Alt+Q` *질문/수정 지시*, *에이전트에게 맡기기*, 리뷰 반영·충돌 해결 요청, *채팅에서 이어가기*)은 지금 보이는 세션으로 보냅니다. 보이는 세션이 다른 작업의 것이거나 scope 와 무관한 폴더의 것이면 새 세션을 엽니다. 새 작업 요청과 *Copilot 리뷰 요청* 은 항상 새 세션입니다 (보고 있던 세션의 폴더·세션 종류). worktree 를 작업 영역에 추가하지는 않습니다. 창 제목 표시줄에 그 세션 작업의 버튼을 표시할 수 있습니다 (실험): 세션의 폴더가 작업 worktree 이거나, scope 의 working copy 이고 열린 작업이 하나이면 *리뷰 열기* 버튼이 보이고 옆의 화살표에 *로컬에 반영*, *커밋 준비* 등 트리의 작업 줄과 같은 명령과 *작업 목록* 이 있습니다. 열린 작업이 없거나 여러 개면 *작업 목록* 버튼만 보입니다. VS Code 제안 API 가 필요하므로 명령 *SVN Worktree: Agents 창 제목 표시줄에 버튼 표시 (실험)* 으로 `argv.json` 에 확장 ID 를 추가한 뒤 VS Code 를 다시 시작해야 합니다.
 
 **작업 이름 변경** — 트리에서 `F2`, 우클릭 *작업 이름 변경…*, 리뷰 화면 제목 옆 ✎. 브랜치와 worktree 폴더 이름은 그대로입니다.
 
@@ -82,7 +83,7 @@ Git/SVN이 없으면 확장이 설치 안내를 띄웁니다. 다른 위치에 �
 
 - **채팅**: Copilot Chat 에서 `@svnwt 할 일` → 새 작업(worktree)을 만들고 그 안에서 진행합니다. 같은 대화에서 이어서 말하면 같은 작업이 이어집니다.
   `/new` 새 작업으로 시작 · `/continue <번호> <지시>` 기존 작업 이어가기 · `/tasks` 작업 목록
-- **백그라운드**: SVN Worktree 트리의 ✨ *새 작업 (에이전트에게 맡기기)* → 할 일 입력. 트리에 *에이전트 실행 중 / 명령 승인 대기* 가 표시되고, 끝나면 알림이 옵니다. 우클릭 *에이전트에게 지시… / 에이전트 중지*.
+- **백그라운드**: SVN Worktree 트리의 ✨ *에이전트에게 새 작업 맡기기* → 할 일 입력. 트리에 *에이전트 실행 중 / 명령 승인 대기* 가 표시되고, 끝나면 알림이 옵니다. 우클릭 *에이전트에게 지시… / 에이전트 중지*.
   에이전트가 명령을 실행하려고 하면 알림으로 묻습니다 (*실행 / 이 작업에서 항상 허용 / 거부*). 창을 막지 않으므로 다른 작업을 계속 볼 수 있고, 알림이 사라졌으면 트리의 그 작업 행 ✓ 버튼(*에이전트 명령 승인…*)으로 답합니다.
 - **안전장치**: 파일 도구는 작업 worktree 밖(SVN 원본, junction 으로 연결된 폴더, `.git`)에 접근할 수 없습니다. `svn commit/revert/update…` 같은 쓰기 명령은 막혀 있고, 명령 실행은 승인 후에만 됩니다 (`svnwt.agent.commandApproval`). SVN 커밋은 항상 사람이 합니다.
 - **인코딩**: CP949·UTF-8(BOM)·CRLF 를 파일별로 보존합니다.
@@ -112,17 +113,32 @@ Git/SVN이 없으면 확장이 설치 안내를 띄웁니다. 다른 위치에 �
 
 ## Visual Studio 2026
 
-Visual Studio 2022 17.14 이상 / 2026의 Copilot Agent 모드는 MCP를 지원하므로 같은 도구를 쓸 수 있습니다.
+같은 PC에서 Visual Studio(2022 17.14 이상 / 2026)와 VS Code를 오가며 쓸 수 있습니다. Visual Studio에는 확장을 설치하지 않습니다. Visual Studio의 Copilot Chat이 VS Code와 같은 MCP 서버, 같은 작업 데이터(`%LOCALAPPDATA%\svnwt`)를 쓰므로 한쪽에서 만든 작업이 다른 쪽에 그대로 보입니다. 서버는 VS Code의 런타임으로 실행하므로 VS Code가 설치돼 있어야 합니다 (켜져 있을 필요는 없음).
 
-1. VS Code에서 명령 *SVN Worktree: Visual Studio용 MCP 설정 내보내기* 실행 → `%USERPROFILE%\.mcp.json`에 `svnwt` 서버가 등록됩니다.
-2. 솔루션 폴더의 `.github\copilot-instructions.md`에 `%LOCALAPPDATA%\svnwt\server\copilot-instructions.md` 내용을 넣습니다.
-3. Copilot Chat → Agent 모드 → 도구 목록에서 svnwt 확인.
+등록
 
-제약: Visual Studio Copilot은 열려 있는 솔루션/폴더의 파일을 편집하므로, 작업 worktree 폴더를 *폴더 열기*로 열어야 그 안에서 편집합니다. 리뷰 화면·트리 뷰는 VS Code에만 있습니다. (Visual Studio 실기 동작은 아직 검증하지 않았습니다.)
+1. Visual Studio가 설치돼 있고 scope가 있으면 VS Code가 한 번 묻습니다. *등록*을 누르면 사용자 폴더의 `.mcp.json`에 `svnwt` 서버를 추가합니다 (다른 서버 항목은 그대로). 나중에 하려면 명령 *SVN Worktree: Visual Studio Copilot Chat에 svnwt 등록*.
+2. Visual Studio를 다시 시작하고 Copilot Chat 에이전트 모드의 도구 목록에서 svnwt를 켭니다. Visual Studio는 새 MCP 서버의 도구를 꺼 둔 채로 추가합니다.
+
+확장을 업데이트하거나 git / svn 경로 설정을 바꾸면 등록 내용도 같이 갱신됩니다.
+
+쓰는 방법
+
+- **요청**: SVN working copy의 솔루션을 연 Visual Studio에서 Copilot Chat에 요청하면 작업(worktree)을 만들고 그 worktree의 솔루션을 새 Visual Studio 창으로 엽니다. Visual Studio의 에이전트는 열려 있는 솔루션 폴더의 파일만 고칠 수 있어서, 수정은 새 창의 Copilot Chat에서 이어서 요청합니다 (예: "작업 #12 진행해줘").
+- **변경 확인과 피드백**: "작업 #12 변경 보여줘" → 바뀐 파일을 Visual Studio 비교 창으로 엽니다 (왼쪽 SVN 기준, 오른쪽 작업 파일). 보고 나서 채팅에 고칠 점을 말하면 작업에 반영하고, 앞으로도 지킬 내용은 규칙으로 저장합니다.
+- **리뷰**: "작업 #12 리뷰해줘" → 결과가 채팅에 나오고 VS Code 리뷰 화면에도 기록됩니다.
+- VS Code에서 만든 작업을 Visual Studio에서 이어가려면 작업 목록에서 작업 우클릭 → *worktree를 Visual Studio에서 열기* (솔루션이 여러 개면 고름).
+
+VS Code에서 하는 것: 리뷰 화면, *로컬에 반영*, *커밋 준비*, 규칙 관리. 에이전트의 로컬 테스트 요청을 허용할지도 VS Code에서 묻습니다. `@svnwt` 에이전트와 백그라운드 에이전트는 Visual Studio에 없습니다. Visual Studio에서 만든 작업의 worktree는 VS Code 작업 영역에 자동으로 추가하지 않습니다.
+
+Visual Studio 전용 도구: `svnwt_task_open` (worktree를 Visual Studio로 열기), `svnwt_task_show_changes` (변경을 비교 창으로 보기). VS Code에는 보이지 않습니다.
+
+Visual Studio의 Copilot이 워크플로를 따르지 않으면 솔루션 폴더의 `.github\copilot-instructions.md`에 `%LOCALAPPDATA%\svnwt\server\copilot-instructions.md` 내용을 넣습니다. Visual Studio 쪽 동작은 Microsoft 문서를 근거로 만들었고, 실제 Visual Studio에서는 아직 검증하지 않았습니다.
 
 ## 동작 방식 / 주의
 
-- git 저장소와 worktree는 SVN working copy **밖**(`<wc>.svnwt\`)에 만들어집니다. SVN 쪽에 `.git`이나 미버전 파일이 생기지 않습니다.
+- git 저장소와 worktree는 SVN working copy **밖**(`%LOCALAPPDATA%\svnwt\scopes\<scope>\`)에 만들어집니다. SVN 쪽에 `.git`이나 미버전 파일이 생기지 않습니다. worktree 는 scope 폴더 전체를 작업마다 체크아웃하므로 C: 용량이 부족하거나 빌드가 경로 길이 제한에 걸리면 설정 `svnwt.storageFolder` 로 다른 폴더(예: `D:\svnwt`)를 지정합니다. 이전 버전에서 working copy 옆 `<wc>.svnwt\` 에 만든 scope 는 옮길지 한 번 묻습니다 (명령 *SVN Worktree: scope 저장 위치 옮기기*).
+- 보관한 작업의 worktree 폴더를 다른 프로그램이 쓰고 있어 못 지웠으면, 쓰는 프로그램이 끝난 뒤 백그라운드에서 지웁니다. SVN 커밋이 끝난 작업은 보관할지 묻고, 설정 `svnwt.archiveAfterCommit` 을 `always` 로 두면 묻지 않고 보관합니다.
 - `svn-base`는 SVN BASE(pristine) 상태입니다. working copy에서 로컬 수정된 파일은 `svn cat -r BASE` 내용으로 기록합니다.
 - 바이트 그대로 보존: CRLF, CP949/UTF-8, `$Id$` 키워드 확장 상태가 SVN과 동일합니다 (`core.autocrlf=false`, `* -text`).
 - `svn:ignore`, `svn:global-ignores`는 git exclude로 변환되어 빌드 산출물이 커밋되지 않습니다.
@@ -140,7 +156,7 @@ scripts\run-scenario.cmd           # 에이전트 3개 동시 작업 시나리�
 scripts\run-ui-test.cmd            # 격리 VS Code 를 CDP 로 조작하는 UI 테스트 → docs\ui-test\report.html
 test\agent.js                      # 에이전트 루프 (가짜 모델, 실제 SVN 저장소)
 test\svn-watch.js, test\notify.js  # 백그라운드 SVN 확인, 지난 알림의 버튼 (VS Code 없이)
-test\agents-window.js              # Agents 창 구분·새 세션·작업 목록 행 (VS Code 없이)
+test\agents-window.js              # Agents 창 구분·새 세션·보이는 세션에 보내기·작업 목록 행·세션의 작업·argv.json (VS Code 없이)
 test\participant.js                # @svnwt 채팅 참가자·Chat 세션 목록 등록 (VS Code 없이)
 test\ui\restart-restore.js         # 창 다시 로드·확장 다시 시작 뒤 리뷰·diff 탭, 첫 작업 흐름
 test\ui\diff-readonly.js           # 작업 diff 보기 전용·편집 모드, 업그레이드 직후의 diff 탭·단축키

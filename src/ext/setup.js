@@ -1,10 +1,11 @@
 'use strict';
 const vscode = require('vscode');
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const store = require('../core/store');
+const visualStudio = require('../core/visualStudio');
 const { AGENT_INSTRUCTIONS } = require('../mcp/instructions');
+const { VS_WORKFLOW } = require('../mcp/vsTools');
 
 /** Node runtime for the MCP server: the VS Code binary itself in ELECTRON_RUN_AS_NODE mode (no Node install needed). */
 function nodeRuntime() {
@@ -49,7 +50,8 @@ function deployServer(ctx) {
   const node = nodeRuntime();
   fs.writeFileSync(path.join(dest, 'svnwt.cmd'),
     `@echo off\r\nsetlocal\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${node}" "%~dp0src\\mcp\\server.js" %*\r\n`, 'utf8');
-  fs.writeFileSync(path.join(dest, 'copilot-instructions.md'), AGENT_INSTRUCTIONS, 'utf8');
+  // for Visual Studio (a solution's .github\copilot-instructions.md), should its Copilot not follow the tool results
+  fs.writeFileSync(path.join(dest, 'copilot-instructions.md'), AGENT_INSTRUCTIONS + VS_WORKFLOW, 'utf8');
   fs.writeFileSync(stamp, version, 'utf8');
   return dest;
 }
@@ -163,23 +165,13 @@ function installAgents(ctx, { force = false } = {}) {
   return res;
 }
 
-/** Write/merge %USERPROFILE%\.mcp.json (global MCP config read by Visual Studio 2022 17.14+ / 2026). */
-function exportVisualStudio(ctx) {
+/**
+ * svnwt's entry for %USERPROFILE%\.mcp.json, the MCP config Visual Studio 2022 17.14+ / 2026 reads: the server copy
+ * in the stable folder (not the extension folder, whose name changes with every version), run by this VS Code.
+ */
+function visualStudioEntry(ctx) {
   const dest = deployServer(ctx);
-  const file = path.join(os.homedir(), '.mcp.json');
-  let cfg = {};
-  if (fs.existsSync(file)) {
-    try { cfg = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw new Error(`${file} 을(를) 읽을 수 없습니다: ${e.message}`); }
-  }
-  cfg.servers = cfg.servers || {};
-  cfg.servers.svnwt = {
-    type: 'stdio',
-    command: nodeRuntime(),
-    args: [path.join(dest, 'src', 'mcp', 'server.js')],
-    env: Object.assign({ ELECTRON_RUN_AS_NODE: '1' }, toolEnv()),
-  };
-  fs.writeFileSync(file, JSON.stringify(cfg, null, 2), 'utf8');
-  return { file, serverDir: dest, instructions: path.join(dest, 'copilot-instructions.md') };
+  return visualStudio.mcpEntry({ node: nodeRuntime(), serverJs: path.join(dest, 'src', 'mcp', 'server.js'), env: toolEnv() });
 }
 
-module.exports = { nodeRuntime, toolEnv, applyToolEnv, deployServer, installInstructions, installRules, instructionFiles, installAgents, exportVisualStudio, userPromptsDir };
+module.exports = { nodeRuntime, toolEnv, applyToolEnv, deployServer, installInstructions, installRules, instructionFiles, installAgents, visualStudioEntry, userPromptsDir };

@@ -18,7 +18,7 @@ function createCappedOutput(vscode, name, { max = 20000, keep = 5000 } = {}) {
     if (lines.length <= max) return;
     dropped += lines.length - keep;
     lines = lines.slice(-keep);
-    const head = `… 오래된 출력 ${dropped.toLocaleString()}줄은 VS Code 메모리를 아끼려고 지웠습니다 (빌드 전체 로그는 svnwt 홈의 builds 폴더).`;
+    const head = `… 오래된 출력 ${dropped.toLocaleString()}줄을 지웠습니다. 빌드 전체 로그는 svnwt 홈의 builds 폴더에 있습니다.`;
     const text = `${head}\n${lines.join('\n')}\n${cur}`;
     if (typeof ch.replace === 'function') ch.replace(text);
     else { ch.clear(); ch.append(text); }

@@ -3,11 +3,11 @@ const vscode = require('vscode');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { Service, isInside } = require('../core/service');
+const { Service, isInside, svnWcOf } = require('../core/service');
 const env = require('../core/env');
 const proc = require('../core/proc');
 const store = require('../core/store');
-const { TaskTree } = require('./tree');
+const { TaskTree, stateLabel } = require('./tree');
 const { GitFs, SCHEME } = require('./gitfs');
 const { ReviewPanel } = require('./review');
 const setup = require('./setup');
@@ -20,14 +20,21 @@ const unsaved = require('./unsaved');
 const { createNotify, createTaskStates } = require('./notify');
 const { shortStep, shortCommand } = require('./steps');
 const agentsWindow = require('./agentsWindow');
+const proposedApi = require('./proposedApi');
+const { createSelfUpdate } = require('./selfUpdate');
+const { createHousekeeping } = require('./housekeeping');
+const { createVisualStudio } = require('./visualStudio');
 
 const { unlessStale } = createNotify(vscode);
 let taskState = null; // why a late answer no longer applies (src/ext/notify.js), set in activate
 
 let service;
 let svnWatch = null;
+let housekeeping = null; // 남은 worktree 정리, 저장 위치 이동, 커밋 완료 작업 보관 (src/ext/housekeeping.js)
 let localApply = null; // 로컬 반영 (src/ext/localApply.js)
 let memoryGuard = null; // VS Code 창 메모리 (src/ext/memoryGuard.js)
+let selfUpdate = null; // SVN 폴더에서 새 VSIX 설치 (src/ext/selfUpdate.js)
+let visualStudio = null; // 같은 PC 의 Visual Studio: MCP 등록, worktree 열기 (src/ext/visualStudio.js)
 let taskView = null;
 let treeTaskId = null; // last task selected in the tree (the tree's own selection is lost when it refreshes)
 let tree;
@@ -43,25 +50,61 @@ function taskIdOf(arg) {
   if (typeof arg === 'string') return arg;
   if (arg.task && arg.task.id) return arg.task.id;
   if (arg.id && arg.branch) return arg.id;
-  if (arg instanceof vscode.Uri) return arg.fsPath;
+  // a file or folder of a worktree. The menus of the Agents window pass the session's resource: that names no task
+  if (arg instanceof vscode.Uri) {
+    if (arg.scheme !== 'file') return null;
+    try { const hit = service.findByPath(arg.fsPath); return hit.task ? hit.task.id : null; } catch (_) { return null; }
+  }
   return null;
+}
+
+// Agents window: the task of the shown session (src/ext/agentsWindow.js sessionTarget). Its button in the title bar
+// is shown on the context key svnwt.sessionTask and runs the usual commands, which then mean this task.
+let sessionTgt = { kind: 'none' };
+let sessionCtx = null; // the value the context key has now
+function syncSessionTask() {
+  if (!agentsWindow.isAgentsWindow(vscode)) return;
+  let v = '';
+  try {
+    const folders = (vscode.workspace.workspaceFolders || []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath);
+    sessionTgt = agentsWindow.sessionTarget(service, folders);
+    v = agentsWindow.sessionContext(service, sessionTgt);
+  } catch (e) {
+    sessionTgt = { kind: 'none' };
+    log(`Agents 창: 세션의 작업을 알 수 없습니다 (${e.message})`);
+  }
+  if (v === sessionCtx) return;
+  sessionCtx = v;
+  vscode.commands.executeCommand('setContext', 'svnwt.sessionTask', v);
+}
+/** Agents window: a request about `task` goes into the session on screen (agentsWindow.requestInShownSession). */
+function inShownSession(task) {
+  syncSessionTask();
+  return agentsWindow.requestInShownSession(sessionTgt, task);
+}
+/** @returns {object|null} null in an editor window, and when the session's folder is no scope / has several open tasks */
+function sessionTask() {
+  syncSessionTask();
+  return sessionTgt.kind === 'task' ? sessionTgt.task : null;
 }
 
 async function pickTask(arg, filter) {
   const id = taskIdOf(arg);
   if (id) return service.resolveTask(id).task;
   const tasks = service.listTasks().filter((t) => !filter || filter(t));
+  const ofSession = sessionTask();
+  if (ofSession) { const t = tasks.find((x) => x.id === ofSession.id); if (t) return t; }
   // Active editor inside a worktree => that task.
   const ed = vscode.window.activeTextEditor;
   if (ed && ed.document.uri.scheme === 'file') {
     const hit = service.findByPath(ed.document.uri.fsPath);
     if (hit.task && tasks.some((t) => t.id === hit.task.id)) return hit.task;
   }
-  if (!tasks.length) throw new Error('해당하는 작업이 없습니다.');
+  if (!tasks.length) throw new Error('이 명령을 쓸 수 있는 작업이 없습니다.');
   if (tasks.length === 1) return tasks[0];
   // a command run again after "저장하고 계속": the task picked the first time
   if (pickTask.reuse && tasks.some((t) => t.id === pickTask.reuse)) return service.resolveTask(pickTask.reuse).task;
-  const pick = await vscode.window.showQuickPick(tasks.map((t) => ({ label: `#${t.no} ${t.title}`, description: t.status, detail: t.workPath, t })), { placeHolder: '작업 선택' });
+  const pick = await vscode.window.showQuickPick(tasks.map((t) => ({ label: `#${t.no} ${t.title}`, description: stateLabel(t), detail: t.workPath, t })), { placeHolder: '작업 선택' });
   if (!pick) throw new Error('취소됨');
   pickTask.last = pick.t.id;
   return pick.t;
@@ -71,7 +114,7 @@ async function pickScope(arg) {
   if (arg && arg.scope && arg.scope.id) return arg.scope;
   if (arg && arg.kind === 'task') return service.resolveScope(arg.task.scopeId);
   const scopes = service.listScopes();
-  if (!scopes.length) throw new Error('등록된 scope가 없습니다. 먼저 "폴더를 scope로 등록"을 실행하세요.');
+  if (!scopes.length) throw Object.assign(new Error('등록된 scope가 없습니다.'), { code: 'NO_SCOPE' });
   const ed = vscode.window.activeTextEditor;
   if (ed && ed.document.uri.scheme === 'file') {
     const hit = service.findByPath(ed.document.uri.fsPath);
@@ -87,6 +130,7 @@ function refreshAll() {
   if (tree) tree.refresh();
   ReviewPanel.refreshAll();
   syncWelcome();
+  syncSessionTask();
 }
 
 /**
@@ -127,7 +171,7 @@ function withSteps(title, cancellable, fn) {
     service.onProgress = (m) => { step = shortStep(m) || step; show(); };
     const show = () => {
       const slow = proc.inFlight().sort((a, b) => b.ms - a.ms)[0];
-      const cmd = slow && slow.ms > 2000 ? ` — ${shortCommand(slow.line)} ${Math.round(slow.ms / 1000)}초째` : '';
+      const cmd = slow && slow.ms > 2000 ? ` · ${shortCommand(slow.line)} ${Math.round(slow.ms / 1000)}초째` : '';
       progress.report({ message: `${Math.round((Date.now() - t0) / 1000)}초 · ${step || '시작'}${cmd}` });
     };
     const tick = setInterval(show, 1000);
@@ -135,7 +179,7 @@ function withSteps(title, cancellable, fn) {
       ct.onCancellationRequested(() => {
         token.cancelled = true;
         log(`${title} 취소 요청: 실행 중인 명령 ${proc.killAll()}개 중지, 원래 상태로 되돌리는 중`);
-        vscode.window.showInformationMessage('취소하는 중입니다. 빼 두었던 변경을 되돌린 뒤 끝납니다.');
+        vscode.window.showInformationMessage('취소하는 중입니다. 빼 둔 변경을 되돌린 뒤 끝납니다.');
       });
     }
     return Promise.resolve().then(() => fn(token)).finally(() => { clearInterval(tick); service.onProgress = prev; });
@@ -193,7 +237,7 @@ function offerCreated(t, { added, title, description }) {
   const agents = agentsWindow.isAgentsWindow(vscode); // no worktree folders in that window's workspace
   const actions = ['Copilot으로 진행', ...(added || agents ? [] : ['작업 영역에 추가']), '새 창에서 열기'];
   unlessStale(vscode.window.showInformationMessage(
-    `작업 #${t.no} "${t.title}"을(를) 만들었습니다.${added ? ' worktree 를 작업 영역에 추가했습니다.' : ''}`, ...actions), () => taskState.open(t)).then(async (a) => {
+    `#${t.no} "${t.title}" 작업을 ${added ? '만들고 worktree를 작업 영역에 추가했습니다.' : '만들었습니다.'}`, ...actions), () => taskState.open(t)).then(async (a) => {
     if (a === '작업 영역에 추가') addToWorkspace(t);
     if (a === '새 창에서 열기') vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(t.workPath), { forceNewWindow: true });
     if (a === 'Copilot으로 진행') {
@@ -224,7 +268,7 @@ async function resumeAfterRestart(ctx, agentReady) {
       else if (r.kind === 'chat') {
         // the chat request was cut off by the restart: it cannot be continued from here, only asked again
         const a = await unlessStale(vscode.window.showInformationMessage(
-          `작업 #${t.no} 을(를) 만들면서 창이 작업 영역으로 바뀌어 채팅 요청이 중단됐습니다. 같은 요청으로 이어서 진행할까요?`, '채팅에서 이어가기', '백그라운드로 진행'), () => taskState.open(t));
+          `#${t.no} 창이 작업 영역으로 바뀌어 채팅 요청이 중단됐습니다. 같은 요청으로 이어서 할까요?`, '채팅에서 이어가기', '백그라운드로 진행'), () => taskState.open(t));
         if (a === '채팅에서 이어가기') await vscode.commands.executeCommand('workbench.action.chat.open', { query: `@svnwt /continue ${t.no} ${r.prompt}` });
         if (a === '백그라운드로 진행') { const ag = await agentReady; if (ag) await ag.runBackground(t.id, r.prompt); }
       }
@@ -286,12 +330,14 @@ async function autoAddWorktrees(ctx) {
   const fresh = service.listTasks().filter((t) => !seen.has(t.id) && t.status === 'active' && Date.now() - Date.parse(t.createdAt) < 5 * 60 * 1000);
   for (const t of fresh) {
     seen.add(t.id);
+    // made by Copilot in Visual Studio: it is worked on there (a folder added here would also reload a single-folder window)
+    if (t.client === 'visualstudio') continue;
     let scope;
     try { scope = service.resolveScope(t.scopeId); } catch (_) { continue; }
     const related = folders.some((f) => isInside(f, scope.svnPath) || isInside(scope.svnPath, f) || isInside(f, scope.worktreeRoot));
     if (!related || workspaceHas(t.workPath) >= 0) continue;
     if (mode === 'ask') {
-      const a = await unlessStale(vscode.window.showInformationMessage(`새 작업 #${t.no} "${t.title}" 의 worktree를 작업 영역에 추가할까요?`, '추가', '건너뛰기'), (x) => (x === '추가' ? taskState.open(t) : null));
+      const a = await unlessStale(vscode.window.showInformationMessage(`새 작업 #${t.no} "${t.title}"의 worktree를 작업 영역에 추가할까요?`, '추가', '건너뛰기'), (x) => (x === '추가' ? taskState.open(t) : null));
       if (a !== '추가') continue;
     }
     log(`worktree 추가: ${t.workPath}`);
@@ -371,7 +417,7 @@ async function offerSideBySide(width) {
     const limit = Number(cfg.get('renderSideBySideInlineBreakpoint')) || 900;
     if (!(width > 0) || width > limit) return;
     await extCtx.globalState.update('diffSideBySideAsked', true);
-    const a = await vscode.window.showInformationMessage('편집기 칸이 좁으면 VS Code 가 diff 를 한 줄로 합쳐 보여 줍니다. 좁아도 항상 좌우로 볼까요? (VS Code 설정 diffEditor.useInlineViewWhenSpaceIsLimited 를 끕니다)', '항상 좌우로', '그대로');
+    const a = await vscode.window.showInformationMessage('칸이 좁아 diff가 한 줄로 합쳐졌습니다. 항상 좌우로 볼까요? (diffEditor.useInlineViewWhenSpaceIsLimited 설정을 끕니다)', '항상 좌우로', '그대로');
     if (a === '항상 좌우로') await cfg.update('useInlineViewWhenSpaceIsLimited', false, vscode.ConfigurationTarget.Global);
   } catch (_) { /* optional */ }
 }
@@ -446,7 +492,7 @@ async function addNavKeysToUser(conflicts) {
     ed = null;
     await new Promise((r) => setTimeout(r, 100));
   }
-  if (!ed) throw new Error('keybindings.json 을 열지 못했습니다');
+  if (!ed) throw new Error('keybindings.json을 열지 못했습니다');
   const doc = ed.document;
   const text = doc.getText();
   const plain = stripJsonComments(text);
@@ -460,12 +506,12 @@ async function addNavKeysToUser(conflicts) {
       const comma = before.endsWith('[') || before.endsWith(',') ? '' : ',';
       eb.insert(doc.positionAt(end), `${comma}\n  ${NAV_KEYS_MARK} (다른 확장의 같은 단축키보다 먼저)\n${body}\n`);
     });
-    if (!ok) throw new Error('keybindings.json 을 고치지 못했습니다');
+    if (!ok) throw new Error('keybindings.json을 고치지 못했습니다');
     await doc.save();
   }
   if (vscode.window.activeTextEditor && vscode.window.activeTextEditor.document === doc) await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
   log(`사용자 단축키에 추가: ${add.map((b) => `${platKey(b)} → ${b.command}`).join(', ') || '(이미 있음)'}`);
-  vscode.window.showInformationMessage(`사용자 단축키(keybindings.json)에 추가했습니다: ${mine.map((b) => keyLabel(normKey(platKey(b)))).join(', ')}. svnwt diff 에서만 쓰고, 다른 곳에서는 원래 단축키가 동작합니다.`);
+  vscode.window.showInformationMessage(`사용자 단축키(keybindings.json)에 추가했습니다: ${mine.map((b) => keyLabel(normKey(platKey(b)))).join(', ')}. svnwt diff에서만 동작합니다.`);
 }
 /** Asked once per set of extensions and keys they take from the diff. */
 async function offerNavKeys() {
@@ -480,7 +526,7 @@ async function offerNavKeys() {
     const name = (e) => { const n = e.packageJSON.displayName; return n && !/^%.*%$/.test(n) ? n : e.id; };
     const names = [...new Set(c.map((x) => name(x.ext)))].join(', ');
     const keys = [...new Set(c.map((x) => keyLabel(x.key)))].join(', ');
-    const a = await vscode.window.showInformationMessage(`${names} 확장이 ${keys} 를 먼저 가져가서 svnwt diff 에서 이 단축키가 동작하지 않습니다. svnwt diff 에서만 svnwt 가 쓰도록 사용자 단축키(keybindings.json)에 추가할까요? 다른 곳에서는 그 확장의 단축키가 그대로 동작합니다.`, '추가', '그대로');
+    const a = await vscode.window.showInformationMessage(`${names} 확장이 ${keys} 단축키를 먼저 가져가 svnwt diff에서 동작하지 않습니다. svnwt diff에서만 쓰도록 사용자 단축키(keybindings.json)에 추가할까요?`, '추가', '그대로');
     if (a === '추가') await addNavKeysToUser(c);
   } catch (e) { log('단축키 충돌 확인: ' + e.message); vscode.window.showWarningMessage('사용자 단축키에 추가하지 못했습니다: ' + e.message); }
 }
@@ -610,7 +656,7 @@ async function openFileDiff(taskId, f, opts = {}) {
 
 async function moveDiffToNewWindow() {
   try { await vscode.commands.executeCommand('workbench.action.moveEditorToNewWindow'); return true; } catch (_) {
-    vscode.window.showWarningMessage('이 VS Code 버전은 편집기를 새 창으로 옮기지 못합니다 (1.85 이상 필요). 리뷰 화면 탭에 엽니다.');
+    vscode.window.showWarningMessage('VS Code 1.85 이상에서만 diff를 새 창으로 옮길 수 있습니다. 리뷰 화면 탭에 엽니다.');
     await setDiffPlacement('review');
     return false;
   }
@@ -639,7 +685,7 @@ async function stepDiff(delta, edge) {
     { preview: true, viewColumn: home ? home.viewColumn : vscode.ViewColumn.Active });
   if (right.scheme === 'file') unsaved.warnStale({ uri: right }, { force: true });
   updateDiffNavContext();
-  if (n > 1 && ((delta > 0 && i === 0) || (delta < 0 && i === n - 1))) vscode.window.setStatusBarMessage(delta > 0 ? '마지막 파일 다음: 첫 파일로 돌아왔습니다.' : '첫 파일 이전: 마지막 파일로 갔습니다.', 3000);
+  if (n > 1 && ((delta > 0 && i === 0) || (delta < 0 && i === n - 1))) vscode.window.setStatusBarMessage(delta > 0 ? '첫 파일로 돌아왔습니다.' : '마지막 파일로 넘어갔습니다.', 3000);
   if (edge) await gotoChange(edge);
 }
 
@@ -707,7 +753,7 @@ async function setDiffEdit(edit, { legacy = false } = {}) {
     const { taskId, files, index } = diffNav;
     const f = files[index];
     const { scope, task } = service.resolveTask(taskId);
-    if (edit && !k.canEdit) { vscode.window.showInformationMessage(task.status === 'archived' ? '보관된 작업의 diff 는 편집할 수 없습니다.' : '삭제된 파일의 diff 는 편집할 수 없습니다.'); return; }
+    if (edit && !k.canEdit) { vscode.window.showInformationMessage(task.status === 'archived' ? '보관된 작업의 diff는 편집할 수 없습니다.' : '삭제된 파일의 diff는 편집할 수 없습니다.'); return; }
     if (!edit && doc && doc.isDirty) {
       if (!(await doc.save())) { vscode.window.showWarningMessage(`${path.basename(doc.fileName)}: 저장하지 못해 편집 모드로 남습니다.`); return; }
       vscode.window.setStatusBarMessage(`${path.basename(doc.fileName)} 저장함`, 3000);
@@ -731,7 +777,7 @@ async function setDiffEdit(edit, { legacy = false } = {}) {
       if (old) await vscode.window.tabGroups.close(old, true);
     }
     if (right.scheme === 'file') unsaved.warnStale({ uri: right }, { force: true });
-    if (!legacy) vscode.window.setStatusBarMessage(edit ? '편집 모드: diff 오른쪽에서 파일을 고칩니다. Alt+E 로 보기 전용' : '보기 전용', 4000);
+    if (!legacy) vscode.window.setStatusBarMessage(edit ? '편집 모드: diff 오른쪽에서 고칩니다. Alt+E로 보기 전용' : '보기 전용', 4000);
   } catch (e) { log('diff 모드 전환: ' + e.message); } finally {
     switchingDiff = false;
     if (switched) updateDiffNavContext();
@@ -743,7 +789,7 @@ async function editFromChanges() {
   const taskId = changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab);
   if (!taskId) return;
   const { task } = service.resolveTask(taskId);
-  if (task.status === 'archived') { vscode.window.showInformationMessage('보관된 작업의 diff 는 편집할 수 없습니다.'); return; }
+  if (task.status === 'archived') { vscode.window.showInformationMessage('보관된 작업의 diff는 편집할 수 없습니다.'); return; }
   const info = await service.taskInfo(task.id, { checkSvn: false });
   const files = (info.files || []).filter((x) => x.status !== 'D');
   const ed = vscode.window.activeTextEditor;
@@ -830,9 +876,9 @@ async function hunksAround(taskId, rel, from, to) {
 
 async function askAboutSelection() {
   const ed = vscode.window.activeTextEditor;
-  if (!ed) { vscode.window.showInformationMessage('질문할 코드를 편집기나 diff 에서 선택하세요.'); return; }
+  if (!ed) { vscode.window.showInformationMessage('질문할 코드를 편집기나 diff에서 선택하세요.'); return; }
   const where = await taskOfEditor(ed);
-  if (!where) { vscode.window.showInformationMessage('SVN Worktree 작업의 파일이 아닙니다. 리뷰 화면에서 파일 diff 를 연 뒤 선택하세요.'); return; }
+  if (!where) { vscode.window.showInformationMessage('작업 파일이 아닙니다. 리뷰 화면에서 파일 diff를 연 뒤 선택하세요.'); return; }
   const { task, rel } = where;
   const sel = ed.selection;
   const from = sel.start.line + 1;
@@ -841,7 +887,8 @@ async function askAboutSelection() {
   const svnSide = ed.document.uri.scheme === SCHEME && !GitFs.parse(ed.document.uri).work;
   const side = svnSide ? ' (SVN 기준 쪽)' : '';
   const text = await vscode.window.showInputBox({
-    title: `#${task.no} ${rel}:${from}${to !== from ? `-${to}` : ''}${side} — 질문하거나 고칠 내용`,
+    title: `#${task.no} ${rel}:${from}${to !== from ? `-${to}` : ''}${side}: 질문하거나 고칠 내용`,
+    prompt: `${(await taskRequestTarget(task)).label}에 보냅니다 (svnwt.reviewAskTarget 설정)`,
     placeHolder: '예: 이 조건이 왜 필요해? / 여기 null 체크 추가하고 커밋해줘',
     ignoreFocusOut: true,
   });
@@ -861,15 +908,33 @@ async function askAboutSelection() {
     `요청: ${text.trim()}`,
     '(질문이면 코드를 고치지 말고 답만. 고치라는 요청이면 이 작업 worktree 에서 고치고 커밋)',
   ].join('\n');
+  await sendTaskRequest(task, prompt);
+}
+
+/** Where a request about a task goes (setting svnwt.reviewAskTarget), as the input box says before it is sent. */
+async function taskRequestTarget(task) {
   const target = vscode.workspace.getConfiguration('svnwt').get('reviewAskTarget') || 'chat';
-  if (target === 'background') {
+  if (target === 'background') return { kind: 'background', label: '백그라운드 에이전트' };
+  const session = await chatSessionTarget();
+  if (session === 'agents') return { kind: 'copilot', label: inShownSession(task) ? '지금 보이는 세션' : 'Agents 창의 새 세션' };
+  if (target === 'copilot' || session !== 'local') return { kind: 'copilot', label: session === 'copilot' ? 'Copilot 세션' : 'Copilot Chat' };
+  return { kind: 'local', label: '채팅 @svnwt' };
+}
+
+/**
+ * Send `prompt` about `task` to the agent of the user's choice: the background agent, a Copilot chat (MCP tools),
+ * or @svnwt in a Local chat session (continues the task's own conversation).
+ */
+async function sendTaskRequest(task, prompt) {
+  const { kind } = await taskRequestTarget(task);
+  if (kind === 'background') {
     await vscode.commands.executeCommand('svnwt.agent.instruct', task.id, prompt);
     vscode.commands.executeCommand('svnwt.openReview', task.id);
     return;
   }
   // @svnwt (the extension's chat participant) answers only in Local sessions: a Copilot session gets the plain request
-  if (target === 'copilot' || await chatSessionTarget() !== 'local') {
-    await openChat(`SVN Worktree 작업 #${task.no} "${task.title}" (worktree: ${task.workPath}) 에 대한 요청입니다. svnwt 규칙대로 이 worktree 에서만 작업하세요. ${RULES_FIRST}\n\n${prompt}`);
+  if (kind === 'copilot') {
+    await openChat(`SVN Worktree 작업 #${task.no} "${task.title}" (worktree: ${task.workPath}) 에 대한 요청입니다. svnwt 규칙대로 이 worktree 에서만 작업하세요. ${RULES_FIRST}\n\n${prompt}`, { task });
     return;
   }
   const query = `@svnwt /continue ${task.no} ${prompt}`;
@@ -910,19 +975,19 @@ async function openTaskFile(taskId, rel, line, opts = {}) {
 async function checkEnvironment(showOk) {
   const e = await env.detect(true);
   if (!e.git) {
-    const a = await vscode.window.showErrorMessage('SVN Worktree: Git for Windows가 설치되어 있지 않습니다. 설치 후 VS Code를 다시 시작하세요.', 'Git for Windows 다운로드', 'winget 명령 복사', '경로 설정');
+    const a = await vscode.window.showErrorMessage('Git for Windows가 없습니다. 설치한 뒤 VS Code를 다시 시작하세요.', 'Git for Windows 다운로드', 'winget 명령 복사', '경로 설정');
     if (a === 'Git for Windows 다운로드') vscode.env.openExternal(vscode.Uri.parse('https://git-scm.com/download/win'));
     if (a === 'winget 명령 복사') { await vscode.env.clipboard.writeText('winget install --id Git.Git -e'); vscode.window.showInformationMessage('복사했습니다. PowerShell에 붙여 넣어 실행하세요.'); }
     if (a === '경로 설정') vscode.commands.executeCommand('workbench.action.openSettings', 'svnwt.gitPath');
   }
   if (!e.svn) {
-    const a = await vscode.window.showErrorMessage('SVN Worktree: svn.exe(명령줄 클라이언트)를 찾을 수 없습니다. TortoiseSVN 설치 시 "command line client tools"를 선택하세요.', 'TortoiseSVN 다운로드', 'winget 명령 복사', '경로 설정');
+    const a = await vscode.window.showErrorMessage('svn.exe를 찾을 수 없습니다. TortoiseSVN을 설치할 때 "command line client tools"를 선택하세요.', 'TortoiseSVN 다운로드', 'winget 명령 복사', '경로 설정');
     if (a === 'TortoiseSVN 다운로드') vscode.env.openExternal(vscode.Uri.parse('https://tortoisesvn.net/downloads.html'));
     if (a === 'winget 명령 복사') { await vscode.env.clipboard.writeText('winget install --id TortoiseSVN.TortoiseSVN -e --override "/passive ADDLOCAL=ALL"'); vscode.window.showInformationMessage('복사했습니다. PowerShell에 붙여 넣어 실행하세요.'); }
     if (a === '경로 설정') vscode.commands.executeCommand('workbench.action.openSettings', 'svnwt.svnPath');
   }
   if (e.git && e.svn && showOk) {
-    vscode.window.showInformationMessage(`SVN Worktree 환경 정상 — ${e.git.version} / svn ${e.svn.version}${e.tortoiseProc ? ' / TortoiseSVN' : ''}`);
+    vscode.window.showInformationMessage(`환경 정상: ${e.git.version} / svn ${e.svn.version}${e.tortoiseProc ? ' / TortoiseSVN' : ''}`);
   }
   service._tools = null;
   return e;
@@ -944,8 +1009,13 @@ function registerCommands(ctx) {
           if (s === 'saved') continue;
           if (s === 'cancelled') return undefined;
         }
+        if (e && e.code === 'NO_SCOPE') {
+          // nothing to work on yet: the way out is one click away, not a command to look for
+          vscode.window.showWarningMessage(`${e.message}`, '폴더를 scope로 등록').then((a) => { if (a) vscode.commands.executeCommand('svnwt.initScope'); }, () => {});
+          return undefined;
+        }
         log(`${id} 실패: ${e && e.stack}`);
-        vscode.window.showErrorMessage(`SVN Worktree: ${e.message}`);
+        vscode.window.showErrorMessage(`${e.message}`);
         return undefined;
       }
     }
@@ -965,19 +1035,22 @@ function registerCommands(ctx) {
       : `SVN 상태 확인: 바뀐 작업 없음 (${r.checked}개 확인)`);
   });
   reg('svnwt.checkEnvironment', () => checkEnvironment(true));
+  reg('svnwt.checkUpdate', () => selfUpdate && selfUpdate.check(true));
 
   reg('svnwt.initScope', async (uri) => {
     let folder = uri instanceof vscode.Uri ? uri.fsPath : null;
     if (!folder) {
       const def = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
-      const pick = await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, defaultUri: def && def.uri, openLabel: 'scope로 등록', title: 'git으로 관리할 SVN 폴더 선택 (작업에 필요한 범위만)' });
+      const pick = await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, defaultUri: def && def.uri, openLabel: 'scope로 등록', title: 'scope로 등록할 SVN 폴더 선택 (작업에 필요한 범위만)' });
       if (!pick || !pick.length) return;
       folder = pick[0].fsPath;
     }
+    // before any question: a folder outside an SVN working copy cannot be a scope (no svn process needed to tell)
+    if (!svnWcOf(folder)) { vscode.window.showWarningMessage(`SVN working copy가 아닙니다: ${folder}`); return; }
     const link = await vscode.window.showQuickPick([
-      { label: '이 폴더만', description: '보통은 이것으로 충분합니다', detail: '작업마다 이 폴더의 복사본(worktree)을 만들어 그 안에서 고칩니다.', v: false },
-      { label: '이 폴더 + 옆 폴더 연결', description: '빌드가 이 폴더 밖을 참조할 때', detail: '예: ..\\common 을 include 하는 프로젝트. 옆 폴더들은 복사하지 않고 원본을 연결만 해서(junction) 빌드가 찾을 수 있게 합니다.', v: true },
-    ], { title: `scope 등록: ${path.basename(folder)}`, placeHolder: '작업 폴더(worktree)에 무엇을 넣을까요? (모르겠으면 "이 폴더만")' });
+      { label: '이 폴더만', description: '보통은 이것으로 충분합니다', detail: '작업마다 이 폴더의 worktree를 만듭니다.', v: false },
+      { label: '이 폴더 + 옆 폴더 연결', description: '빌드가 이 폴더 밖을 참조할 때', detail: '예: ..\\common을 include하는 프로젝트. 옆 폴더는 복사하지 않고 원본을 junction으로 연결합니다.', v: true },
+    ], { title: `scope 등록: ${path.basename(folder)}`, placeHolder: 'worktree에 무엇을 넣을까요?' });
     if (!link) return;
     const res = await withProgress(`scope 등록 중: ${folder}`, () => service.initScope(folder, { linkOutside: link.v }));
     syncCopilotInstructions(ctx).then(() => tree && tree.refresh()).catch((e) => log(`지침 위치: ${e.message}`));
@@ -996,19 +1069,19 @@ function registerCommands(ctx) {
 
   reg('svnwt.svnUpdateScope', async (arg) => {
     const s = await pickScope(arg);
-    const ok = await vscode.window.showWarningMessage(`"${s.svnPath}" 에서 svn update 를 실행합니다.`, { modal: true }, '실행');
+    const ok = await vscode.window.showWarningMessage(`"${s.svnPath}"에서 svn update를 실행할까요?`, { modal: true }, '실행');
     if (ok !== '실행') return;
     const from = s.revision;
     const r = await withProgress(`svn update: ${s.id}`, () => service.refreshScope(s.id, { svnUpdate: true }));
     log(r.svnUpdate || '');
     refreshAll();
-    vscode.window.setStatusBarMessage(`${s.id}: r${r.revision} 로 갱신`, 5000);
+    vscode.window.setStatusBarMessage(`${s.id}: svn update 완료 (r${r.revision})`, 5000);
     if (svnWatch) await svnWatch.offerRebase(service.resolveScope(s.id), from, { always: true });
   });
 
   reg('svnwt.removeScope', async (arg) => {
     const s = await pickScope(arg);
-    const ok = await vscode.window.showWarningMessage(`scope "${s.id}" 등록을 해제할까요? 활성 작업 worktree도 삭제됩니다.`, { modal: true }, '해제');
+    const ok = await vscode.window.showWarningMessage(`scope "${s.id}" 등록을 해제할까요? 활성 작업의 worktree도 지웁니다.`, { modal: true }, '해제');
     if (ok !== '해제') return;
     for (const t of service.listTasks({ scope: s.id })) await removeFromWorkspace(t);
     await service.removeScope(s.id, { force: true });
@@ -1040,7 +1113,8 @@ function registerCommands(ctx) {
   // The task tree as a quick pick: the list of the Agents window (no extension views there), in any window from the palette.
   reg('svnwt.showTasks', async () => {
     const icon = ([id, color]) => new vscode.ThemeIcon(id, color ? new vscode.ThemeColor(color) : undefined);
-    const items = agentsWindow.taskListRows(service).map((r) => (r.kind === 'separator'
+    const offerButtons = agentsWindow.isAgentsWindow(vscode) && !agentsButtonsOn(ctx);
+    const items = agentsWindow.taskListRows(service, { offerButtons }).map((r) => (r.kind === 'separator'
       ? { label: r.label, kind: vscode.QuickPickItemKind.Separator }
       : { label: r.label, description: r.description, iconPath: icon(r.icon), row: r }));
     const pick = await vscode.window.showQuickPick(items, { title: 'SVN Worktree 작업', placeHolder: '작업을 고르면 리뷰 화면이 열립니다', matchOnDescription: true });
@@ -1054,14 +1128,16 @@ function registerCommands(ctx) {
     const t = await pickTask(arg);
     const inWs = workspaceHas(t.workPath) >= 0;
     const pick = await vscode.window.showQuickPick([
-      { label: inWs ? '$(go-to-file) 탐색기에서 보기' : '$(add) 현재 창의 작업 영역에 추가', description: 'Copilot 이 편집하려면 작업 영역에 있어야 합니다', v: 'ws' },
+      { label: inWs ? '$(go-to-file) 탐색기에서 보기' : '$(add) 현재 창의 작업 영역에 추가', description: 'Copilot이 편집하려면 작업 영역에 있어야 합니다', v: 'ws' },
       { label: '$(empty-window) 새 창에서 열기', v: 'win' },
+      ...(visualStudio.available() ? [{ label: '$(window) Visual Studio에서 열기', description: '솔루션을 새 Visual Studio 창으로 열고 그 창의 Copilot Chat에서 이어서 작업', v: 'vs' }] : []),
       { label: '$(terminal) 터미널 열기', v: 'term' },
       { label: '$(folder) 파일 탐색기에서 열기', v: 'os' },
-    ], { placeHolder: `#${t.no} ${t.title} — ${t.workPath}` });
+    ], { placeHolder: `#${t.no} ${t.title}: ${t.workPath}` });
     if (!pick) return;
     if (pick.v === 'ws') await vscode.commands.executeCommand('svnwt.addToWorkspace', t.id);
     if (pick.v === 'win') await vscode.commands.executeCommand('svnwt.openInNewWindow', t.id);
+    if (pick.v === 'vs') await visualStudio.openTask(t.id);
     if (pick.v === 'term') await vscode.commands.executeCommand('svnwt.openTerminal', t.id);
     if (pick.v === 'os') await vscode.commands.executeCommand('svnwt.revealWorktree', t.id);
   });
@@ -1069,6 +1145,19 @@ function registerCommands(ctx) {
   reg('svnwt.openFileDiff', (taskId, f, opts) => openFileDiff(taskId, f, opts));
   reg('svnwt.openCommit', (taskId, sha) => openCommit(taskId, sha));
   reg('svnwt.askAboutSelection', () => askAboutSelection());
+  // One way to hand a task over from the review: the request goes where svnwt.reviewAskTarget says (Copilot session,
+  // @svnwt chat or the background agent), and the input box names that place.
+  reg('svnwt.delegateTask', async (arg) => {
+    const t = await pickTask(arg);
+    const target = await taskRequestTarget(t);
+    const goal = !t.agent ? String(t.description || t.title || '').trim() : '';
+    const text = await vscode.window.showInputBox({
+      title: `#${t.no} ${t.title}: 에이전트에게 맡기기`, prompt: `${target.label}에 보냅니다 (svnwt.reviewAskTarget 설정)`,
+      placeHolder: '할 일', value: goal, ignoreFocusOut: true,
+    });
+    if (!text || !text.trim()) return;
+    await sendTaskRequest(t, text.trim());
+  });
   ctx.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(() => { updateInTaskContext(); updateDiffNavContext(); }));
   ctx.subscriptions.push(vscode.window.tabGroups.onDidChangeTabs(() => updateDiffNavContext()));
   updateInTaskContext();
@@ -1105,6 +1194,23 @@ function registerCommands(ctx) {
     await openChat(`svnwt 작업 ${t.id} 를 리뷰해줘. 무엇을 바꿨는지 설명하지 말고 문제를 찾아줘. svnwt_task_review_get 으로 diff 와 mustCheck(규칙, 바뀐 파일에 적용되는 instructions)를 받고, worktree(${t.workPath})에서 바뀐 파일과 그 코드를 쓰는 쪽을 직접 읽어서 예상되는 버그·누락된 변경·부작용과 규칙/instructions 위반을 검사해. 결과는 svnwt_task_review_submit 으로 기록해 (mustCheck 항목마다 checks, 문제마다 파일:라인 코멘트). 순서는 review_get 결과의 howToReview 를 따르고, 리뷰 중에는 파일을 수정하지 마.`);
   });
 
+  // The latest review asked for changes: hand its findings to whoever works on the task (same place as "질문/수정 지시").
+  reg('svnwt.fixReview', async (arg) => {
+    const t = await pickTask(arg, (x) => x.status === 'active' || x.status === 'landed');
+    const r = service.listReviews(t.id).pop();
+    if (!r) { vscode.window.showInformationMessage(`#${t.no}: 기록된 리뷰가 없습니다.`); return; }
+    const comments = (r.comments || []).map((c) => `- ${c.file}${c.line ? ':' + c.line : ''} [${c.severity}] ${String(c.body || '').trim()}`);
+    const violations = (r.checks || []).filter((c) => c.result === 'violation').map((c) => `- ${c.item || c.ref}${c.note ? ' — ' + c.note : ''}`);
+    const prompt = [
+      `[리뷰 반영 요청] 이 작업의 최근 리뷰(${r.reviewer}, ${String(r.at).slice(0, 16).replace('T', ' ')})에서 지적한 문제를 이 작업 worktree (${t.workPath}) 에서 고치고 커밋해줘.`,
+      '', `리뷰 요약: ${String(r.summary || '').trim()}`,
+      ...(comments.length ? ['', '코멘트:', ...comments] : []),
+      ...(violations.length ? ['', '규칙·지침 위반:', ...violations] : []),
+      '', '지적이 틀렸다고 판단한 항목은 고치지 말고 이유를 답해줘. 고친 것은 항목별로 무엇을 어떻게 고쳤는지 알려줘.',
+    ].join('\n');
+    await sendTaskRequest(t, prompt);
+  });
+
   reg('svnwt.syncTask', async (arg) => {
     const t = await pickTask(arg, (x) => x.status !== 'committed');
     const r = await syncGuarded(t, {}, `#${t.no} rebase 중…`);
@@ -1112,10 +1218,10 @@ function registerCommands(ctx) {
     if (!r) return;
     if (r.ok) vscode.window.showInformationMessage(`#${t.no}: 최신 SVN 기준(r${service.resolveScope(t.scopeId).revision})으로 갱신했습니다.`);
     else {
-      const a = await vscode.window.showWarningMessage(`#${t.no}: 충돌 ${r.conflicts.length}개 — ${r.conflicts.slice(0, 5).join(', ')}. 에이전트에게 맡기거나 worktree에서 해결한 뒤 계속하세요.`, '에이전트에게 맡기기', 'Copilot에게 해결 요청', '취소(abort)');
+      const a = await vscode.window.showWarningMessage(`#${t.no} rebase 충돌 ${r.conflicts.length}개: ${r.conflicts.slice(0, 5).join(', ')}`, '에이전트에게 맡기기', 'Copilot에게 해결 요청', 'rebase 취소');
       if (a === '에이전트에게 맡기기') return resolveRebaseWithAgent(t, r.conflicts);
-      if (a === '취소(abort)') { await service.syncTask(t.id, { abort: true }); refreshAll(); }
-      if (a === 'Copilot에게 해결 요청') await openChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. ${RULES_FIRST} 충돌 파일: ${r.conflicts.join(', ')}`, true);
+      if (a === 'rebase 취소') { await service.syncTask(t.id, { abort: true }); refreshAll(); }
+      if (a === 'Copilot에게 해결 요청') await openChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. ${RULES_FIRST} 충돌 파일: ${r.conflicts.join(', ')}`, { task: t });
     }
   });
 
@@ -1134,16 +1240,16 @@ function registerCommands(ctx) {
     const occ = await service.wcOccupantsLive(t.id);
     let switched = false;
     if (occ.length) {
-      const a = await vscode.window.showWarningMessage(`changelist 를 #${t.no} "${t.title}" 로 바꿀까요?`, {
+      const a = await vscode.window.showWarningMessage(`changelist를 #${t.no} "${t.title}" 작업으로 바꿀까요?`, {
         modal: true,
-        detail: `SVN working copy 에서 아래 변경을 버립니다.\n\n${
+        detail: `working copy에서 아래 변경을 버립니다.\n\n${
           occ.map((o) => ({
-            landed: `· #${o.no} "${o.title}" — 파일 ${o.files}개`,
-            committed: `· #${o.no} "${o.title}" — 커밋 후 남은 파일 ${o.files}개`,
-            stale: `· ${o.changelist} — 파일 ${o.files}개 (changelist 만 해제, 내용 유지)`,
-            parked: `· ignore-on-commit 의 이 작업 파일 ${o.files}개 (changelist 에서 빼기)`,
+            landed: `· #${o.no} "${o.title}": 파일 ${o.files}개`,
+            committed: `· #${o.no} "${o.title}": 커밋 후 남은 파일 ${o.files}개`,
+            stale: `· ${o.changelist}: 파일 ${o.files}개 (changelist만 해제, 내용 유지)`,
+            parked: `· ignore-on-commit의 이 작업 파일 ${o.files}개 (changelist에서 빼기)`,
           }[o.status])).join('\n')
-        }\n\n작업 내용은 git 에 남아 있어 다시 만들 수 있습니다. 직접 고친 내용은 그대로 둡니다.`,
+        }\n\n작업 내용은 git에 있어 다시 만들 수 있습니다. 직접 고친 내용은 남깁니다.`,
       }, '바꾸기');
       if (a !== '바꾸기') return undefined;
       const c = await withProgress('기존 changelist 버리는 중…', () => service.clearWorkingCopy(t.id));
@@ -1152,7 +1258,7 @@ function registerCommands(ctx) {
       if (kept.length) vscode.window.showWarningMessage(`직접 고친 내용과 겹쳐 남겨 둔 파일: ${kept.map((x) => `${x.no ? `#${x.no}` : x.changelist} ${x.conflicts.join(', ')}`).join(' / ')}`);
       switched = true;
     }
-    const plan = await withProgress('SVN working copy 반영 내용 확인 중…', () => service.landTask(t.id, { dryRun: true, autoCommit, overwrite: true }));
+    const plan = await withProgress('working copy에 반영할 내용 확인 중…', () => service.landTask(t.id, { dryRun: true, autoCommit, overwrite: true }));
     const count = (a) => plan.files.filter((f) => f.action === a).length;
     const summary = [
       ['수정/추가', count('write')], ['삭제', count('delete')], ['이동', count('move-source')], ['이미 같음', count('none')],
@@ -1168,17 +1274,17 @@ function registerCommands(ctx) {
       if (plan.needsRebase) buttons.push('rebase 후 다시 만들기');
       if (applicable) buttons.push('그 파일 빼고 만들기');
       refreshAll();
-      const a = await vscode.window.showWarningMessage(`#${t.no}: 파일 ${plan.blocked.length}개는 지금 만들 수 없습니다.`, {
+      const a = await vscode.window.showWarningMessage(`#${t.no}: 파일 ${plan.blocked.length}개는 changelist에 넣을 수 없습니다.`, {
         modal: true,
-        detail: [...plan.blocked.map((b) => `✗ ${b.path} — ${b.reason}`), '', plan.needsRebase ? 'SVN 에 새로 커밋된 내용과 같은 줄입니다. rebase 하면 worktree 에서 정리한 뒤 이어서 만듭니다.' : ''].join('\n').trim(),
+        detail: [...plan.blocked.map((b) => `✗ ${b.path}: ${b.reason}`), '', plan.needsRebase ? 'SVN에 새로 커밋된 내용과 같은 줄입니다.' : ''].join('\n').trim(),
       }, ...buttons);
       if (a === 'rebase 후 다시 만들기') return vscode.commands.executeCommand('svnwt.rebaseAndLand', t.id);
       if (a !== '그 파일 빼고 만들기') return undefined;
       force = true;
     } else if (!switched || overwrites.length) {
-      const a = await vscode.window.showInformationMessage(`#${t.no} changelist 를 만들까요?`, {
+      const a = await vscode.window.showInformationMessage(`#${t.no} changelist를 만들까요?`, {
         modal: true,
-        detail: `${summary}\n\n${lines.join('\n')}${overwrites.length ? `\n\n${overwrites.length}개 파일은 working copy 에 있던 다른 내용을 작업 내용으로 바꿉니다. 원래 내용은 백업합니다.` : ''}`,
+        detail: `${summary}\n\n${lines.join('\n')}${overwrites.length ? `\n\n파일 ${overwrites.length}개는 working copy에 있던 내용을 작업 내용으로 바꾸고, 원래 내용은 백업합니다.` : ''}`,
       }, '만들기');
       if (a !== '만들기') return undefined;
     }
@@ -1186,7 +1292,7 @@ function registerCommands(ctx) {
     refreshAll();
     if (r.errors && r.errors.length) vscode.window.showWarningMessage(`일부 svn 명령 실패: ${r.errors.join(' / ')}`);
     if (r.backupDir) vscode.window.showInformationMessage(`바꾸기 전 내용 백업: ${r.backupDir}`, '폴더 열기').then((x) => { if (x) vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(r.backupDir)); });
-    const a = await vscode.window.showInformationMessage(`changelist "${r.changelist}" 준비 완료 (파일 ${r.commit.files.length}개). SVN 커밋은 직접 진행하세요.`, 'SVN 커밋…', '명령 복사');
+    const a = await vscode.window.showInformationMessage(`changelist "${r.changelist}" 준비 완료 (파일 ${r.commit.files.length}개)`, 'SVN 커밋…', '명령 복사');
     if (a === 'SVN 커밋…') vscode.commands.executeCommand('svnwt.commitSvn', t.id);
     if (a === '명령 복사') vscode.commands.executeCommand('svnwt.copyCommitCommand', t.id);
     return undefined;
@@ -1199,12 +1305,12 @@ function registerCommands(ctx) {
     refreshAll();
     if (!r) return undefined;
     if (!r.ok) {
-      const a = await vscode.window.showWarningMessage(`#${t.no}: rebase 중 같은 줄 충돌 ${r.conflicts.length}개 — ${r.conflicts.slice(0, 5).join(', ')}. 에이전트에게 맡기거나 worktree 에서 정리한 뒤 다시 "커밋 준비" 를 누르세요.`,
-        '에이전트에게 맡기기', 'Copilot에게 해결 요청', '취소(abort)');
+      const a = await vscode.window.showWarningMessage(`#${t.no} rebase 충돌 ${r.conflicts.length}개: ${r.conflicts.slice(0, 5).join(', ')}. 해결한 뒤 다시 커밋 준비하세요.`,
+        '에이전트에게 맡기기', 'Copilot에게 해결 요청', 'rebase 취소');
       if (a === '에이전트에게 맡기기') return resolveRebaseWithAgent(t, r.conflicts);
-      if (a === '취소(abort)') { await service.syncTask(t.id, { abort: true }); refreshAll(); }
+      if (a === 'rebase 취소') { await service.syncTask(t.id, { abort: true }); refreshAll(); }
       if (a === 'worktree 열기') vscode.commands.executeCommand('svnwt.openWorktree', t.id);
-      if (a === 'Copilot에게 해결 요청') await openChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. ${RULES_FIRST} 충돌 파일: ${r.conflicts.join(', ')}`, true);
+      if (a === 'Copilot에게 해결 요청') await openChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. ${RULES_FIRST} 충돌 파일: ${r.conflicts.join(', ')}`, { task: t });
       return undefined;
     }
     return vscode.commands.executeCommand('svnwt.land', t.id, { afterRebase: true });
@@ -1212,25 +1318,25 @@ function registerCommands(ctx) {
 
   reg('svnwt.unland', async (arg) => {
     const t = await pickTask(arg, (x) => x.status === 'landed');
-    const ok = await vscode.window.showWarningMessage(`#${t.no} 변경을 SVN working copy에서 되돌릴까요? (다른 로컬 변경은 유지)`, { modal: true }, '되돌리기');
+    const ok = await vscode.window.showWarningMessage(`#${t.no} 변경을 working copy에서 되돌릴까요? 다른 로컬 변경은 남깁니다.`, { modal: true }, '되돌리기');
     if (ok !== '되돌리기') return;
     const r = await service.unlandTask(t.id);
     refreshAll();
     const c = r.files.filter((f) => f.action === 'conflict');
-    vscode.window.showInformationMessage(`되돌림 완료${c.length ? ` (수동 확인 필요: ${c.map((x) => x.path).join(', ')})` : ''}`);
+    vscode.window.showInformationMessage(`되돌렸습니다.${c.length ? ` 직접 확인해야 하는 파일: ${c.map((x) => x.path).join(', ')}` : ''}`);
   });
 
   reg('svnwt.reopenTask', async (arg) => {
     const t = await pickTask(arg, (x) => x.status === 'committed');
     if (!t) return;
-    const a = await vscode.window.showWarningMessage(`#${t.no} "${t.title}" 의 커밋 완료 표시를 취소하고 진행 중으로 되돌릴까요?`, {
+    const a = await vscode.window.showWarningMessage(`#${t.no} "${t.title}" 커밋 완료를 취소하고 진행 중으로 되돌릴까요?`, {
       modal: true,
-      detail: 'SVN 에 실제로 커밋되지 않았는데 커밋 완료로 표시된 경우에 씁니다. git 커밋과 worktree 는 그대로이고 SVN 은 바꾸지 않습니다. 되돌린 뒤 로컬에 반영하거나 커밋 준비할 수 있습니다.',
+      detail: 'SVN에 커밋되지 않았는데 커밋 완료로 표시됐을 때 씁니다. git 커밋, worktree, SVN은 바꾸지 않습니다.',
     }, '진행 중으로 되돌리기');
     if (!a) return;
     const r = await service.reopenTask(t.id);
     refreshAll();
-    vscode.window.showInformationMessage(`#${t.no} 을(를) 진행 중으로 되돌렸습니다.${r.changelistInWc.length ? ` working copy 에 이 작업 changelist 파일 ${r.changelistInWc.length}개가 남아 있습니다 (커밋 준비 때 잠시 빼 두었다가 되돌림).` : ''}`, '리뷰 열기')
+    vscode.window.showInformationMessage(`#${t.no} 진행 중으로 되돌렸습니다.${r.changelistInWc.length ? ` working copy에 이 작업의 changelist 파일 ${r.changelistInWc.length}개가 남아 있습니다.` : ''}`, '리뷰 열기')
       .then((x) => { if (x) vscode.commands.executeCommand('svnwt.openReview', t.id); });
   });
   reg('svnwt.setInstructionsFolder', async (arg) => chooseInstructionsFolder(ctx, typeof arg === 'string' ? arg : arg && arg.scope ? arg.scope.id : undefined));
@@ -1240,18 +1346,23 @@ function registerCommands(ctx) {
   reg('svnwt.rebuildLocal', async (arg) => localApply.rebuild(arg ? await pickTask(arg) : null));
   reg('svnwt.setLocalBuild', async (arg) => localApply.setBuild(arg && arg.scope ? arg.scope.id : (arg && arg.kind === 'scope' ? arg.scope.id : undefined)));
   reg('svnwt.localApplyMenu', async () => localApply.menu());
-  reg('svnwt.commitSvn', async (arg) => prepareCommit(await pickTask(arg, (x) => x.status === 'active' || x.status === 'landed')));
+  reg('svnwt.commitSvn', async (arg) => {
+    const t = await pickTask(arg, (x) => x.status === 'active' || x.status === 'landed');
+    if (t && !(await confirmUnansweredReview(t))) return undefined;
+    return prepareCommit(t);
+  });
   reg('svnwt.commitSvnChoose', async (arg) => commitTaskToSvn(await pickTask(arg, (x) => x.status === 'landed'), 'ask'));
   reg('svnwt.refreshPrepare', async (arg) => refreshPrepare(await pickTask(arg, (x) => service.pendingCommits().some((m) => m.task === x.id))));
   reg('svnwt.cancelCommit', async (arg) => {
     const pending = service.pendingCommits();
     if (!pending.length) { vscode.window.showInformationMessage('준비된 커밋이 없습니다.'); return; }
-    const id = taskIdOf(arg) || pending[0].task;
+    const ofSession = sessionTask(); // Agents window: the session's task when it is a prepared one
+    const id = taskIdOf(arg) || (ofSession && pending.some((m) => m.task === ofSession.id) ? ofSession.id : pending[0].task);
     const t = service.resolveTask(id).task;
     // asked for a task that is not the prepared one (an old notification, a stale tree row): nothing to undo
-    if (!pending.some((m) => m.task === t.id)) { vscode.window.showInformationMessage(taskState.prepared(t) || `#${t.no} 은(는) 지금 커밋 준비된 상태가 아닙니다.`); return; }
+    if (!pending.some((m) => m.task === t.id)) { vscode.window.showInformationMessage(taskState.prepared(t) || `#${t.no}: 커밋 준비 상태가 아닙니다.`); return; }
     if (watching && watching.task === t.id) stopWatching();
-    const res = await withSteps(`#${t.no} 커밋 준비를 되돌리는 중…`, false, () => service.endCommit(t.id));
+    const res = await withSteps(`#${t.no} 커밋 준비 취소 중…`, false, () => service.endCommit(t.id));
     await afterCommit(t, res, '');
   });
 
@@ -1264,8 +1375,8 @@ function registerCommands(ctx) {
     const t = service.resolveTask(m.task).task;
     const p = await vscode.window.showQuickPick([
       { label: '$(git-pull-request) 리뷰 열기', v: 'review' },
-      { label: '$(discard) 커밋 취소', description: '이 작업을 working copy 에서 빼고, 빼 둔 다른 변경을 되돌려 놓음', v: 'cancel' },
-    ], { title: `#${t.no} ${t.title} — 커밋 준비됨`, placeHolder: 'TortoiseSVN 커밋 창에서 커밋하면 알아서 정리합니다' });
+      { label: '$(discard) 커밋 준비 취소', description: 'working copy에서 이 작업을 빼고 빼 둔 변경을 되돌림', v: 'cancel' },
+    ], { title: `#${t.no} ${t.title}: 커밋 준비됨`, placeHolder: 'TortoiseSVN 커밋 창에서 커밋하면 자동으로 정리합니다' });
     if (!p) return;
     if (p.v === 'review') await vscode.commands.executeCommand('svnwt.openReview', t.id);
     else await vscode.commands.executeCommand('svnwt.cancelCommit', t.id);
@@ -1276,7 +1387,7 @@ function registerCommands(ctx) {
     if (!t) return;
     const left = await service.leftovers(t.id);
     if (!left.length) {
-      vscode.window.showInformationMessage(`#${t.no} 의 changelist 에 남은 변경이 없습니다.`);
+      vscode.window.showInformationMessage(`#${t.no} changelist에 남은 변경이 없습니다.`);
       refreshAll();
       return;
     }
@@ -1322,15 +1433,15 @@ function registerCommands(ctx) {
     const t = await pickTask(arg, (x) => x.status !== 'archived');
     if (t.status === 'archived') return;
     let force = false;
-    const keep = '커밋 기록·리뷰·에이전트 대화는 사이드바 "보관된 작업"에 남습니다. worktree 에 커밋되지 않은 변경이 있으면 커밋해서 같이 보관합니다.';
+    const keep = '커밋 기록, 리뷰, 에이전트 대화는 "보관된 작업"에 남습니다. worktree에 커밋되지 않은 변경이 있으면 커밋해서 같이 보관합니다.';
     if (t.status === 'landed') {
-      const a = await vscode.window.showWarningMessage(`#${t.no} 의 changelist가 아직 SVN에 커밋되지 않았습니다. worktree만 정리(보관)하고 SVN working copy의 변경은 그대로 둘까요?`, { modal: true, detail: keep }, '보관');
+      const a = await vscode.window.showWarningMessage(`#${t.no} changelist가 아직 SVN에 커밋되지 않았습니다. working copy의 변경은 두고 보관할까요?`, { modal: true, detail: keep }, '보관');
       if (a !== '보관') return;
       force = true;
     } else if (t.status === 'committed' && (await service.leftovers(t.id).catch(() => [])).length) {
       const n = (await service.leftovers(t.id)).length;
       const a = await vscode.window.showWarningMessage(`커밋에서 빠진 변경 ${n}개가 남아 있습니다. 같이 버릴까요?`,
-        { modal: true, detail: `버리면 이 작업의 변경만 SVN working copy 에서 되돌립니다.\n\n${keep}` },
+        { modal: true, detail: `버리면 이 작업의 변경만 working copy에서 되돌립니다.\n\n${keep}` },
         '버리고 보관', '그대로 두고 보관');
       if (!a) return;
       if (a === '버리고 보관') {
@@ -1339,17 +1450,13 @@ function registerCommands(ctx) {
         if (c.length) vscode.window.showWarningMessage(`직접 확인해야 하는 파일: ${c.map((x) => x.path).join(', ')}`);
       }
     } else {
-      const a = await vscode.window.showWarningMessage(`#${t.no} "${t.title}" 을 보관할까요? worktree 폴더와 브랜치를 지웁니다.`, { modal: true, detail: keep }, '보관');
+      const a = await vscode.window.showWarningMessage(`#${t.no} "${t.title}" 작업을 보관할까요? worktree 폴더와 브랜치를 지웁니다.`, { modal: true, detail: keep }, '보관');
       if (a !== '보관') return;
       force = t.status !== 'committed';
     }
-    await removeFromWorkspace(t);
-    const r = await withProgress(`#${t.no} 보관하는 중…`, () => service.removeTask(t.id, { force }));
-    refreshAll();
-    ReviewPanel.refreshAll();
-    if (r.warnings.length) vscode.window.showWarningMessage(r.warnings.join('\n'));
-    else vscode.window.setStatusBarMessage(`#${t.no} 을 보관했습니다 (보관된 작업에서 조회).`, 5000);
+    await archiveAndTell(t, { force });
   });
+  reg('svnwt.relocateScopes', () => housekeeping.offerRelocate(ctx, { always: true }));
 
   // F2 in the tree: the selected task (keybindings pass no argument)
   reg('svnwt.renameTask', async (arg) => {
@@ -1359,7 +1466,7 @@ function registerCommands(ctx) {
     if (!id && taskView && taskView.selection.length) id = taskIdOf(taskView.selection[0]);
     const t = id ? service.resolveTask(id).task : await pickTask(null);
     const title = await vscode.window.showInputBox({ title: `#${t.no} 작업 이름 변경`, value: t.title, valueSelection: [0, t.title.length],
-      prompt: 'SVN Worktree 목록과 리뷰 화면, 기본 SVN 커밋 메시지에 쓰입니다. 브랜치와 worktree 폴더 이름은 그대로입니다.',
+      prompt: '작업 목록, 리뷰 화면, 기본 SVN 커밋 메시지에 씁니다. 브랜치와 worktree 폴더 이름은 바뀌지 않습니다.',
       validateInput: (v) => (v.trim() ? null : '이름을 입력하세요') });
     if (title === undefined || title.trim() === t.title) return;
     const r = service.renameTask(t.id, title);
@@ -1371,8 +1478,8 @@ function registerCommands(ctx) {
   reg('svnwt.purgeTask', async (arg) => {
     const t = await pickTask(arg, (x) => x.status === 'archived');
     if (t.status !== 'archived') return;
-    const a = await vscode.window.showWarningMessage(`#${t.no} "${t.title}" 의 보관 기록을 완전히 삭제할까요?`,
-      { modal: true, detail: '커밋 기록, 리뷰, 에이전트 대화, 첨부한 테스트 화면이 지워지며 되돌릴 수 없습니다.' }, '삭제');
+    const a = await vscode.window.showWarningMessage(`#${t.no} "${t.title}" 보관 기록을 삭제할까요?`,
+      { modal: true, detail: '커밋 기록, 리뷰, 에이전트 대화, 첨부한 테스트 화면을 지우며 되돌릴 수 없습니다.' }, '삭제');
     if (a !== '삭제') return;
     for (const p of ReviewPanel.panels.values()) if (p.taskId === t.id) p.panel.dispose();
     await service.purgeTask(t.id);
@@ -1402,11 +1509,11 @@ function registerCommands(ctx) {
       if (!scopeId) return;
     }
     const sc = await withProgress('SVN 남은 변경을 확인하는 중…', () => service.scopeChanges(scopeId));
-    if (sc.commitInProgress) { vscode.window.showWarningMessage('커밋 준비 중에는 정리할 수 없습니다. 커밋을 끝내거나 취소한 뒤 다시 시도하세요.'); return; }
+    if (sc.commitInProgress) { vscode.window.showWarningMessage('커밋 준비 중에는 정리할 수 없습니다. 커밋하거나 커밋 준비를 취소한 뒤 다시 하세요.'); return; }
     const free = sc.changes.filter((c) => !c.locked);
     const locked = sc.changes.filter((c) => c.locked);
     if (!free.length) {
-      vscode.window.showInformationMessage(`${sc.svnPath} 에 남은 SVN 변경이 없습니다.${locked.length ? ` (커밋 대기 작업 파일 ${locked.length}개 제외)` : ''}`);
+      vscode.window.showInformationMessage(`${sc.svnPath}: 남은 SVN 변경이 없습니다.${locked.length ? ` (커밋 대기 작업 파일 ${locked.length}개 제외)` : ''}`);
       return;
     }
     const ITEM = { modified: '수정', added: '추가', deleted: '삭제', missing: '없음', replaced: '교체', conflicted: '충돌', merged: '병합', unversioned: '버전 관리 안 됨' };
@@ -1415,12 +1522,12 @@ function registerCommands(ctx) {
       description: [ITEM[c.item] || c.item, c.task ? `#${c.task.no} ${c.task.title}` : c.changelist].filter(Boolean).join(' · '),
       picked: c.item !== 'unversioned', c,
     })), {
-      canPickMany: true, ignoreFocusOut: true, title: `SVN 남은 변경 정리 — ${sc.svnPath}`,
-      placeHolder: `버릴 변경 선택 (버전 관리 안 되는 파일은 기본 해제${locked.length ? `, 커밋 대기 작업 파일 ${locked.length}개 제외` : ''}). worktree 와 git 커밋은 그대로입니다.`,
+      canPickMany: true, ignoreFocusOut: true, title: `SVN 남은 변경 정리: ${sc.svnPath}`,
+      placeHolder: `버릴 변경 선택 (버전 관리 안 되는 파일은 기본 해제${locked.length ? `, 커밋 대기 작업 파일 ${locked.length}개 제외` : ''})`,
     });
     if (!picks || !picks.length) return;
-    const a = await vscode.window.showWarningMessage(`SVN working copy 에서 ${picks.length}개 변경을 버릴까요?`,
-      { modal: true, detail: '수정은 revert, 추가·버전 관리 안 되는 파일은 삭제합니다. 버리기 전에 파일을 svnwt 저장 폴더(discarded)에 복사해 둡니다. worktree 와 git 커밋은 건드리지 않습니다.' }, '버리기');
+    const a = await vscode.window.showWarningMessage(`working copy에서 변경 ${picks.length}개를 버릴까요?`,
+      { modal: true, detail: '수정은 revert하고, 추가했거나 버전 관리 안 되는 파일은 지웁니다. 버리기 전에 svnwt 저장 폴더(discarded)에 복사해 둡니다. worktree와 git 커밋은 건드리지 않습니다.' }, '버리기');
     if (a !== '버리기') return;
     const r = await withProgress(`SVN 변경 ${picks.length}개를 버리는 중…`, () => service.discardScopeChanges(scopeId, picks.map((p) => p.c.path)));
     refreshAll();
@@ -1431,7 +1538,7 @@ function registerCommands(ctx) {
   });
 
   reg('svnwt.addRule', async () => {
-    const text = await vscode.window.showInputBox({ title: '규칙 추가', prompt: '모든 작업에서 Copilot 이 지킬 규칙 (한 문장)', ignoreFocusOut: true });
+    const text = await vscode.window.showInputBox({ title: '규칙 추가', prompt: '모든 작업에서 Copilot이 지킬 규칙 (한 문장)', ignoreFocusOut: true });
     if (!text || !text.trim()) return;
     const r = service.addRule(text, { by: 'user' });
     syncRules(ctx);
@@ -1440,7 +1547,8 @@ function registerCommands(ctx) {
   reg('svnwt.editRule', async (el) => {
     const r = el && el.rule;
     if (!r) return;
-    const text = await vscode.window.showInputBox({ title: '규칙 수정', value: r.text, ignoreFocusOut: true });
+    const from = [String(r.at || '').slice(0, 10), r.taskNo ? `#${r.taskNo} ${r.taskTitle || ''}`.trim() : ''].filter(Boolean).join(' · ');
+    const text = await vscode.window.showInputBox({ title: '규칙 수정', value: r.text, prompt: [from, r.why ? `이유: ${r.why}` : ''].filter(Boolean).join(' · ') || undefined, ignoreFocusOut: true });
     if (!text || !text.trim() || text.trim() === r.text) return;
     service.updateRule(r.id, text);
     syncRules(ctx);
@@ -1467,7 +1575,7 @@ function registerCommands(ctx) {
       if (!e) return '# 삭제된 예시입니다.';
       const head = `# ${e.kind === 'bad' ? '고친 예' : '좋은 예'}: ${e.file} (작업 #${e.taskNo} ${e.taskTitle || ''}, ${String(e.at).slice(0, 10)})`;
       return e.kind === 'bad'
-        ? `${head}\n\n# 에이전트가 처음 리뷰에 올린 코드 (리뷰에서 바뀜)\n${e.before}\n\n# SVN 에 커밋된 코드\n${e.after || '# (지워짐)'}\n`
+        ? `${head}\n\n# 에이전트가 처음 리뷰에 올린 코드 (리뷰에서 바뀜)\n${e.before}\n\n# SVN에 커밋된 코드\n${e.after || '# (지워짐)'}\n`
         : `${head}\n\n# 바뀌지 않고 커밋된 코드\n${e.code}\n`;
     },
   }));
@@ -1491,14 +1599,9 @@ function registerCommands(ctx) {
     if (a === '열기') vscode.window.showTextDocument(vscode.Uri.file(r.file));
   });
 
-  reg('svnwt.exportVisualStudio', async () => {
-    const r = setup.exportVisualStudio(ctx);
-    const a = await vscode.window.showInformationMessage(
-      `Visual Studio용 MCP 설정을 ${r.file} 에 기록했습니다. Visual Studio에서 솔루션의 .github/copilot-instructions.md 에 지침을 넣으면 Copilot이 같은 워크플로를 따릅니다.`,
-      '지침 파일 열기', '설정 파일 열기');
-    if (a === '지침 파일 열기') vscode.window.showTextDocument(vscode.Uri.file(r.instructions));
-    if (a === '설정 파일 열기') vscode.window.showTextDocument(vscode.Uri.file(r.file));
-  });
+  reg('svnwt.openInVisualStudio', (arg) => visualStudio.openTask(arg));
+  // asked by itself once when Visual Studio is found (src/ext/visualStudio.js); the command is for doing it again
+  reg('svnwt.exportVisualStudio', () => visualStudio.register());
 }
 
 // ------------------------------------------------------------------ git commit of the worktree (the human edited files)
@@ -1511,11 +1614,11 @@ async function commitWorktree(t) {
   const info = await service.taskInfo(t.id, { checkSvn: false });
   const wt = info.worktree || {};
   const dirty = wt.dirty || [];
-  if (!wt.exists) { vscode.window.showWarningMessage(`#${t.no}: worktree 가 없습니다.`); return undefined; }
-  if (!dirty.length) { vscode.window.showInformationMessage(`#${t.no}: worktree 에 커밋할 변경이 없습니다.`); return undefined; }
+  if (!wt.exists) { vscode.window.showWarningMessage(`#${t.no}: worktree가 없습니다.`); return undefined; }
+  if (!dirty.length) { vscode.window.showInformationMessage(`#${t.no}: worktree에 커밋할 변경이 없습니다.`); return undefined; }
   const ag = t.agent && t.agent.state;
   if (ag === 'running' || ag === 'waiting') {
-    const a = await vscode.window.showWarningMessage(`#${t.no}: 에이전트가 이 worktree 에서 작업 중입니다. 지금 커밋하면 에이전트가 고치던 파일도 같이 들어갈 수 있습니다.`, { modal: true }, '그래도 커밋');
+    const a = await vscode.window.showWarningMessage(`#${t.no}: 에이전트가 작업 중입니다. 지금 커밋하면 에이전트가 고치던 파일도 들어갈 수 있습니다.`, { modal: true }, '그래도 커밋');
     if (!a) return undefined;
   }
   const WHAT = { M: '수정', A: '추가', D: '삭제', R: '이동', C: '복사', U: '충돌', '?': '새 파일' };
@@ -1523,7 +1626,7 @@ async function commitWorktree(t) {
   let paths = dirty.map((d) => d.path);
   if (dirty.length > 1 && !(wt.rebasing || wt.merging)) {
     const items = dirty.map((d) => ({ label: path.posix.basename(d.path), description: `${what(d.code)} · ${path.posix.dirname(d.path) === '.' ? '' : path.posix.dirname(d.path)}`, picked: true, p: d.path }));
-    const picked = await vscode.window.showQuickPick(items, { canPickMany: true, placeHolder: `#${t.no}: git 커밋할 파일 (${dirty.length}개 모두 선택됨, Enter 로 진행)`, ignoreFocusOut: true });
+    const picked = await vscode.window.showQuickPick(items, { canPickMany: true, placeHolder: `#${t.no}: git 커밋할 파일 (${dirty.length}개 모두 선택됨)`, ignoreFocusOut: true });
     if (!picked || !picked.length) return undefined;
     paths = picked.map((x) => x.p);
   }
@@ -1564,7 +1667,7 @@ async function commitWorktree(t) {
 async function commitTaskToSvn(t, mode) {
   let plan = await service.commitPlan(t.id);
   if (plan.stale) {
-    const a = await vscode.window.showWarningMessage(`#${t.no}: changelist 를 만든 뒤 새 커밋이 있습니다. changelist 를 먼저 갱신할까요?`, { modal: true }, '갱신 후 커밋', '지금 상태로 커밋');
+    const a = await vscode.window.showWarningMessage(`#${t.no}: changelist를 만든 뒤 새 커밋이 있습니다. changelist를 갱신할까요?`, { modal: true }, '갱신 후 커밋', '지금 상태로 커밋');
     if (!a) return;
     if (a === '갱신 후 커밋') {
       const r = await service.landTask(t.id, {});
@@ -1580,15 +1683,15 @@ async function commitTaskToSvn(t, mode) {
   const split = plan.setAside.length > 0;
   if (mode === 'ask') {
     const choices = [];
-    choices.push({ label: '$(checklist) 커밋 준비', description: 'TortoiseSVN 커밋 창을 직접 열면 이 작업 파일만 체크돼 있도록 준비', v: 'prepare' });
+    choices.push({ label: '$(checklist) 커밋 준비', description: 'TortoiseSVN 커밋 창에 이 작업 파일만 체크되게 준비', v: 'prepare' });
     if (e.tortoiseProc) choices.push({ label: '$(repo-push) TortoiseSVN 커밋 창 바로 열기', description: '이 작업의 파일과 메시지가 채워진 상태로 열림', v: 'tortoise' });
-    choices.push({ label: '$(check) VS Code 에서 바로 커밋', description: '확인 창 하나로 커밋', v: 'vscode' });
+    choices.push({ label: '$(check) VS Code에서 바로 커밋', description: '확인 창 하나로 커밋', v: 'vscode' });
     if (!split) {
       choices.push({ label: '$(terminal) 터미널에 svn commit 명령 입력', description: '실행은 직접 Enter', v: 'terminal' });
       choices.push({ label: '$(copy) svn commit 명령 복사', v: 'copy' });
     }
     const pick = await vscode.window.showQuickPick(choices, {
-      placeHolder: `#${t.no} · 파일 ${plan.files.length}개${split ? ` · 다른 변경과 섞인 파일 ${plan.setAside.length}개는 이 작업 변경만 분리해서 커밋` : ''}`,
+      placeHolder: `#${t.no} · 파일 ${plan.files.length}개${split ? ` · 다른 변경과 섞인 파일 ${plan.setAside.length}개는 이 작업 변경만 커밋` : ''}`,
     });
     if (!pick) return;
     mode = pick.v;
@@ -1603,22 +1706,22 @@ async function commitTaskToSvn(t, mode) {
     return undefined;
   }
 
-  const setAsideText = split ? `\n\n커밋하는 동안 잠시 빼 두는 변경 (커밋 후 그대로 돌아옵니다):\n${plan.setAside.map((x) => `  ${x.path} — ${x.reason}`).join('\n')}` : '';
+  const setAsideText = split ? `\n\n커밋하는 동안 빼 두는 변경 (커밋 뒤에 되돌립니다):\n${plan.setAside.map((x) => `  ${x.path}: ${x.reason}`).join('\n')}` : '';
   if (mode === 'prepare') return prepareCommit(t);
   if (mode === 'prepareLegacy') {
     const begun = await withProgress(`#${t.no} 커밋 준비 중…`, () => service.beginCommit(t.id, { external: true }));
     await vscode.env.clipboard.writeText(fs.readFileSync(begun.messageFile, 'utf8').trim());
     refreshAll();
     watchExternalCommit(t);
-    const warn = begun.otherNewDirs.length ? `\n주의: 다른 작업의 새 폴더 ${begun.otherNewDirs.join(', ')} 는 체크 해제하세요.` : '';
+    const warn = begun.otherNewDirs.length ? `\n다른 작업의 새 폴더는 체크 해제하세요: ${begun.otherNewDirs.join(', ')}` : '';
     vscode.window.showInformationMessage(
-      `#${t.no} 커밋 준비 완료. TortoiseSVN 커밋 창을 열면 이 작업 파일 ${plan.files.length}개만 체크돼 있습니다. 커밋 메시지는 클립보드에 복사했습니다.${warn}`,
-      '커밋 취소(되돌리기)').then((a) => { if (a) vscode.commands.executeCommand('svnwt.cancelCommit', t.id); });
+      `#${t.no} 커밋 준비 완료. TortoiseSVN 커밋 창에 이 작업 파일 ${plan.files.length}개만 체크돼 있고, 커밋 메시지는 클립보드에 있습니다.${warn}`,
+      '커밋 준비 취소').then((a) => { if (a) vscode.commands.executeCommand('svnwt.cancelCommit', t.id); });
     return undefined;
   }
   if (mode === 'vscode') {
     const msg = fs.readFileSync(plan.messageFile, 'utf8').trim();
-    const ok = await vscode.window.showInformationMessage(`#${t.no} "${t.title}" 을(를) SVN 에 커밋합니다.`, {
+    const ok = await vscode.window.showInformationMessage(`#${t.no} "${t.title}" 작업을 SVN에 커밋할까요?`, {
       modal: true,
       detail: `커밋 메시지:\n${msg}\n\n파일 ${plan.files.length}개:\n${plan.files.map((f) => `  ${f}`).join('\n')}${setAsideText}`,
     }, '커밋');
@@ -1641,13 +1744,13 @@ async function commitTaskToSvn(t, mode) {
   const begun = await service.beginCommit(t.id);
   const pathFile = path.join(os.tmpdir(), `svnwt-${t.id}-paths.txt`);
   fs.writeFileSync(pathFile, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(begun.targets.join('\r\n'), 'utf16le')]));
-  if (split) vscode.window.setStatusBarMessage(`$(sync~spin) #${t.no} 커밋 중: 다른 변경 ${plan.setAside.length}개 파일을 잠시 빼 두었습니다`, 15000);
+  if (split) vscode.window.setStatusBarMessage(`$(sync~spin) #${t.no} 커밋 중: 다른 변경 파일 ${plan.setAside.length}개를 빼 두었습니다`, 15000);
   const { spawn } = require('child_process');
   const child = spawn(e.tortoiseProc, ['/command:commit', `/pathfile:${pathFile}`, '/deletepathfile', `/logmsgfile:${plan.messageFile}`, '/closeonend:1'],
     { detached: false, windowsHide: false });
   const finish = async () => {
     let res = null;
-    try { res = await service.endCommit(t.id); } catch (err) { vscode.window.showErrorMessage(`SVN Worktree: ${err.message}`); }
+    try { res = await service.endCommit(t.id); } catch (err) { vscode.window.showErrorMessage(`${err.message}`); }
     await afterCommit(t, res, '');
   };
   child.on('exit', finish);
@@ -1664,7 +1767,7 @@ function watchExternalCommit(t) {
   stopWatching();
   const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   item.text = `$(sync~spin) #${t.no} 커밋 준비됨`;
-  item.tooltip = `"${t.title}" — TortoiseSVN 커밋 창을 열어 커밋하세요. 이 작업의 파일만 체크돼 있습니다.\n클릭: 리뷰 열기 / 커밋 취소`;
+  item.tooltip = `"${t.title}": TortoiseSVN 커밋 창에서 커밋하세요. 이 작업 파일만 체크돼 있습니다.\n클릭: 리뷰 열기 / 커밋 준비 취소`;
   item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
   item.command = { command: 'svnwt.preparedMenu', title: '커밋 준비됨', arguments: [t.id] };
   item.show();
@@ -1680,7 +1783,7 @@ function watchExternalCommit(t) {
         if (staleNotified !== k) {
           staleNotified = k;
           refreshAll();
-          unlessStale(vscode.window.showWarningMessage(`#${t.no} 에 커밋 준비 후 새 git 커밋이 생겼습니다. working copy 에는 아직 이전 내용입니다.`, '커밋 준비 갱신'), () => taskState.prepared(t))
+          unlessStale(vscode.window.showWarningMessage(`#${t.no} 커밋 준비 뒤에 새 git 커밋이 생겼습니다. working copy는 아직 이전 내용입니다.`, '커밋 준비 갱신'), () => taskState.prepared(t))
             .then((a) => { if (a) vscode.commands.executeCommand('svnwt.refreshPrepare', t.id); });
         }
       }
@@ -1707,7 +1810,7 @@ async function offerUnblocked(t) {
   try { list = service.unblockedBy(t.id); } catch (_) { return; }
   if (!list.length) return;
   const names = list.map((x) => `#${x.no} "${x.title}"`).join(', ');
-  const a = await unlessStale(vscode.window.showInformationMessage(`#${t.no} 가 커밋되어 ${names} 를 이어서 진행할 수 있습니다 (rebase 후 changelist 만들기).`,
+  const a = await unlessStale(vscode.window.showInformationMessage(`#${t.no} 커밋 완료. 이어서 할 수 있는 작업: ${names}`,
     list.length === 1 ? `#${list[0].no} rebase 후 changelist 만들기` : '리뷰 열기'), () => (list.length === 1 ? taskState.open(list[0]) : null));
   if (!a) return;
   if (list.length === 1) vscode.commands.executeCommand('svnwt.rebaseAndLand', list[0].id);
@@ -1729,11 +1832,11 @@ async function refreshPrepare(t) {
     output.show(true);
     throw e;
   }
-  if (r.committed) { vscode.window.showInformationMessage(`#${t.no} 은 이미 SVN 에 커밋됐습니다. 정리를 기다립니다.`); return undefined; }
+  if (r.committed) { vscode.window.showInformationMessage(`#${t.no}: 이미 SVN에 커밋됐습니다.`); return undefined; }
   if (!r.ok) return explainBlocked(t, r);
   try { await vscode.env.clipboard.writeText(fs.readFileSync(r.messageFile, 'utf8').trim()); } catch (_) { /* no message file */ }
   watchExternalCommit(t);
-  vscode.window.showInformationMessage(`#${t.no} 커밋 준비 갱신: 새 커밋까지 반영했습니다 (파일 ${r.files.length}개). TortoiseSVN 커밋 창이 열려 있으면 새로 고침(F5) 하세요.`);
+  vscode.window.showInformationMessage(`#${t.no} 커밋 준비를 새 커밋까지 갱신했습니다 (파일 ${r.files.length}개). TortoiseSVN 커밋 창이 열려 있으면 F5로 새로 고치세요.`);
   return undefined;
 }
 
@@ -1742,14 +1845,14 @@ async function refreshPrepare(t) {
  * when it can help (needsRebase) and not again right after one, so the dialog cannot come back for ever.
  */
 async function explainBlocked(t, r, { afterRebase = false, what = '커밋 준비' } = {}) {
-  const list = (r.blocked || []).map((b) => `✗ ${b.path}${b.reason ? ` — ${b.reason}` : ''}`).join('\n');
+  const list = (r.blocked || []).map((b) => `✗ ${b.path}${b.reason ? `: ${b.reason}` : ''}`).join('\n');
   log(`#${t.no} ${what} 불가${afterRebase ? ' (rebase 직후)' : ''}:\n${list}`);
   const canRebase = !!r.needsRebase && !afterRebase;
-  const head = canRebase ? `#${t.no}: SVN 에 새로 커밋된 내용과 같은 줄을 고쳤습니다.`
-    : afterRebase ? `#${t.no}: 최신 SVN 기준으로 rebase 했지만 아직 ${what}을(를) 할 수 없습니다.`
-      : `#${t.no}: working copy 에 올릴 수 없는 파일이 있어 ${what}을(를) 하지 않았습니다.`;
-  const tail = canRebase ? `최신 SVN 기준으로 rebase 한 뒤 다시 ${what}합니다. working copy 는 바뀌지 않았습니다.`
-    : `working copy 는 원래대로 두었습니다. 위 이유를 해결한 뒤 다시 ${what}하세요. 자세한 내용은 출력 패널(SVN Worktree)에 있습니다.`;
+  const head = canRebase ? `#${t.no}: SVN에 새로 커밋된 내용과 같은 줄을 고쳤습니다.`
+    : afterRebase ? `#${t.no}: rebase한 뒤에도 ${what}할 수 없습니다.`
+      : `#${t.no}: working copy에 올릴 수 없는 파일이 있어 ${what}하지 않았습니다.`;
+  const tail = canRebase ? 'working copy는 바뀌지 않았습니다.'
+    : `working copy는 바뀌지 않았습니다. 위 문제를 해결한 뒤 다시 ${what}하세요.`;
   const again = `rebase 후 ${what}`;
   const a = await vscode.window.showWarningMessage(head, { modal: true, detail: `${list}\n\n${tail}` }, ...(canRebase ? [again] : []), '출력 보기');
   if (a === again && what === '로컬 반영') {
@@ -1774,10 +1877,10 @@ async function saveUnsavedFor(e) {
   const names = docs.map((d) => vscode.workspace.asRelativePath(d.uri, true));
   const a = await vscode.window.showWarningMessage('저장하지 않은 편집이 있어 진행하지 않았습니다.', {
     modal: true,
-    detail: `${names.map((n) => `· ${n}`).join('\n')}\n\n이 작업은 파일을 디스크에서 바꿉니다. 저장하지 않은 채로 진행하면 편집기가 바뀌기 전 내용으로 남고, 나중에 저장할 때 "The content of the file is newer" 오류가 납니다. 저장한 편집은 working copy 의 다른 로컬 변경과 똑같이 다룹니다 (로컬 반영·커밋 준비 동안 잠시 빼 두었다가 되돌려 놓음).`,
+    detail: `${names.map((n) => `· ${n}`).join('\n')}\n\n저장하지 않고 계속하면 편집기에 바뀌기 전 내용이 남아, 나중에 저장할 때 "The content of the file is newer" 오류가 납니다. 저장한 편집은 다른 로컬 변경처럼 빼 두었다가 되돌립니다.`,
   }, '저장하고 계속');
   if (!a) return 'cancelled';
-  for (const d of docs) if (!(await d.save())) throw new Error(`${path.basename(d.uri.fsPath)} 을(를) 저장하지 못했습니다. 저장한 뒤 다시 하세요.`);
+  for (const d of docs) if (!(await d.save())) throw new Error(`${path.basename(d.uri.fsPath)}: 저장하지 못했습니다. 저장한 뒤 다시 하세요.`);
   return 'saved';
 }
 
@@ -1792,12 +1895,12 @@ async function syncGuarded(t, opts, title) {
       const docs = unsaved.docsOf(t.id);
       if (!docs.length) throw e; // unsaved in another window: it has to be saved there
       const rels = docs.map((d) => path.relative(t.workPath, d.uri.fsPath).split(path.sep).join('/'));
-      const a = await vscode.window.showWarningMessage(`#${t.no}: 저장하지 않은 편집이 있어 rebase 하지 않았습니다.`, {
+      const a = await vscode.window.showWarningMessage(`#${t.no}: 저장하지 않은 편집이 있어 rebase하지 않았습니다.`, {
         modal: true,
-        detail: `${rels.map((r) => `· ${r}`).join('\n')}\n\nrebase 는 worktree 파일을 디스크에서 바꿉니다. 저장하지 않은 채로 두면 편집기와 diff 가 바뀌기 전 내용으로 남아 SVN 에서 받은 변경이 지워진 것처럼 보이고, 덮어써 저장하면 실제로 지워집니다.`,
+        detail: `${rels.map((r) => `· ${r}`).join('\n')}\n\n저장하지 않고 rebase하면 편집기에 바뀌기 전 내용이 남고, 그 상태로 저장하면 SVN에서 받은 변경이 지워집니다.`,
       }, '저장하고 git 커밋한 뒤 rebase');
       if (!a) return null;
-      for (const d of docs) if (!(await d.save())) throw new Error(`${path.basename(d.uri.fsPath)} 을(를) 저장하지 못했습니다. 저장한 뒤 다시 하세요.`);
+      for (const d of docs) if (!(await d.save())) throw new Error(`${path.basename(d.uri.fsPath)}: 저장하지 못했습니다. 저장한 뒤 다시 하세요.`);
       const c = await service.commitTask(t.id, `${t.title}: 직접 수정`, { paths: rels });
       log(`#${t.no} rebase 전에 저장한 편집 git 커밋: ${c.committed ? c.sha.slice(0, 8) : c.message} (${rels.join(', ')})`);
     }
@@ -1822,10 +1925,28 @@ async function resolveRebaseWithAgent(t, conflicts) {
     const r = await syncGuarded(t, { refresh: false }, `#${t.no} rebase 중…`);
     refreshAll();
     if (!r) return undefined;
-    if (r.ok) { vscode.window.setStatusBarMessage(`#${t.no}: 충돌 없이 rebase 했습니다`, 5000); return undefined; }
+    if (r.ok) { vscode.window.setStatusBarMessage(`#${t.no}: 충돌 없이 rebase했습니다`, 5000); return undefined; }
     files = r.conflicts;
   }
   return vscode.commands.executeCommand('svnwt.agent.instruct', t.id, AGENT_REBASE_PROMPT(files));
+}
+
+/**
+ * The latest review asked for changes and nothing was committed since: committing to SVN now is most likely a slip,
+ * so it takes one more answer. A commit after that review (or a later review) means it was dealt with.
+ */
+async function confirmUnansweredReview(t) {
+  let latest;
+  try { latest = service.listReviews(t.id).pop(); } catch (_) { return true; }
+  if (!latest || latest.verdict !== 'request_changes') return true;
+  if (latest.commit) {
+    try { if ((await service.taskInfo(t.id, { checkSvn: false })).tip !== latest.commit) return true; } catch (_) { return true; }
+  }
+  const n = (latest.comments || []).length;
+  const a = await vscode.window.showWarningMessage(
+    `#${t.no} 최근 리뷰가 변경을 요청했고, 그 뒤에 커밋이 없습니다${n ? ` (코멘트 ${n}개)` : ''}. 그대로 커밋 준비할까요?`,
+    { modal: true }, '커밋 준비');
+  return a === '커밋 준비';
 }
 
 async function prepareCommit(t, opts = {}) {
@@ -1842,17 +1963,17 @@ async function prepareCommit(t, opts = {}) {
     return localApply.prepare(t);
   }
   if (local) {
-    const a = await vscode.window.showWarningMessage(`#${local.no} "${local.title}" 이(가) 로컬에 반영돼 있습니다. 되돌리고 #${t.no} 을(를) 커밋 준비할까요?`, { modal: true }, `#${local.no} 되돌리고 커밋 준비`);
+    const a = await vscode.window.showWarningMessage(`#${local.no} "${local.title}" 작업이 로컬에 반영돼 있습니다. 되돌리고 #${t.no} 작업을 커밋 준비할까요?`, { modal: true }, `#${local.no} 되돌리고 커밋 준비`);
     if (!a || !(await localApply.endLocal(service.resolveTask(local.task).task, { quiet: true }))) return undefined;
   }
   if (service.pendingCommits().some((m) => m.task === t.id && m.kind === 'stash' && m.phase === 'ready')) {
     if (await service.prepareIsStale(t.id)) return refreshPrepare(t);
-    vscode.window.showInformationMessage(`#${t.no} 은 이미 커밋 준비됨 상태입니다. TortoiseSVN 으로 커밋하거나 커밋 취소하세요.`);
+    vscode.window.showInformationMessage(`#${t.no}: 이미 커밋 준비됨 상태입니다. TortoiseSVN으로 커밋하거나 커밋 준비를 취소하세요.`);
     return undefined;
   }
   const info = await service.taskInfo(t.id, { checkSvn: false });
   if (info.worktree && info.worktree.dirty.length) {
-    const a = await vscode.window.showWarningMessage(`#${t.no}: worktree 에 git 커밋되지 않은 변경 ${info.worktree.dirty.length}개가 있습니다. 같이 올릴까요?`, { modal: true }, '같이 올리기');
+    const a = await vscode.window.showWarningMessage(`#${t.no}: worktree에 git 커밋되지 않은 변경 ${info.worktree.dirty.length}개가 있습니다. 같이 올릴까요?`, { modal: true }, '같이 올리기');
     if (!a) return undefined;
   }
   let r;
@@ -1867,15 +1988,25 @@ async function prepareCommit(t, opts = {}) {
   try { await vscode.env.clipboard.writeText(fs.readFileSync(r.messageFile, 'utf8').trim()); } catch (_) { /* no message file */ }
   watchExternalCommit(t);
   unlessStale(vscode.window.showInformationMessage(
-    `#${t.no} 커밋 준비 완료. TortoiseSVN 커밋 창에는 이 작업 파일 ${r.files.length}개만 changelist "${t.changelist}" 로 묶여 있습니다. 커밋 메시지는 클립보드에 있습니다.` +
-    (r.setAside ? ` 다른 로컬 변경 ${r.setAside}개는 커밋이 끝나면 돌아옵니다.` : ''),
-    '커밋 취소'), () => taskState.prepared(t)).then((a) => { if (a) vscode.commands.executeCommand('svnwt.cancelCommit', t.id); });
+    `#${t.no} 커밋 준비 완료. TortoiseSVN 커밋 창에 이 작업 파일 ${r.files.length}개만 있고, 커밋 메시지는 클립보드에 있습니다.` +
+    (r.setAside ? ` 빼 둔 변경 ${r.setAside}개는 커밋 뒤에 되돌립니다.` : ''),
+    '커밋 준비 취소'), () => taskState.prepared(t)).then((a) => { if (a) vscode.commands.executeCommand('svnwt.cancelCommit', t.id); });
   return undefined;
+}
+
+/** Archive a task the user already said yes to (no second question) and say how it went. */
+async function archiveAndTell(t, { force = false } = {}) {
+  const r = await withProgress(`#${t.no} 보관하는 중…`, () => housekeeping.archive(t, { force }));
+  // a folder still in use is deleted later by itself: nothing for the user to do, so no warning for that alone
+  const real = r.warnings.filter((w) => !(r.worktreeLeft && w.includes(r.worktreeLeft)));
+  if (real.length) vscode.window.showWarningMessage(real.join('\n'));
+  else vscode.window.setStatusBarMessage(`#${t.no} 보관했습니다.${r.worktreeLeft ? ' worktree 폴더는 쓰는 프로그램이 끝나면 지웁니다.' : ''}`, 6000);
+  return r;
 }
 
 async function afterCommit(t, res, output) {
   if (res && res.kept && res.kept.length) {
-    vscode.window.showWarningMessage(`커밋 전에 빼 두었던 변경 중 ${res.kept.length}개는 커밋된 내용과 겹쳐 되돌리지 않았습니다: ${res.kept.map((k) => k.path).join(', ')}`, '보관본 열기')
+    vscode.window.showWarningMessage(`빼 둔 변경 중 ${res.kept.length}개는 커밋된 내용과 겹쳐 되돌리지 않았습니다: ${res.kept.map((k) => k.path).join(', ')}`, '보관본 열기')
       .then((a) => { if (a && res.stash) vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(res.stash)); });
   }
   refreshAll();
@@ -1884,25 +2015,36 @@ async function afterCommit(t, res, output) {
     const m = /Committed revision (\d+)/i.exec(output || '') || /revision (\d+)/i.exec(output || '');
     const left = (res.leftovers || []).length;
     if (left) {
-      const a = await unlessStale(vscode.window.showInformationMessage(`#${t.no} "${t.title}" SVN 커밋 완료${m ? ` (r${m[1]})` : ''}. 커밋에서 빠진 변경 ${left}개가 changelist 에 남아 있습니다.`, '남은 변경 버리기', '나중에'),
+      const a = await unlessStale(vscode.window.showInformationMessage(`#${t.no} "${t.title}" SVN 커밋 완료${m ? ` (r${m[1]})` : ''}. 커밋에서 빠진 변경 ${left}개가 changelist에 남아 있습니다.`, '남은 변경 버리기', '나중에'),
         (x) => (x === '남은 변경 버리기' ? taskState.committed(t) : null));
       if (a === '남은 변경 버리기') vscode.commands.executeCommand('svnwt.discardLeftovers', t.id);
       return;
     }
     // what else is still modified in the scope folder (set-aside edits put back, other changelists)
     const rest = await service.scopeChanges(service.resolveTask(t.id).scope.id).then((x) => x.changes.filter((c) => !c.locked && c.item !== 'unversioned').length).catch(() => 0);
+    // svnwt.archiveAfterCommit = always: no question, the worktree goes with the commit
+    if (await housekeeping.archiveIfAlways(t)) {
+      vscode.window.setStatusBarMessage(`$(check) #${t.no} SVN 커밋 완료${m ? ` (r${m[1]})` : ''}, 작업을 보관했습니다.`, 8000);
+      if (rest) {
+        vscode.window.showInformationMessage(`#${t.no} "${t.title}" SVN 커밋 완료${m ? ` (r${m[1]})` : ''}, 작업을 보관했습니다. scope 폴더에 다른 로컬 변경 ${rest}개가 남아 있습니다.`, '다른 로컬 변경 정리…')
+          .then((x) => { if (x) vscode.commands.executeCommand('svnwt.discardScopeChanges', t.id); });
+      }
+      return;
+    }
     // 보관 first: what else is modified in the scope folder is the user's other work (put back after the commit),
     // not something this task left behind
     const a = await unlessStale(vscode.window.showInformationMessage(
-      `#${t.no} "${t.title}" SVN 커밋 완료${m ? ` (r${m[1]})` : ''}. 작업을 보관할까요? (커밋 기록은 남습니다)${rest ? ` scope 폴더의 다른 로컬 변경 ${rest}개는 그대로 있습니다.` : ''}`,
-      '보관', ...(rest ? ['다른 로컬 변경 정리…'] : []), '나중에'),
-    (x) => (x === '보관' ? taskState.committed(t) : null));
-    if (a === '보관') vscode.commands.executeCommand('svnwt.removeTask', t.id);
+      `#${t.no} "${t.title}" SVN 커밋 완료${m ? ` (r${m[1]})` : ''}. 작업을 보관할까요?${rest ? ` scope 폴더에 다른 로컬 변경 ${rest}개가 남아 있습니다.` : ''}`,
+      '보관', '항상 보관', ...(rest ? ['다른 로컬 변경 정리…'] : ['나중에'])),
+    (x) => (x === '보관' || x === '항상 보관' ? taskState.committed(t) : null));
+    // the answer is the confirmation: no second "보관할까요?" (the command asks when it is run from the tree)
+    if (a === '보관' || a === '항상 보관') await archiveAndTell(service.resolveTask(t.id).task);
+    if (a === '항상 보관') await housekeeping.setAlways(); // after this one: the setting then archives the other committed tasks
     if (a === '다른 로컬 변경 정리…') vscode.commands.executeCommand('svnwt.discardScopeChanges', t.id);
   } else if (output) {
-    vscode.window.showErrorMessage(`#${t.no} SVN 커밋 실패 — 파일은 원래대로 되돌렸습니다.\n${output.slice(-600)}`);
+    vscode.window.showErrorMessage(`#${t.no} SVN 커밋 실패. 파일은 원래대로 되돌렸습니다.\n${output.slice(-600)}`);
   } else {
-    vscode.window.setStatusBarMessage(`#${t.no} 커밋을 취소했습니다 (파일은 원래대로).`, 5000);
+    vscode.window.setStatusBarMessage(`#${t.no} 커밋 준비를 취소했습니다. 파일은 원래대로 되돌렸습니다.`, 5000);
   }
 }
 
@@ -1912,7 +2054,8 @@ async function afterCommit(t, res, output) {
  * whatever its type). A new Copilot session is started with its own command, which takes the prompt; a new Local one
  * is opened first and then typed into. Setting svnwt.chatSessionType: auto follows VS Code's default for new sessions
  * (chat.defaultToCopilotHarness, on by default) when the Copilot session type is there.
- * The Agents window has neither command: a request starts a new session of that window (src/ext/agentsWindow.js).
+ * The Agents window has neither command: a request about a task goes into the session on screen, any other one
+ * starts a new session of that window (src/ext/agentsWindow.js).
  */
 const COPILOT_SESSION_CMD = 'workbench.action.chat.openNewSessionSidebar.agent-host-copilotcli';
 
@@ -1960,7 +2103,7 @@ function syncChatTypeItem() {
     const auto = (vscode.workspace.getConfiguration('svnwt').get('chatSessionType') || 'auto') === 'auto';
     const name = target === 'copilot' ? 'Copilot' : 'Local';
     chatTypeItem.text = `$(comment-discussion) svnwt: ${name}`;
-    chatTypeItem.tooltip = `svnwt 가 채팅에 보내는 요청(Copilot으로 진행, 질문/수정 지시, 리뷰·충돌 해결 요청)을 새 ${name} 세션으로 엽니다${auto ? ' (VS Code 의 새 채팅 기본값)' : ''}.\n클릭: ${name === 'Copilot' ? 'Local' : 'Copilot'} 으로 바꾸기`;
+    chatTypeItem.tooltip = `svnwt 채팅 요청을 새 ${name} 세션으로 엽니다${auto ? ' (VS Code의 새 채팅 기본값)' : ''}.\n클릭: ${name === 'Copilot' ? 'Local' : 'Copilot'} 세션으로 바꾸기`;
     chatTypeItem.show();
   }, () => chatTypeItem.hide());
 }
@@ -1972,12 +2115,12 @@ function chatTypeStatus(ctx) {
   };
   ctx.subscriptions.push(vscode.commands.registerCommand('svnwt.toggleChatSessionType', async () => {
     if (agentsWindow.isAgentsWindow(vscode)) {
-      vscode.window.showInformationMessage('Agents 창에서는 svnwt 요청이 이 창의 새 세션으로 열립니다 (설정과 관계없음).');
+      vscode.window.showInformationMessage('Agents 창에서는 설정과 관계없이 svnwt 요청을 이 창의 세션으로 보냅니다.');
       return;
     }
     if (!hasCopilotSessions) await look();
     if (!hasCopilotSessions) {
-      vscode.window.showInformationMessage('이 VS Code 에는 Copilot 세션이 없어 svnwt 요청은 Local 세션으로 열립니다.');
+      vscode.window.showInformationMessage('이 VS Code에는 Copilot 세션이 없어 svnwt 요청을 Local 세션으로 엽니다.');
       return;
     }
     const next = (await chatSessionTarget()) === 'copilot' ? 'local' : 'copilot';
@@ -1987,7 +2130,7 @@ function chatTypeStatus(ctx) {
       : i.workspaceValue !== undefined ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
     await cfg.update('chatSessionType', next, where);
     syncChatTypeItem();
-    vscode.window.setStatusBarMessage(`svnwt 요청을 이제 새 ${next === 'copilot' ? 'Copilot' : 'Local'} 세션으로 엽니다.`, 4000);
+    vscode.window.setStatusBarMessage(`svnwt 요청을 새 ${next === 'copilot' ? 'Copilot' : 'Local'} 세션으로 엽니다.`, 4000);
   }));
   if (agentsWindow.isAgentsWindow(vscode)) return; // the Agents window opens its own session type
   chatTypeItem = vscode.window.createStatusBarItem('svnwt.chatSessionType', vscode.StatusBarAlignment.Left, 49);
@@ -2000,12 +2143,16 @@ function chatTypeStatus(ctx) {
   }));
 }
 
-/** Start a new chat request in the session type the user works with; the clipboard when there is no chat. */
-async function openChat(query) {
+/**
+ * Start a new chat request in the session type the user works with; the clipboard when there is no chat.
+ * `task`: the request is about this task. In the Agents window it then goes into the session on screen.
+ */
+async function openChat(query, { task } = {}) {
   try {
     const target = await chatSessionTarget();
     if (target === 'agents') {
       try {
+        if (task && inShownSession(task) && await agentsWindow.toShownSession(vscode, query)) return;
         if (await agentsWindow.newSession(vscode, query)) return;
         log('채팅: 이 Agents 창에는 새 세션 명령이 없어 채팅 열기 명령으로 보냅니다.');
       } catch (e) { log(`채팅: Agents 창에 새 세션을 열지 못해 채팅 열기 명령으로 보냅니다 (${e.message})`); }
@@ -2045,11 +2192,11 @@ function registerAgentCommands(ctx) {
       label: `${l.stale ? '$(warning) 남은 잠금' : '$(sync~spin) 진행 중'} · ${l.op}`,
       description: `${l.scope || '전체'} · ${store.fmtDuration(l.since)}째 · pid ${l.pid || '?'}${l.alive === false ? ' (종료됨)' : ''}`,
       detail: l.lockDir, l,
-    })), { placeHolder: '해제할 잠금 선택 (남은 잠금은 바로 해제, 진행 중인 작업은 확인 후 강제 해제)' });
+    })), { placeHolder: '해제할 잠금 선택' });
     if (!pick) return;
     let force = false;
     if (!pick.l.stale) {
-      const a = await vscode.window.showWarningMessage(`"${pick.l.op}" 이(가) 아직 진행 중입니다 (pid ${pick.l.pid}). 강제로 해제하면 동시에 실행되어 결과가 꼬일 수 있습니다.`, { modal: true }, '강제 해제');
+      const a = await vscode.window.showWarningMessage(`아직 진행 중입니다: "${pick.l.op}" (pid ${pick.l.pid}). 강제로 해제하면 동시에 실행되어 결과가 꼬일 수 있습니다.`, { modal: true }, '강제 해제');
       if (a !== '강제 해제') return;
       force = true;
     }
@@ -2060,32 +2207,42 @@ function registerAgentCommands(ctx) {
   ctx.subscriptions.push(vscode.commands.registerCommand('svnwt.agent.enableChatSessions', async () => {
     const argv = path.join(os.homedir(), '.vscode', 'argv.json');
     const id = ctx.extension.id;
-    const ok = await vscode.window.showWarningMessage('Chat 세션 목록에 svnwt 작업을 표시합니다 (실험 기능).', {
+    const ok = await vscode.window.showWarningMessage('Chat 세션 목록에 svnwt 작업을 표시할까요? (실험)', {
       modal: true,
-      detail: `VS Code 제안 API(chatSessionsProvider)를 이 확장에 허용하도록 ${argv} 에 "enable-proposed-api": ["${id}"] 를 추가하고, 설정 svnwt.agent.chatSessions 를 켭니다. 기존 파일은 argv.json.svnwt-backup 으로 보관합니다. 적용하려면 VS Code 를 완전히 종료 후 다시 시작해야 합니다. VS Code 버전에 따라 동작하지 않을 수 있습니다.`,
+      detail: `${argv}에 "enable-proposed-api": ["${id}"] 항목을 추가하고 svnwt.agent.chatSessions 설정을 켭니다. 기존 파일은 argv.json.svnwt-backup으로 백업합니다. VS Code를 모두 닫고 다시 실행해야 적용되며, VS Code 버전에 따라 동작하지 않을 수 있습니다.`,
     }, '켜기');
     if (ok !== '켜기') return;
-    let text = fs.existsSync(argv) ? fs.readFileSync(argv, 'utf8') : '{\n}\n';
-    if (fs.existsSync(argv)) fs.copyFileSync(argv, argv + '.svnwt-backup');
-    if (!text.includes(`"${id}"`)) {
-      const m = /"enable-proposed-api"\s*:\s*\[/.exec(text);
-      if (m) {
-        const at = m.index + m[0].length;
-        const empty = /^\s*\]/.test(text.slice(at));
-        text = text.slice(0, at) + `"${id}"` + (empty ? '' : ', ') + text.slice(at);
-      } else {
-        const end = text.lastIndexOf('}');
-        if (end < 0) throw new Error(`${argv} 형식을 알 수 없습니다.`);
-        const body = text.slice(0, end).replace(/\s+$/, '');
-        const needsComma = /[^{,\s]$/.test(body.replace(/\/\/[^\n]*$/gm, '').replace(/\s+$/, ''));
-        text = `${body}${needsComma ? ',' : ''}\n\t"enable-proposed-api": ["${id}"]\n}\n`;
-      }
-      fs.mkdirSync(path.dirname(argv), { recursive: true });
-      fs.writeFileSync(argv, text, 'utf8');
-    }
+    proposedApi.allowInArgv(id, argv);
     await vscode.workspace.getConfiguration('svnwt').update('agent.chatSessions', true, vscode.ConfigurationTarget.Global);
-    vscode.window.showInformationMessage('적용하려면 VS Code 를 모두 닫고 다시 실행하세요.', '파일 열기').then((a) => { if (a) vscode.window.showTextDocument(vscode.Uri.file(argv)); });
+    vscode.window.showInformationMessage('적용하려면 VS Code를 모두 닫고 다시 실행하세요.', '파일 열기').then((a) => { if (a) vscode.window.showTextDocument(vscode.Uri.file(argv)); });
   }));
+
+  // The button in the title bar of the Agents window (package.json menu agents/changes/actions/primary) needs the
+  // same proposal, and nothing else: the tasks stay out of the chat sessions list.
+  ctx.subscriptions.push(vscode.commands.registerCommand('svnwt.agent.enableAgentsButtons', async () => {
+    const argv = proposedApi.argvFile();
+    const id = ctx.extension.id;
+    const where = '세션 폴더가 scope의 working copy나 작업 worktree이면 Agents 창 제목 표시줄에 그 작업의 리뷰 열기 버튼이 보이고, 옆의 화살표에 로컬에 반영, 커밋 준비, 작업 목록이 있습니다.';
+    if (agentsButtonsOn(ctx)) { vscode.window.showInformationMessage(`이미 켜져 있습니다. ${where}`); return; }
+    if (!proposedApi.listedInArgv(id, argv)) {
+      const ok = await vscode.window.showWarningMessage('Agents 창 제목 표시줄에 svnwt 버튼을 표시할까요? (실험)', {
+        modal: true,
+        detail: `${where}\n\n${argv}에 "enable-proposed-api": ["${id}"] 항목을 추가합니다. 기존 파일은 argv.json.svnwt-backup으로 백업합니다. VS Code를 모두 닫고 다시 실행해야 적용되며, VS Code 버전에 따라 동작하지 않을 수 있습니다.`,
+      }, '켜기');
+      if (ok !== '켜기') return;
+      proposedApi.allowInArgv(id, argv);
+    }
+    vscode.window.showInformationMessage('적용하려면 VS Code를 모두 닫고 다시 실행하세요.', '파일 열기').then((a) => { if (a) vscode.window.showTextDocument(vscode.Uri.file(argv)); });
+  }));
+}
+
+/**
+ * true: VS Code lets this extension use the proposal the Agents window menus need. Without it VS Code empties the
+ * extension's enabledApiProposals (seen through packageJSON) and skips those menus; the rest works as before.
+ */
+function agentsButtonsOn(ctx) {
+  const list = (ctx.extension.packageJSON || {}).enabledApiProposals;
+  return Array.isArray(list) && list.includes('chatSessionsProvider');
 }
 
 // ------------------------------------------------------------------ MCP
@@ -2117,6 +2274,7 @@ function registerMcp(ctx) {
       setup.applyToolEnv();
       service._tools = null;
       changed.fire();
+      if (visualStudio) visualStudio.refresh(); // its entry carries the same paths
     }
     if (e.affectsConfiguration('svnwt.rulesInCopilotHome')) syncRules(ctx);
   }));
@@ -2179,7 +2337,7 @@ async function syncCopilotInstructions(ctx) {
 /** Pick the .github/instructions folder of a scope from the ones under its working copy (first = default). */
 async function chooseInstructionsFolder(ctx, scopeId) {
   const scopes = service.listScopes();
-  if (!scopes.length) { vscode.window.showInformationMessage('등록된 scope 가 없습니다.'); return undefined; }
+  if (!scopes.length) { vscode.window.showInformationMessage('등록된 scope가 없습니다.'); return undefined; }
   let s = scopeId ? service.resolveScope(scopeId) : scopes.length === 1 ? scopes[0] : null;
   if (!s) {
     const p = await vscode.window.showQuickPick(scopes.map((x) => ({ label: x.id, description: x.svnPath, s: x })), { placeHolder: 'scope 선택' });
@@ -2193,16 +2351,16 @@ async function chooseInstructionsFolder(ctx, scopeId) {
   const items = [
     ...found.map((d, i) => ({
       label: `$(folder) ${path.relative(base, d) || '.'}`,
-      description: `md ${count(d)}개${i === 0 ? ' · 첫 번째 (자동으로 쓰는 것)' : ''}${cur.dir && cur.dir.toLowerCase() === d.toLowerCase() ? ' · 지금 사용 중' : ''}`,
+      description: `md ${count(d)}개${i === 0 ? ' · 자동일 때 사용' : ''}${cur.dir && cur.dir.toLowerCase() === d.toLowerCase() ? ' · 지금 사용 중' : ''}`,
       detail: d,
       dir: d,
     })),
-    { label: '$(sync) 자동 (찾은 것 중 첫 번째)', description: cur.auto && !cur.none ? '지금 설정' : '', dir: null },
+    { label: '$(sync) 자동', description: `찾은 것 중 첫 번째${cur.auto && !cur.none ? ' · 지금 설정' : ''}`, dir: null },
     { label: '$(circle-slash) 사용 안 함', description: cur.none ? '지금 설정' : '', dir: '' },
   ];
   const pick = await vscode.window.showQuickPick(items, {
     title: `${s.id}: 프로젝트 지침 폴더 (${found.length}개 찾음)`,
-    placeHolder: 'Copilot·에이전트가 반드시 지킬 .github/instructions 폴더',
+    placeHolder: 'Copilot과 에이전트가 지킬 .github/instructions 폴더',
     matchOnDetail: true,
   });
   if (!pick) return undefined;
@@ -2307,13 +2465,13 @@ function statusBar(ctx) {
     try { if (ed && ed.document.uri.scheme === 'file') hit = service.findByPath(ed.document.uri.fsPath); } catch (_) { /* ignore */ }
     if (hit && hit.task) {
       item.text = `$(git-branch) svnwt #${hit.task.no}`;
-      item.tooltip = `${hit.task.title} — 리뷰 열기`;
+      item.tooltip = `${hit.task.title}: 리뷰 열기`;
       item.command = { command: 'svnwt.openReview', title: '리뷰', arguments: [hit.task.id] };
       item.backgroundColor = undefined;
       item.show();
     } else if (hit && hit.scope && hit.location === 'svn') {
       item.text = '$(warning) SVN 원본';
-      item.tooltip = `이 파일은 SVN working copy 원본입니다 (scope ${hit.scope.id}). 작업은 worktree에서 진행하세요.`;
+      item.tooltip = `working copy 원본 파일입니다 (scope ${hit.scope.id}). worktree에서 고치세요.`;
       item.command = 'svnwt.createTask';
       item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
       item.show();
@@ -2326,13 +2484,44 @@ function statusBar(ctx) {
 /** The Agents window shows no task tree: say once where the task list is (only when there is something to list). */
 function agentsWindowHint(ctx) {
   const KEY = 'svnwt.agentsWindowHint';
-  if (!agentsWindow.isAgentsWindow(vscode) || ctx.globalState.get(KEY)) return;
+  const BUTTONS_KEY = 'svnwt.agentsButtonsOffer';
+  if (!agentsWindow.isAgentsWindow(vscode)) return;
   let any = false;
   try { any = service.listScopes().length > 0; } catch (_) { /* unreadable */ }
   if (!any) return;
-  ctx.globalState.update(KEY, true);
-  vscode.window.showInformationMessage('Agents 창에는 SVN Worktree 작업 트리가 표시되지 않습니다. 작업 목록은 Ctrl+Alt+W 또는 명령 "SVN Worktree: 작업 목록" 으로 엽니다.', '작업 목록 열기')
-    .then((a) => { if (a) vscode.commands.executeCommand('svnwt.showTasks'); }, () => {});
+  if (!ctx.globalState.get(KEY)) {
+    ctx.globalState.update(KEY, true);
+    vscode.window.showInformationMessage('Agents 창에는 작업 트리가 없습니다. 작업 목록은 Ctrl+Alt+W로 엽니다.', '작업 목록 열기')
+      .then((a) => { if (a) vscode.commands.executeCommand('svnwt.showTasks'); }, () => {});
+    return; // one notification per start: the buttons are offered the next time
+  }
+  // The title bar button needs proposed API (argv.json, VS Code restart): asked once, also of those who
+  // already use the Agents window with an older version. Later: the last row of the task list.
+  if (ctx.globalState.get(BUTTONS_KEY) || agentsButtonsOn(ctx) || proposedApi.listedInArgv(ctx.extension.id)) return;
+  ctx.globalState.update(BUTTONS_KEY, true);
+  vscode.window.showInformationMessage('Agents 창 제목 표시줄에 리뷰 열기, 로컬에 반영, 커밋 준비 버튼을 표시할 수 있습니다 (실험, VS Code 다시 시작 필요).', '설정하기')
+    .then((a) => { if (a) vscode.commands.executeCommand('svnwt.agent.enableAgentsButtons'); }, () => {});
+}
+
+/**
+ * No scope yet and the window shows a folder of an SVN working copy: offer to register it, once per folder.
+ * (.svn lookup only, no svn process.) The welcome view of the task tree keeps the same action.
+ */
+function offerScope(ctx) {
+  const KEY = 'svnwt.scopeOfferDeclined';
+  if (agentsWindow.isAgentsWindow(vscode)) return;
+  try { if (service.listScopes().length) return; } catch (_) { return; }
+  const declined = ctx.globalState.get(KEY, []);
+  const folder = (vscode.workspace.workspaceFolders || []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath)
+    .find((p) => !declined.includes(p.toLowerCase()) && svnWcOf(p));
+  if (!folder) return;
+  vscode.window.showInformationMessage(`SVN working copy "${path.basename(folder)}" 폴더를 scope로 등록할까요? 등록하면 작업마다 worktree를 따로 만들어 고칩니다.`, '등록', '다른 폴더 선택…', '다시 묻지 않음')
+    .then((a) => {
+      if (a === '등록') return vscode.commands.executeCommand('svnwt.initScope', vscode.Uri.file(folder));
+      if (a === '다른 폴더 선택…') return vscode.commands.executeCommand('svnwt.initScope');
+      if (a === '다시 묻지 않음') return ctx.globalState.update(KEY, [...declined, folder.toLowerCase()]);
+      return undefined;
+    }, () => {});
 }
 
 /** Settings written by older versions -> current names (upgrade without user action). */
@@ -2389,14 +2578,26 @@ async function activate(ctx) {
   ctx.subscriptions.push(taskView);
   ctx.subscriptions.push(taskView.onDidChangeSelection((e) => { if (e.selection.length) treeTaskId = taskIdOf(e.selection[0]); }));
   ctx.subscriptions.push(vscode.workspace.registerFileSystemProvider(SCHEME, new GitFs(service), { isReadonly: true, isCaseSensitive: true }));
+  visualStudio = createVisualStudio({ vscode, service, log, pickTask, entry: () => setup.visualStudioEntry(ctx) });
   registerCommands(ctx);
   registerMcp(ctx);
   unsaved.track(ctx, service, log);
   watchEvents(ctx);
-  svnWatch = createSvnWatch({ vscode, service, refreshAll, log });
+  housekeeping = createHousekeeping({
+    vscode, service, isInside, log, withSteps, removeFromWorkspace, nextFolderChange,
+    refreshAll: () => { refreshAll(); ReviewPanel.refreshAll(); },
+  });
+  if (!process.env.SVNWT_NO_HOUSEKEEPING) housekeeping.start(ctx);
+  // a commit made straight from TortoiseSVN, noticed in the background: the same "커밋 완료" question as after 커밋 준비
+  const onCommitted = (c) => {
+    try { const t = service.resolveTask(c.id).task; afterCommit(t, { committed: true, leftovers: t.leftovers || [] }, '').catch((e) => log(`커밋 완료 알림: ${e.message}`)); } catch (e) { log(`커밋 완료 알림: ${e.message}`); }
+  };
+  svnWatch = createSvnWatch({ vscode, service, refreshAll, log, onCommitted });
   if (!process.env.SVNWT_NO_SVN_WATCH) svnWatch.start(ctx);
   localApply = createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch: watchExternalCommit, explainBlocked, openChat, saveUnsavedFor, unlessStale, taskState });
   localApply.start(ctx);
+  selfUpdate = createSelfUpdate({ vscode, ctx, log });
+  selfUpdate.start();
   memoryGuard = createMemoryGuard({ vscode, log });
   if (!process.env.SVNWT_NO_MEMORY_GUARD) memoryGuard.start(ctx);
   statusBar(ctx);
@@ -2415,26 +2616,28 @@ async function activate(ctx) {
           if (m.kind === 'test') {
             if (m.phase !== 'ready') {
               const r = await service.endCommit(t.id);
-              vscode.window.showInformationMessage(`SVN Worktree: 중간에 멈춘 #${t.no} 로컬 반영을 되돌렸습니다 (빼 두었던 변경 ${r.restored}개 복구).${r.kept && r.kept.length ? ` 되돌리지 못한 파일은 보관본에 있습니다: ${r.stash}` : ''}`);
+              vscode.window.showInformationMessage(`중간에 멈춘 #${t.no} 로컬 반영과 빼 둔 변경 ${r.restored}개를 되돌렸습니다.${r.kept && r.kept.length ? ` 되돌리지 못한 파일은 보관본에 있습니다: ${r.stash}` : ''}`);
             }
             continue;
           }
           if (m.kind === 'stash' && m.phase !== 'ready') {
             // VS Code stopped in the middle of "커밋 준비": put everything back
             const r = await service.endCommit(t.id);
-            vscode.window.showInformationMessage(`SVN Worktree: 중간에 멈춘 #${t.no} 커밋 준비를 되돌렸습니다 (빼 두었던 변경 ${r.restored}개 복구).${r.kept && r.kept.length ? ` 되돌리지 못한 파일은 보관본에 있습니다: ${r.stash}` : ''}`);
+            vscode.window.showInformationMessage(`중간에 멈춘 #${t.no} 커밋 준비와 빼 둔 변경 ${r.restored}개를 되돌렸습니다.${r.kept && r.kept.length ? ` 되돌리지 못한 파일은 보관본에 있습니다: ${r.stash}` : ''}`);
           } else watchExternalCommit(t);
         } catch (e) { log(`resume commit: ${e.message}`); }
       }
       const rec = await service.recoverCommits();
       for (const r of rec) {
-        if (r.error) vscode.window.showErrorMessage(`SVN Worktree: 중단된 커밋 복구 실패 (${r.task}): ${r.error}`);
-        else vscode.window.showInformationMessage(`SVN Worktree: 중단된 커밋(${r.task})에서 잠시 빼 둔 변경 ${r.restored}개 파일을 되돌렸습니다.${r.committed ? ' 커밋은 완료된 상태입니다.' : ''}`);
+        if (r.error) vscode.window.showErrorMessage(`중단된 커밋 복구 실패 (${r.task}): ${r.error}`);
+        else vscode.window.showInformationMessage(`중단된 커밋(${r.task})에서 빼 둔 변경 파일 ${r.restored}개를 되돌렸습니다.${r.committed ? ' 커밋은 완료됐습니다.' : ''}`);
       }
     } catch (e) { log(`recover: ${e.message}`); }
     refreshAll();
   }, (e) => log(e.message));
   try { setup.deployServer(ctx); } catch (e) { log(`server deploy: ${e.message}`); }
+  if (!process.env.SVNWT_NO_VISUAL_STUDIO) visualStudio.start(ctx);
+  if (!process.env.SVNWT_NO_HOUSEKEEPING) offerScope(ctx);
   if (vscode.workspace.getConfiguration('svnwt').get('installCopilotInstructions')) {
     const r = setup.installInstructions(ctx);
     if (r.changed) log(`Copilot 지침 설치: ${r.file}`);
@@ -2456,11 +2659,19 @@ async function activate(ctx) {
       try { return await pickScope(); } catch (_) { return null; }
     },
     openReview: (id) => ReviewPanel.show(ctxApi, id),
-    // "채팅에서 이어가기" where @svnwt is not the way (the Agents window): a new session with the task named, left to finish
-    continueInChat: (t) => agentsWindow.newSession(vscode, `SVN Worktree 작업 #${t.no} "${t.title}" (worktree: ${t.workPath}) 에 대한 요청입니다. svnwt 규칙대로 이 worktree 에서만 작업하세요. ${RULES_FIRST}\n\n`, { prefill: true }),
+    reviewShowing: (id) => ReviewPanel.isShowing(id),
+    // "채팅에서 이어가기" where @svnwt is not the way (the Agents window): the task named in the input box of the
+    // session on screen (a new session when that one is about something else), left to finish
+    continueInChat: (t) => {
+      const text = `SVN Worktree 작업 #${t.no} "${t.title}" (worktree: ${t.workPath}) 에 대한 요청입니다. svnwt 규칙대로 이 worktree 에서만 작업하세요. ${RULES_FIRST}\n\n`;
+      return (inShownSession(t) ? agentsWindow.toShownSession : agentsWindow.newSession)(vscode, text, { prefill: true });
+    },
   }).then((a) => { agent = a; return a; }, (e) => { log(`agent: ${e && e.stack}`); return null; });
   registerAgentCommands(ctx);
   agentsWindowHint(ctx);
+  // Agents window: its workspace folders are those of the shown session, so they change with the session
+  ctx.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => syncSessionTask()));
+  syncSessionTask();
   resumeAfterRestart(ctx, agentReady).catch((e) => log(`이어서 진행: ${e.message}`));
 
   log(`활성화됨 (MCP: ${path.join(ctx.extensionPath, 'src', 'mcp', 'server.js')})`);

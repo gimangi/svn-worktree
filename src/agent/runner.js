@@ -58,7 +58,7 @@ function systemPrompt(scope, task, rules = [], instructions = [], examplesText =
 async function pickModel(vs, preferred) {
   if (process.env.SVNWT_FAKE_LM) return scriptedModel(vs, JSON.parse(fs.readFileSync(process.env.SVNWT_FAKE_LM, 'utf8')));
   const all = await vs.lm.selectChatModels({ vendor: 'copilot' });
-  if (!all.length) throw new Error('Copilot 언어 모델을 찾을 수 없습니다. GitHub Copilot Chat 이 설치·로그인돼 있는지 확인하세요.');
+  if (!all.length) throw new Error('Copilot 언어 모델을 찾을 수 없습니다. GitHub Copilot Chat이 설치·로그인돼 있는지 확인하세요.');
   const has = (m, k) => [m.id, m.family, m.name].some((x) => String(x || '').toLowerCase().includes(k.toLowerCase()));
   if (preferred) { const m = all.find((x) => has(x, preferred)); if (m) return m; }
   for (const k of ['claude-sonnet', 'claude', 'gpt-5', 'gpt-4.1', 'gpt-4o']) { const m = all.find((x) => has(x, k)); if (m) return m; }
@@ -122,7 +122,7 @@ class AgentRunner {
   async run({ taskId, prompt, model, sink = {}, token, source = 'background' }) {
     const vs = this.vs;
     const { scope, task } = this.service.resolveTask(taskId);
-    if (running.has(task.id)) throw new Error(`작업 #${task.no} 에이전트가 이미 실행 중입니다.`);
+    if (running.has(task.id)) throw new Error(`#${task.no} 에이전트가 이미 실행 중입니다.`);
     const cts = new vs.CancellationTokenSource();
     if (token && token.onCancellationRequested) token.onCancellationRequested(() => cts.cancel());
     running.set(task.id, { cts, startedAt: Date.now() });
@@ -207,7 +207,7 @@ class AgentRunner {
         records.push({ role: 'user', parts: results });
       }
       if (steps >= MAX_STEPS) {
-        const msg = `\n\n(모델 호출이 ${MAX_STEPS}번에 닿아 멈췄습니다 (설정 svnwt.agent.maxSteps, 0 = 제한 없음). 이어서 하려면 "계속" 이라고 지시하세요.)`;
+        const msg = `\n\n(모델 호출이 ${MAX_STEPS}번에 닿아 멈췄습니다 (svnwt.agent.maxSteps 설정, 0 = 제한 없음). 이어서 하려면 "계속"이라고 지시하세요.)`;
         if (sink.markdown) sink.markdown(msg);
         this.service.appendSession(task.id, { role: 'info', text: msg.trim() });
       }

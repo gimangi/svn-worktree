@@ -111,6 +111,85 @@ function pruneEmptyDirs(dir) {
 function now() { return new Date().toISOString(); }
 
 /**
+ * The SVN working copy `dir` is in: the nearest folder, `dir` itself included, that holds .svn. null = none.
+ * Only the file system is asked (one stat per level). A folder svnwt keeps inside a working copy shows up in
+ * `svn status` and the TortoiseSVN commit dialog as an unversioned item.
+ */
+function svnWcOf(dir) {
+  let d = norm(dir);
+  for (;;) {
+    if (fs.existsSync(path.join(d, '.svn')) || fs.existsSync(path.join(d, '_svn'))) return d;
+    const up = path.dirname(d);
+    if (up === d) return null;
+    d = up;
+  }
+}
+
+/**
+ * Delete a folder with everything in it, without blocking the caller's event loop.
+ *  - a junction / symbolic link is removed as a link: what it points to (the SVN working copy, for the folders linked
+ *    into a worktree) is never entered. A folder whose real path lies outside the tree is treated the same way.
+ *  - read-only files (build output copied with the attribute) are made writable first.
+ *  - "in use" errors are tried again a few times: a virus scanner or an indexer holds a new file for a moment.
+ * Never throws. @returns {Promise<Array<{path:string, code:string}>>} what is still there ([] = the folder is gone)
+ */
+async function removeTree(dir, { tries = 3, waitMs = 200 } = {}) {
+  const fsp = fs.promises;
+  let failed = [];
+  let realRoot = null;
+  const del = async (p, fn) => {
+    try { await fn(p); } catch (e) {
+      if (e.code === 'ENOENT') return;
+      let err = e;
+      if (e.code === 'EPERM' || e.code === 'EACCES') {
+        try { await fsp.chmod(p, 0o666); await fn(p); return; } catch (e2) { if (e2.code === 'ENOENT') return; err = e2; }
+      }
+      failed.push({ path: p, code: err.code || err.message });
+    }
+  };
+  const unlinkLink = (p) => del(p, async (x) => { try { await fsp.unlink(x); } catch (e) { if (e.code === 'ENOENT') throw e; await fsp.rmdir(x); } });
+  const one = async (p) => {
+    let st;
+    try { st = await fsp.lstat(p); } catch (e) { if (e.code !== 'ENOENT') failed.push({ path: p, code: e.code || e.message }); return undefined; }
+    if (st.isSymbolicLink()) return unlinkLink(p);
+    if (!st.isDirectory()) return del(p, (x) => fsp.unlink(x));
+    // a reparse point lstat does not report as a link: its real path leaves the tree
+    try { if (!isInside(await fsp.realpath(p), realRoot)) return del(p, (x) => fsp.rmdir(x)); } catch (_) { /* gone or not readable: rmdir below says */ }
+    let names = [];
+    try { names = await fsp.readdir(p); } catch (e) { if (e.code !== 'ENOENT') failed.push({ path: p, code: e.code || e.message }); return undefined; }
+    for (let i = 0; i < names.length; i += 16) await Promise.all(names.slice(i, i + 16).map((n) => one(path.join(p, n))));
+    return del(p, (x) => fsp.rmdir(x));
+  };
+  for (let i = 0; i < tries; i++) {
+    failed = [];
+    try {
+      const st = await fsp.lstat(dir);
+      if (st.isSymbolicLink()) await unlinkLink(dir);
+      else { realRoot = await fsp.realpath(dir); await one(dir); }
+    } catch (e) {
+      if (e.code === 'ENOENT') return [];
+      failed.push({ path: dir, code: e.code || e.message });
+    }
+    if (!fs.existsSync(dir)) return [];
+    if (i < tries - 1) await store.sleep(waitMs * (i + 1));
+  }
+  const leaf = failed.filter((f) => f.code !== 'ENOTEMPTY'); // a folder that is not empty: the file in it is the reason
+  return leaf.length ? leaf : failed.length ? failed : [{ path: dir, code: 'EBUSY' }];
+}
+
+/** Remove the junctions / copied files a task recorded (task.links). @returns {string[]} what could not be removed */
+function removeLinks(links) {
+  const errors = [];
+  for (const l of links || []) {
+    try {
+      const st = fs.lstatSync(l.path);
+      if (l.type === 'junction') { if (st.isSymbolicLink() || st.isDirectory()) { try { fs.unlinkSync(l.path); } catch (_) { fs.rmdirSync(l.path); } } } else fs.unlinkSync(l.path);
+    } catch (e) { if (e.code !== 'ENOENT') errors.push(`${l.path}: ${e.message}`); }
+  }
+  return errors;
+}
+
+/**
  * svn reads --targets files in the ANSI code page (e.g. CP949). Non-ASCII content is written through
  * Windows PowerShell's [Text.Encoding]::Default, which is the ANSI code page.
  */
@@ -154,6 +233,7 @@ class Service {
   // ------------------------------------------------------------ scopes
   // Looked up on every refresh, a dozen times each (resolveTask, findByPath …): one stat per file unless it changed.
   listScopes() {
+    if (!this._relocChecked) { this._relocChecked = true; try { this._recoverRelocations(); } catch (_) { /* next start */ } }
     const reg = store.readJsonCached(path.join(store.appHome(), 'registry.json'), null);
     const scopes = reg && Array.isArray(reg.scopes) ? reg.scopes : [];
     return scopes.map((s) => this._loadScope(s.home)).filter(Boolean);
@@ -173,7 +253,7 @@ class Service {
     const scopes = this.listScopes();
     if (!ref) {
       if (scopes.length === 1) return scopes[0];
-      throw new Error(scopes.length ? `scope를 지정하세요. 등록된 scope: ${scopes.map((s) => s.id).join(', ')}` : '등록된 scope가 없습니다. svnwt_scope_init 으로 먼저 등록하세요.');
+      throw new Error(scopes.length ? `scope를 지정하세요. 등록된 scope: ${scopes.map((s) => s.id).join(', ')}` : '등록된 scope가 없습니다. svnwt_scope_init으로 등록하세요.');
     }
     const byId = scopes.find((s) => s.id === ref || s.name === ref);
     if (byId) return byId;
@@ -209,6 +289,54 @@ class Service {
     return { scope: null, task: null, location: null, containedScopes: contained.map((s) => s.id) };
   }
 
+  // ------------------------------------------------------------ where scope data is kept
+  /**
+   * Folder holding one folder per scope (git repository, task worktrees, set-aside copies). Default
+   * <app home>/scopes (%LOCALAPPDATA%\svnwt\scopes): outside every SVN working copy, so nothing of svnwt shows up in
+   * `svn status` or the TortoiseSVN commit dialog. It used to be <working copy>.svnwt next to the working copy root,
+   * which is inside the outer working copy when the scope's own is an external or a nested checkout.
+   */
+  storageRoot() {
+    const reg = store.readJsonCached(path.join(store.appHome(), 'registry.json'), null);
+    const custom = reg && typeof reg.storageRoot === 'string' && reg.storageRoot.trim();
+    return custom ? norm(custom) : path.join(store.appHome(), 'scopes');
+  }
+
+  /**
+   * Keep new scopes (and scopes moved from now on) under `dir`; empty = the default. A folder inside an SVN working
+   * copy is refused. Existing scopes stay where they are until relocateScope.
+   */
+  async setStorageRoot(dir) {
+    const want = String(dir || '').trim();
+    if (want) {
+      if (!path.isAbsolute(want)) throw new Error(`저장 폴더는 전체 경로로 지정하세요: ${want}`);
+      const wc = svnWcOf(want);
+      if (wc) throw new Error(`저장 폴더가 working copy(${wc}) 안에 있습니다: ${norm(want)}. SVN 변경 내역에 잡히므로 working copy 밖으로 지정하세요.`);
+    }
+    const next = want ? norm(want) : null;
+    return store.withLock(path.join(store.appHome(), 'registry.lock'), async () => {
+      const reg = store.loadRegistry();
+      if ((reg.storageRoot || null) === next) return { storageRoot: this.storageRoot(), changed: false };
+      if (next) reg.storageRoot = next; else delete reg.storageRoot;
+      store.saveRegistry(reg);
+      return { storageRoot: this.storageRoot(), changed: true };
+    }, { op: '저장 폴더 설정', timeoutMs: 120000 });
+  }
+
+  _pickHome(id, svnPath, uuid) {
+    const root = this.storageRoot();
+    // The data of a scope removed earlier is kept: registering the same folder again gets it back (archived tasks),
+    // another folder that happens to get the same id gets its own.
+    const free = (home) => {
+      if (!fs.existsSync(home)) return true;
+      const old = store.readJson(path.join(home, 'scope.json'), null);
+      return !!(old && old.svnPath && key(old.svnPath) === key(svnPath) && (!old.uuid || !uuid || old.uuid === uuid));
+    };
+    let home = path.join(root, id);
+    for (let i = 2; !free(home); i++) home = path.join(root, `${id}-${i}`);
+    return home;
+  }
+
   async initScope(svnPath, opts = {}) {
     const svn = await this.svn();
     const abs = real(svnPath);
@@ -232,14 +360,9 @@ class Service {
     let id = name;
     for (let i = 2; taken.has(id); i++) id = `${name}-${i}`;
 
-    let home = opts.home ? norm(opts.home) : null;
-    if (!home) {
-      const parent = path.dirname(wcRoot);
-      home = parent === wcRoot
-        ? path.join(store.appHome(), 'scopes', id)
-        : path.join(parent, path.basename(wcRoot) + '.svnwt', id);
-    }
-    if (isInside(home, wcRoot)) throw new Error(`scope 저장 위치는 SVN working copy 밖이어야 합니다: ${home}`);
+    const home = opts.home ? norm(opts.home) : this._pickHome(id, abs, info.uuid);
+    const inWc = isInside(home, wcRoot) ? wcRoot : svnWcOf(home);
+    if (inWc) throw new Error(`scope 저장 위치가 working copy(${inWc}) 안에 있습니다: ${home}. SVN 변경 내역에 잡히므로 working copy 밖으로 지정하세요.`);
     store.ensureDir(home);
     const gitDir = path.join(home, 'repo.git');
     const git = new Git((await this.tools()).git.path, gitDir);
@@ -269,6 +392,7 @@ class Service {
       linkOutside: !!opts.linkOutside,
       createdAt: now(), baseCommit: null, lastSnapshotAt: null,
     };
+    if (opts.home) scope.customHome = true; // put there on purpose: never offered to be moved to the storage folder
     this._saveScope(scope);
     reg.scopes.push({ id, name, svnPath: abs, home });
     store.saveRegistry(reg);
@@ -279,12 +403,12 @@ class Service {
   async removeScope(ref, { force = false } = {}) {
     const scope = this.resolveScope(ref);
     const live = this._listTaskFiles(scope).filter((t) => t.status !== 'archived');
-    if (live.length && !force) throw new Error(`활성 작업이 있습니다: ${live.map((t) => t.id).join(', ')}. 먼저 작업을 정리하거나 force=true 를 사용하세요.`);
+    if (live.length && !force) throw new Error(`활성 작업이 있습니다: ${live.map((t) => t.id).join(', ')}. 작업을 보관하거나 force=true를 사용하세요.`);
     for (const t of live) await this.removeTask(t.id, { force: true });
     const reg = store.loadRegistry();
     reg.scopes = reg.scopes.filter((s) => s.id !== scope.id);
     store.saveRegistry(reg);
-    return { removed: scope.id, note: `저장소 데이터는 남겨두었습니다: ${scope.home}` };
+    return { removed: scope.id, home: scope.home, note: `저장소 데이터는 남겨두었습니다: ${scope.home}` };
   }
 
   /**
@@ -293,7 +417,7 @@ class Service {
    */
   async refreshScope(ref, opts = {}) {
     const scope = this.resolveScope(ref);
-    if (opts.svnUpdate) this._assertNoUnsavedWc(scope, 'svn update 를 하지');
+    if (opts.svnUpdate) this._assertNoUnsavedWc(scope, 'svn update 하지');
     return store.withLock(path.join(scope.home, 'lock'), () => this._snapshot(scope, opts), { op: `${scope.id}: SVN 기준 읽기 (snapshot${opts.svnUpdate ? ' + svn update' : ''})` });
   }
 
@@ -655,7 +779,7 @@ class Service {
 
   /** Resolve a task by id, branch name, changelist name, or a path inside its worktree. */
   resolveTask(ref) {
-    if (!ref) throw new Error('task 를 지정하세요 (id 또는 worktree 경로).');
+    if (!ref) throw new Error('task를 지정하세요 (id 또는 worktree 경로).');
     const all = [];
     for (const s of this.listScopes()) for (const t of this._listTaskFiles(s)) all.push({ s, t });
     let hit = all.filter(({ t }) => t.id === ref || t.branch === ref || t.changelist === ref || String(t.no) === String(ref));
@@ -686,7 +810,7 @@ class Service {
   releaseLock(lockDir, { force = false } = {}) {
     const i = store.lockInfo(lockDir);
     if (!i) return { released: false, reason: '잠금이 없습니다.' };
-    if (!i.stale && !force) return { released: false, reason: `"${i.op}" 이(가) 아직 진행 중입니다 (pid ${i.pid}).` };
+    if (!i.stale && !force) return { released: false, reason: `"${i.op}" 아직 진행 중입니다 (pid ${i.pid}).` };
     fs.rmSync(lockDir, { recursive: true, force: true });
     store.touchEvents({ lock: 'released' });
     return { released: true };
@@ -712,8 +836,8 @@ class Service {
    * Only the quick registration runs under a lock; the (possibly long) checkout of the scope's files
    * runs outside it, so several agents creating tasks at the same time work in parallel.
    */
-  async createTask(scopeRef, { title, description = '' } = {}) {
-    if (!title || !String(title).trim()) throw new Error('title 이 필요합니다.');
+  async createTask(scopeRef, { title, description = '', client = null } = {}) {
+    if (!title || !String(title).trim()) throw new Error('title이 필요합니다.');
     const scope = this.resolveScope(scopeRef);
     const git = await this.git(scope);
     await this._ensureBase(scope);
@@ -728,9 +852,30 @@ class Service {
     const id = slug ? `${no}-${slug}` : `${no}`;
     const branch = `task/${id}`;
     const worktree = path.join(scope.worktreeRoot, id);
-    if (fs.existsSync(worktree)) throw new Error(`worktree 경로가 이미 존재합니다: ${worktree}`);
+    if (fs.existsSync(worktree)) throw new Error(`worktree 경로가 이미 있습니다: ${worktree}`);
     const workPath = scope.linkOutside && scope.relPath ? fromPosix(worktree, scope.relPath) : worktree;
     const links = [];
+    // Until the task file is written the folder belongs to no task: this says it is being made (and by whom), so
+    // sweepWorktrees leaves it alone, and removes it when the process that was making it is gone.
+    const creating = this._creatingFile(scope, id);
+    store.ensureDir(path.dirname(creating));
+    fs.writeFileSync(creating, JSON.stringify({ pid: process.pid, host: os.hostname(), at: now(), branch, worktree }));
+    try {
+      return await this._createTask(scope, git, { id, no, title, description, branch, worktree, workPath, links, client });
+    } catch (e) {
+      // nothing half made stays behind: no folder, no branch, no worktree registration
+      try { await this._discardWorktree(scope, git, { branch, worktree, workPath, links }); } catch (_) { /* swept later */ }
+      // the folder is in use and stays for now: nobody is making it any more (pid 0), so the next sweep takes it
+      if (fs.existsSync(worktree)) { try { fs.writeFileSync(creating, JSON.stringify({ pid: 0, host: os.hostname(), at: now(), branch, worktree })); } catch (_) { /* ignore */ } }
+      throw e;
+    } finally {
+      if (!fs.existsSync(worktree) || fs.existsSync(this._taskFile(scope, id))) fs.rmSync(creating, { force: true });
+    }
+  }
+
+  _creatingFile(scope, id) { return path.join(scope.home, 'tasks', id + '.creating'); }
+
+  async _createTask(scope, git, { id, no, title, description, branch, worktree, workPath, links, client = null }) {
     if (scope.linkOutside && scope.relPath) {
       // Mirror the WC layout: junction every sibling directory of every ancestor so relative paths
       // such as ../common/include keep working. Linked content is the live SVN working copy (read only by convention).
@@ -769,8 +914,316 @@ class Service {
       status: 'active', baseCommit: base, baseRevision: scope.revision,
       createdAt: now(), updatedAt: now(), landed: null,
     };
+    // the program whose agent made the task (MCP client: 'vscode', 'visualstudio', …). A VS Code window adds only its
+    // own agent's worktrees to its workspace; a task made from Visual Studio is edited there.
+    if (client) task.client = client;
     this._saveTask(scope, task);
     return task;
+  }
+
+  /**
+   * Take a worktree apart: its links, the folder, the registration in the repository, and the branch (unless kept).
+   * A folder another program still uses (an open terminal, a build, an editor's file watcher) cannot be deleted on
+   * Windows. What can go, goes; the `.git` file goes first so the folder is no longer a worktree (git and VS Code's
+   * Git stop looking at it, the branch can be deleted), and the rest is left for sweepWorktrees.
+   * @returns {Promise<{gone:boolean, inUse:Array<{path:string, code:string}>, warnings:string[]}>}
+   */
+  async _discardWorktree(scope, git, { branch, worktree, workPath, links }, { keepBranch = false } = {}) {
+    const warnings = removeLinks(links); // first: a recursive delete must never reach the SVN working copy
+    let inUse = [];
+    // Not `git worktree remove`: git for Windows goes into a junction like into a folder and deletes what it points
+    // to (checked with 2.50). The recorded links are gone by now, but not one a build, a package manager or the
+    // user made in the worktree. removeTree removes links as links; `worktree prune` then drops the registration.
+    if (fs.existsSync(worktree)) {
+      const linksLeft = (links || []).filter((l) => { try { fs.lstatSync(l.path); return true; } catch (_) { return false; } });
+      if (linksLeft.length) { inUse = linksLeft.map((l) => ({ path: l.path, code: 'LINK' })); } else {
+        try { fs.rmSync(path.join(workPath, '.git'), { force: true }); } catch (_) { /* in use too */ }
+        inUse = await removeTree(worktree);
+      }
+    }
+    await git.raw(['worktree', 'prune']);
+    if (branch && !keepBranch) await git.raw(['branch', '-D', branch]);
+    if (this._wtCache) this._wtCache.delete(key(workPath));
+    return { gone: !fs.existsSync(worktree), inUse, warnings };
+  }
+
+  /**
+   * Worktree folders that belong to no open task any more, removed now that nothing uses them:
+   *  - of an archived task: the folder was in use when the task was archived (older versions gave up after one try
+   *    and the folder stayed for good),
+   *  - of a task whose creation stopped half way (VS Code closed during the checkout).
+   * Only folders a task file or a "being created" note names are touched; anything else in the worktree folder is
+   * left alone. Meant to run in the background: with nothing to do it costs a few stats and no process.
+   * @returns {Promise<{removed:Array<object>, left:Array<object>}>}
+   */
+  async sweepWorktrees(scopeRef) {
+    const scopes = scopeRef ? [this.resolveScope(scopeRef)] : this.listScopes();
+    const res = { removed: [], left: [] };
+    await this._emptyTrash(res);
+    // one readdir per folder holding worktrees instead of one stat per archived task
+    const listing = new Map();
+    const there = (p) => {
+      const d = key(path.dirname(p));
+      if (!listing.has(d)) { let l = []; try { l = fs.readdirSync(path.dirname(p)); } catch (_) { /* none */ } listing.set(d, new Set(l.map((n) => n.toLowerCase()))); }
+      return listing.get(d).has(path.basename(p).toLowerCase());
+    };
+    for (const scope of scopes) {
+      let names;
+      try { names = fs.readdirSync(path.join(scope.home, 'tasks')); } catch (_) { continue; } // not readable now: touch nothing
+      const todo = [];
+      for (const t of this._listTaskFiles(scope)) {
+        if (t.status !== 'archived' || !t.worktree) continue;
+        const pending = !!t.cleanup;
+        if (!pending && !there(t.worktree)) continue;
+        todo.push({ task: t, branch: t.branch, worktree: t.worktree, workPath: t.workPath || t.worktree, links: t.links, keepBranch: !!t.keepBranch || !(t.archive && t.archive.ref) });
+      }
+      for (const n of names.filter((x) => x.endsWith('.creating'))) {
+        const id = n.slice(0, -'.creating'.length);
+        const file = path.join(scope.home, 'tasks', n);
+        if (names.includes(id + '.json')) { fs.rmSync(file, { force: true }); continue; } // made; the note was left
+        const c = store.readJson(file, null);
+        let age = Infinity;
+        try { age = Date.now() - fs.statSync(file).mtimeMs; } catch (_) { continue; }
+        const sameHost = !c || !c.host || c.host === os.hostname();
+        // still being made: its process lives; or it cannot be told (another PC, unreadable note) and it is recent
+        if (c && sameHost ? store.pidAlive(c.pid) : age < 6 * 60 * 60 * 1000) continue;
+        const worktree = (c && c.worktree) || path.join(scope.worktreeRoot, id);
+        todo.push({ creating: file, id, branch: (c && c.branch) || `task/${id}`, worktree, workPath: worktree, links: [] });
+      }
+      if (!todo.length) continue;
+      const git = await this.git(scope);
+      for (const d of todo) {
+        // only ever below the scope's own data folder, never a folder that is a working copy
+        if (!isInside(d.worktree, scope.home) || key(d.worktree) === key(scope.home) || fs.existsSync(path.join(d.worktree, '.svn'))) continue;
+        const had = fs.existsSync(d.worktree);
+        const r = await this._discardWorktree(scope, git, d, { keepBranch: d.keepBranch });
+        const what = { scope: scope.id, task: d.task ? d.task.id : d.id, no: d.task ? d.task.no : null, path: d.worktree };
+        if (!r.gone) { res.left.push(Object.assign(what, { inUse: r.inUse.slice(0, 3) })); continue; }
+        if (had) res.removed.push(what);
+        if (d.creating) fs.rmSync(d.creating, { force: true });
+        else if (d.task.cleanup) { const t = this.resolveTask(d.task.id).task; delete t.cleanup; this._saveTask(scope, t); }
+      }
+    }
+    return res;
+  }
+
+  // ------------------------------------------------------------ moving a scope's data folder
+  /**
+   * Scopes whose data is not under the storage folder: made by an older version next to the working copy
+   * (<working copy>.svnwt). insideWc: the working copy that folder is in (it shows up there as unversioned).
+   */
+  misplacedScopes() {
+    const root = this.storageRoot();
+    return this.listScopes().filter((s) => s.home && !s.customHome && !isInside(s.home, root)).map((s) => ({
+      id: s.id, name: s.name, home: s.home, insideWc: svnWcOf(s.home), blocked: this._relocateBlocked(s),
+      worktrees: this._listTaskFiles(s).filter((t) => t.status !== 'archived').map((t) => ({ id: t.id, no: t.no, title: t.title, workPath: t.workPath })),
+    }));
+  }
+
+  /** Why the scope's data cannot be moved right now (null: it can). */
+  _relocateBlocked(scope) {
+    if (this._commitMarker(scope)) return '커밋 준비 또는 로컬 반영 중';
+    const live = this._listTaskFiles(scope).filter((t) => t.status !== 'archived');
+    const busy = live.filter((t) => t.agent && (t.agent.state === 'running' || t.agent.state === 'waiting'));
+    if (busy.length) return `에이전트 실행 중 (${busy.map((t) => `#${t.no}`).join(', ')})`;
+    if (store.unsavedFiles().some((f) => isInside(f, scope.home))) return 'worktree 파일에 저장하지 않은 편집이 있음';
+    let names = [];
+    try { names = fs.readdirSync(path.join(scope.home, 'tasks')); } catch (_) { /* none */ }
+    for (const n of names.filter((x) => x.endsWith('.creating'))) {
+      const c = store.readJson(path.join(scope.home, 'tasks', n), null);
+      if (c && c.pid && (!c.host || c.host === os.hostname()) && store.pidAlive(c.pid)) return '새 작업을 만드는 중';
+    }
+    return null;
+  }
+
+  _relocJournal(id) { return path.join(store.appHome(), `relocate-${id}.json`); }
+
+  /**
+   * Move the scope's data (repository, worktrees, task files, set-aside copies) to the storage folder.
+   * The folder is renamed when that works (same drive, nothing in it in use: instant); otherwise it is copied, the
+   * scope switched to the copy, and the old folder deleted (what is still in use there: by sweepWorktrees later).
+   * Until the switch nothing of the scope changes, so a failure leaves it as it was. Task ids, branches, commits and
+   * uncommitted worktree files are the same afterwards; only the paths differ.
+   * @returns {Promise<{scope:string, moved:boolean, from?:string, home:string, how?:string, worktrees?:Array<{task:string, from:string, to:string}>, oldLeft?:boolean}>}
+   */
+  async relocateScope(ref, { onStep } = {}) {
+    const scope = this.resolveScope(ref);
+    const from = scope.home;
+    const root = this.storageRoot();
+    if (isInside(from, root)) return { scope: scope.id, moved: false, home: from };
+    const rootWc = svnWcOf(root);
+    if (rootWc) throw new Error(`저장 폴더가 working copy(${rootWc}) 안에 있습니다: ${root}. svnwt.storageFolder 설정을 바꾸세요.`);
+    const step = (m) => { this._step(`[저장 위치 이동 ${scope.id}] ${m}`); if (onStep) { try { onStep(m); } catch (_) { /* ignore */ } } };
+    store.ensureDir(root);
+    let to = path.join(root, scope.id);
+    for (let i = 2; fs.existsSync(to); i++) to = path.join(root, `${scope.id}-${i}`);
+    const journal = this._relocJournal(scope.id);
+    const before = this._listTaskFiles(scope).filter((t) => t.status !== 'archived').map((t) => ({ task: t.id, from: t.workPath }));
+    const res = await store.withLock(path.join(from, 'lock'), async () => {
+      const blocked = this._relocateBlocked(scope);
+      if (blocked) throw new Error(`지금은 저장 위치를 옮길 수 없습니다: ${blocked}. 끝난 뒤 다시 하세요.`);
+      store.writeJson(journal, { scope: scope.id, from, to, phase: 'moving', pid: process.pid, host: os.hostname(), at: now() });
+      let how = 'rename';
+      try {
+        step(`${from} → ${to}`);
+        fs.renameSync(from, to);
+      } catch (e) {
+        // another drive (EXDEV), or something in the folder is open in another program (EPERM / EBUSY / EACCES)
+        how = 'copy';
+        step(`폴더 이름을 바꿀 수 없어 (${e.code || e.message}) 복사로 옮김. 크기에 따라 몇 분 걸립니다`);
+        try { await this._copyHome(from, to); } catch (e2) {
+          await removeTree(to);
+          fs.rmSync(journal, { force: true });
+          throw new Error(`저장 위치를 옮기지 못했습니다 (원래 위치 그대로 사용): ${e2.message}`);
+        }
+      }
+      store.writeJson(journal, { scope: scope.id, from, to, phase: 'moved', how, pid: process.pid, host: os.hostname(), at: now() });
+      this._adoptHome(scope.id, from, to);
+      fs.rmSync(journal, { force: true });
+      return { how };
+    }, { op: `${scope.id}: 저장 위치 이동` });
+    fs.rmSync(path.join(to, 'lock'), { recursive: true, force: true }); // came along with a rename
+    let oldLeft = false;
+    if (res.how === 'copy') {
+      step('이전 폴더 삭제');
+      // the links of the old worktrees first (the copy has its own): a delete must never follow one into the working copy
+      const esc = (x) => key(x);
+      for (const t of this._listTaskFiles(this.resolveScope(scope.id))) removeLinks((t.links || []).map((l) => Object.assign({}, l, { path: path.join(from, path.relative(to, l.path)) })).filter((l) => esc(l.path).startsWith(esc(from))));
+      this._toTrash(from);
+      const out = { removed: [], left: [] };
+      await this._emptyTrash(out);
+      oldLeft = out.left.length > 0;
+    } else this._dropEmptyParent(from);
+    const moved = this.resolveScope(scope.id);
+    const after = new Map(this._listTaskFiles(moved).map((t) => [t.id, t.workPath]));
+    step(`완료 (${res.how === 'copy' ? '복사' : '이름 바꾸기'})${oldLeft ? ', 이전 폴더 일부는 사용 중이라 나중에 지움' : ''}`);
+    store.touchEvents({ scope: scope.id, relocated: to });
+    return { scope: scope.id, moved: true, from, home: to, how: res.how, oldLeft, worktrees: before.map((b) => Object.assign(b, { to: after.get(b.task) })).filter((b) => b.to) };
+  }
+
+  /** Copy a scope folder to another drive. Junctions are not followed (they are made again by _adoptHome). */
+  async _copyHome(from, to) {
+    if (process.platform === 'win32') {
+      const r = await proc.run('robocopy', [from, to, '/E', '/COPY:DAT', '/DCOPY:DAT', '/XJ', '/R:1', '/W:1', '/MT:8', '/NFL', '/NDL', '/NJH', '/NJS', '/NP',
+        '/XD', path.join(from, 'lock'), path.join(from, 'create.lock')]);
+      // 0-7: copied (with or without extras / mismatches), 8 and above: at least one file was not copied
+      if (r.code >= 8 || r.code < 0) throw new Error(`robocopy exit ${r.code} ${decode(r.stdout).trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' / ')}`);
+      return;
+    }
+    await fs.promises.cp(from, to, { recursive: true, verbatimSymlinks: true, filter: (src) => !(path.dirname(src) === from && ['lock', 'create.lock'].includes(path.basename(src))) });
+  }
+
+  /**
+   * The scope's data now lies in `to` (was `from`): point everything at it. Synchronous and repeatable, so a start
+   * after a crash in the middle can finish it (_recoverRelocations).
+   */
+  _adoptHome(id, from, to) {
+    const esc = (x) => JSON.stringify(x).slice(1, -1);
+    const swap = (file) => {
+      let text;
+      try { text = fs.readFileSync(file, 'utf8'); } catch (_) { return; }
+      const next = text.split(esc(from)).join(esc(to));
+      if (next !== text) fs.writeFileSync(file, next, 'utf8');
+    };
+    // absolute paths kept in the scope's records: task worktrees and links, attachments, test requests
+    for (const dir of [to, path.join(to, 'tasks')]) {
+      let names = [];
+      try { names = fs.readdirSync(dir); } catch (_) { /* none */ }
+      for (const n of names.filter((x) => x.endsWith('.json'))) swap(path.join(dir, n));
+    }
+    const scope = store.readJson(path.join(to, 'scope.json'), null);
+    if (!scope) throw new Error(`scope.json을 읽을 수 없습니다: ${to}`);
+    Object.assign(scope, { home: to, gitDir: path.join(to, 'repo.git'), worktreeRoot: path.join(to, 'wt') });
+    scope.movedFrom = from;
+    store.writeJson(path.join(to, 'scope.json'), scope);
+    // git: each worktree's registration names the worktree folder, and the worktree's .git file names the registration
+    const admin = path.join(to, 'repo.git', 'worktrees');
+    let regs = [];
+    try { regs = fs.readdirSync(admin); } catch (_) { /* no worktrees */ }
+    for (const name of regs) {
+      const f = path.join(admin, name, 'gitdir');
+      let cur;
+      try { cur = fs.readFileSync(f, 'utf8').trim(); } catch (_) { continue; }
+      if (!path.isAbsolute(cur)) continue; // relative registrations moved along unchanged
+      let dot = path.resolve(cur);
+      if (isInside(dot, from)) { dot = path.join(to, path.relative(from, dot)); fs.writeFileSync(f, toPosix(dot) + '\n', 'utf8'); }
+      if (!isInside(dot, to)) continue;
+      let own;
+      try { own = fs.readFileSync(dot, 'utf8'); } catch (_) { continue; } // the folder is gone: git worktree prune drops the registration
+      const m = /^gitdir:\s*(.+?)\s*$/m.exec(own);
+      if (!m || !path.isAbsolute(m[1])) continue;
+      // git hides the worktree's .git file, and Windows refuses to create over a hidden file: write into it instead
+      const fd = fs.openSync(dot, 'r+');
+      try { fs.ftruncateSync(fd, 0); fs.writeSync(fd, `gitdir: ${toPosix(path.join(admin, name))}\n`, 0, 'utf8'); } finally { fs.closeSync(fd); }
+    }
+    // links into the working copy are not copied (a rename keeps them)
+    for (const t of (() => { try { return fs.readdirSync(path.join(to, 'tasks')); } catch (_) { return []; } })().filter((n) => /^[^.]+\.json$/.test(n)).map((n) => store.readJson(path.join(to, 'tasks', n), null))) {
+      if (!t || Array.isArray(t) || t.status === 'archived') continue;
+      for (const l of (t.links || []).filter((x) => x.type === 'junction')) {
+        try { fs.lstatSync(l.path); } catch (_) {
+          try { store.ensureDir(path.dirname(l.path)); fs.symlinkSync(l.target, l.path, 'junction'); } catch (_e) { /* target gone */ }
+        }
+      }
+    }
+    const reg = store.loadRegistry();
+    for (const s of reg.scopes) if (s.id === id) s.home = to;
+    store.saveRegistry(reg);
+    for (const c of [this._taskCache, this._wtCache, this._viewCache, this._excludeSeen, this._subjectCache]) if (c) c.clear();
+  }
+
+  /** A relocation another start left unfinished (VS Code closed in the middle): finish it, or drop the half copy. */
+  _recoverRelocations() {
+    let names = [];
+    try { names = fs.readdirSync(store.appHome()).filter((n) => /^relocate-.+\.json$/.test(n)); } catch (_) { return; }
+    for (const n of names) {
+      const file = path.join(store.appHome(), n);
+      const j = store.readJson(file, null);
+      if (!j || !j.from || !j.to) { fs.rmSync(file, { force: true }); continue; }
+      if (j.pid && j.pid !== process.pid && (!j.host || j.host === os.hostname()) && store.pidAlive(j.pid)) continue; // being moved right now
+      const fromThere = fs.existsSync(path.join(j.from, 'scope.json'));
+      if ((j.phase === 'moved' || !fromThere) && fs.existsSync(path.join(j.to, 'scope.json'))) {
+        this._adoptHome(j.scope, j.from, j.to);
+        if (fs.existsSync(j.from)) this._toTrash(j.from);
+      } else if (fromThere && fs.existsSync(j.to)) this._toTrash(j.to); // half a copy
+      fs.rmSync(file, { force: true });
+    }
+  }
+
+  /** Folders of svnwt to delete as soon as nothing uses them (kept in the registry, emptied by sweepWorktrees). */
+  _toTrash(dir) {
+    const reg = store.loadRegistry();
+    const list = Array.isArray(reg.trash) ? reg.trash : [];
+    if (!list.some((p) => key(p) === key(dir))) { reg.trash = [...list, norm(dir)]; store.saveRegistry(reg); }
+  }
+
+  async _emptyTrash(res) {
+    const reg0 = store.readJsonCached(path.join(store.appHome(), 'registry.json'), null);
+    const list = reg0 && Array.isArray(reg0.trash) ? reg0.trash : [];
+    if (!list.length) return;
+    const gone = [];
+    for (const dir of list) {
+      // never a working copy, never a folder a registered scope uses
+      const unsafe = fs.existsSync(path.join(dir, '.svn')) || this.listScopes().some((s) => isInside(s.home, dir) || isInside(s.svnPath, dir));
+      if (unsafe) { gone.push(dir); continue; }
+      const had = fs.existsSync(dir);
+      const left = await removeTree(dir);
+      if (left.length) { res.left.push({ path: dir, inUse: left.slice(0, 3) }); continue; }
+      if (had) res.removed.push({ path: dir });
+      gone.push(dir);
+      this._dropEmptyParent(dir);
+    }
+    if (!gone.length) return;
+    const reg = store.loadRegistry();
+    reg.trash = (reg.trash || []).filter((p) => !gone.some((g) => key(g) === key(p)));
+    if (!reg.trash.length) delete reg.trash;
+    store.saveRegistry(reg);
+  }
+
+  /** <working copy>.svnwt, the folder older versions made next to the working copy: removed once it is empty. */
+  _dropEmptyParent(home) {
+    const parent = path.dirname(home);
+    if (!/\.svnwt$/i.test(path.basename(parent))) return;
+    try { fs.rmdirSync(parent); } catch (_) { /* another scope is still in it */ }
   }
 
   // ------------------------------------------------------------ reading git state without starting git
@@ -909,7 +1362,7 @@ class Service {
     if (task.status === 'archived') {
       // archived: the commits are kept under refs/svnwt/archive/<id> (0.4.7 and earlier deleted the branch)
       const tip = task.archive && task.archive.ref ? await git.revParse(task.archive.ref) : null;
-      if (!tip) throw new Error(`#${task.no} 은 커밋 기록 없이 정리된 작업입니다 (0.4.7 이하 버전에서 정리).`);
+      if (!tip) throw new Error(`#${task.no} 커밋 기록 없이 보관된 작업입니다 (0.4.7 이하 버전에서 보관).`);
       return { git, tip, base: task.archive.base || (await git.mergeBase(BASE_REF, tip)) || task.baseCommit };
     }
     const tip = await git.revParse('refs/heads/' + task.branch);
@@ -988,6 +1441,11 @@ class Service {
     const { scope, task } = this.resolveTask(ref);
     if (task.status !== 'archived') throw new Error('보관된 작업만 기록을 삭제할 수 있습니다.');
     const git = await this.git(scope);
+    // a folder that could not be deleted when the task was archived: nothing would name it after this
+    if (task.worktree && (task.cleanup || fs.existsSync(task.worktree)) && isInside(task.worktree, scope.home)) {
+      const d = await this._discardWorktree(scope, git, task, { keepBranch: !!task.keepBranch });
+      if (!d.gone) throw new Error(`worktree 폴더를 다른 프로그램이 쓰고 있어 지우지 못했습니다: ${task.worktree}. 쓰는 프로그램을 닫은 뒤 다시 삭제하세요.`);
+    }
     if (task.archive && task.archive.ref) await git.raw(['update-ref', '-d', task.archive.ref]);
     const dir = path.join(scope.home, 'tasks');
     for (const n of fs.readdirSync(dir)) {
@@ -1015,8 +1473,12 @@ class Service {
       for (const p of [...(t.landed.files || []), ...(t.landed.dirs || [])]) if (!landedOwner.has(p.toLowerCase())) landedOwner.set(p.toLowerCase(), t);
     }
     const out = [];
+    // data folders of svnwt itself (a scope kept inside this working copy by an older version): never listed as a
+    // local change, so "다른 로컬 변경 정리" cannot delete another scope's repository and worktrees
+    const own = this.listScopes().map((s) => s.home).filter(Boolean);
     for (const e of await svn.status(scope.svnPath)) {
       if (!CHANGED.includes(e.item) && e.props !== 'modified') continue;
+      if (e.item === 'unversioned' && own.some((h) => isInside(h, e.path) || isInside(e.path, h))) continue;
       if (key(e.path) === key(scope.svnPath) && e.item !== 'modified' && e.props !== 'modified') continue;
       const byList = e.changelist ? byCl.get(e.changelist) : null;
       const owner = (byList && byList.status === 'landed' ? byList : null) || landedOwner.get(relPosix(scope.svnPath, e.path).toLowerCase()) || byList || null;
@@ -1098,7 +1560,7 @@ class Service {
     const { scope, task } = this.resolveTask(ref);
     this._assertActive(task);
     const git = await this.git(scope);
-    if (!message || !String(message).trim()) throw new Error('commit message 가 필요합니다.');
+    if (!message || !String(message).trim()) throw new Error('commit message가 필요합니다.');
     const only = Array.isArray(paths) && paths.length ? paths.map(String) : null;
     if (only) {
       const wt = await this._worktreeState(scope, task);
@@ -1176,9 +1638,9 @@ class Service {
     const files = this.unsavedFiles(task.id);
     if (!files.length) return;
     const list = files.length <= 5 ? files.join(', ') : `${files.slice(0, 5).join(', ')} 외 ${files.length - 5}개`;
-    const e = new Error(`VS Code 에 저장하지 않은 편집이 있어 ${what} 않았습니다: ${list}. rebase 는 worktree 파일을 디스크에서 바꾸므로, `
-      + '저장하지 않은 편집기는 바뀌기 전 내용으로 남아 diff 에 SVN 쪽 변경이 지워진 것처럼 보이고, 덮어써 저장하면 그 변경이 실제로 지워집니다. '
-      + '편집을 저장해 svnwt_task_commit 으로 커밋하거나 되돌린 뒤 다시 하세요 (에이전트는 사용자에게 저장 또는 되돌리기를 요청).');
+    const e = new Error(`VS Code에 저장하지 않은 편집이 있어 ${what} 않았습니다: ${list}. `
+      + 'rebase는 worktree 파일을 바꾸므로, 저장하지 않은 편집기를 나중에 덮어써 저장하면 SVN 쪽 변경이 지워집니다. '
+      + '편집을 저장해 svnwt_task_commit으로 커밋하거나 되돌린 뒤 다시 하세요 (에이전트는 사용자에게 저장 또는 되돌리기를 요청).');
     e.code = 'UNSAVED';
     e.files = files;
     e.paths = files.map((f) => fromPosix(task.workPath, f));
@@ -1197,8 +1659,8 @@ class Service {
     if (!paths.length) return;
     const files = paths.map((f) => relPosix(root, f));
     const list = files.length <= 5 ? files.join(', ') : `${files.slice(0, 5).join(', ')} 외 ${files.length - 5}개`;
-    const e = new Error(`SVN working copy 에 VS Code 에서 저장하지 않은 편집이 있어 ${what} 않았습니다: ${list}. 이 작업은 working copy 파일을 디스크에서 바꾸므로, `
-      + '저장하지 않은 편집기는 바뀌기 전 내용으로 남고 저장하면 "The content of the file is newer" 가 납니다. 편집을 저장하거나 되돌린 뒤 다시 하세요 (에이전트는 사용자에게 요청).');
+    const e = new Error(`working copy에 VS Code에서 저장하지 않은 편집이 있어 ${what} 않았습니다: ${list}. `
+      + '저장하지 않은 채로 하면 편집기가 바뀌기 전 내용으로 남아 저장할 때 "The content of the file is newer" 오류가 납니다. 편집을 저장하거나 되돌린 뒤 다시 하세요 (에이전트는 사용자에게 요청).');
     e.code = 'UNSAVED';
     e.files = files;
     e.paths = paths;
@@ -1217,7 +1679,7 @@ class Service {
       if (wt.merging) await git.exec(['merge', '--abort'], { cwd });
       return { aborted: true };
     }
-    this._assertNoUnsaved(task, cont ? 'rebase 를 계속하지' : 'rebase 하지');
+    this._assertNoUnsaved(task, cont ? 'rebase를 계속하지' : 'rebase 하지');
     if (cont) {
       let r;
       for (let attempt = 0; ; attempt++) {
@@ -1236,11 +1698,11 @@ class Service {
       // keep a rebase that the user / agent is resolving: never undo it here
       return this._syncResult(scope, task, git, r, { keep: true });
     }
-    if (wt.rebasing || wt.merging) throw new Error('이전 sync 가 진행 중입니다. 충돌을 해결한 뒤 cont=true 로 계속하거나 abort=true 로 취소하세요.');
-    if (wt.dirty.length) throw new Error(`worktree 에 커밋되지 않은 변경이 있습니다 (${wt.dirty.length}개). 먼저 svnwt_task_commit 을 호출하세요.`);
+    if (wt.rebasing || wt.merging) throw new Error('이전 sync가 진행 중입니다. 충돌을 해결한 뒤 cont=true로 계속하거나 abort=true로 취소하세요.');
+    if (wt.dirty.length) throw new Error(`worktree에 커밋되지 않은 변경이 ${wt.dirty.length}개 있습니다. svnwt_task_commit으로 커밋한 뒤 다시 하세요.`);
     // rebasing another branch (or a detached HEAD) would leave the task branch where it was: behind for ever
     if (wt.head !== task.branch) {
-      throw new Error(`worktree 가 작업 브랜치(${task.branch})가 아니라 ${wt.head ? `"${wt.head}" 브랜치` : '특정 커밋(detached HEAD)'}에 있어 rebase 하지 않았습니다. worktree 에서 git switch ${task.branch} 로 돌아간 뒤 다시 하세요.`);
+      throw new Error(`worktree가 작업 브랜치(${task.branch})가 아니라 ${wt.head ? `"${wt.head}" 브랜치` : '특정 커밋(detached HEAD)'}에 있어 rebase 하지 않았습니다. worktree에서 git switch ${task.branch} 실행 후 다시 하세요.`);
     }
     let snap = null;
     if (refresh || svnUpdate) snap = await this.refreshScope(scope.id, { svnUpdate });
@@ -1257,7 +1719,7 @@ class Service {
             if (mv.code === 0 || attempt >= 5 || !/index\.lock/.test(text(mv))) break;
             await new Promise((res) => setTimeout(res, 400 * (attempt + 1)));
           }
-          if (mv.code !== 0) throw new Error(`rebase 결과를 worktree 에 반영하지 못했습니다 (작업은 그대로): ${text(mv).trim().split(/\r?\n/).slice(0, 3).join(' / ')}`);
+          if (mv.code !== 0) throw new Error(`rebase 결과를 worktree에 반영하지 못했습니다 (작업은 그대로): ${text(mv).trim().split(/\r?\n/).slice(0, 3).join(' / ')}`);
         }
         const res = await this._syncResult(scope, task, git, { code: 0, stdout: Buffer.from(o.noop ? '이미 최신 기준' : `rebase: 커밋 ${o.count}개를 새 기준 위로`), stderr: Buffer.alloc(0) });
         res.snapshot = snap;
@@ -1328,7 +1790,7 @@ class Service {
     if (r.code === 0) {
       // the task branch must now contain the SVN base; otherwise asking again would never end
       const behind = Number(decode(await git.buf(['rev-list', '--count', `refs/heads/${task.branch}..${BASE_REF}`])).trim()) || 0;
-      if (behind) throw new Error(`rebase 는 끝났지만 작업 브랜치 ${task.branch} 가 아직 SVN 기준보다 ${behind}커밋 뒤에 있습니다. 출력 패널(SVN Worktree)의 rebase 로그를 확인하세요.`);
+      if (behind) throw new Error(`rebase는 끝났지만 작업 브랜치(${task.branch})가 아직 SVN 기준보다 커밋 ${behind}개 뒤에 있습니다. 출력 패널(SVN Worktree)의 rebase 로그를 확인하세요.`);
       task.baseCommit = await git.revParse(BASE_REF);
       task.baseRevision = this.resolveScope(scope.id).revision;
       this._saveTask(scope, task);
@@ -1345,7 +1807,7 @@ class Service {
       }
       const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       const why = lines.filter((l) => /error|fatal|overwritten|cannot|unable|lock/i.test(l)).slice(0, 4).join(' / ') || lines.slice(-3).join(' / ');
-      throw new Error(keep ? `rebase 를 계속하지 못했습니다 (충돌 정리 중인 상태는 그대로): ${why}` : `rebase 하지 못했습니다 (충돌 아님): ${why}`);
+      throw new Error(keep ? `rebase를 계속하지 못했습니다 (충돌 정리 중인 상태는 그대로): ${why}` : `rebase 하지 못했습니다 (충돌 아님): ${why}`);
     }
     return {
       ok: false, conflicts, output: out.slice(-2000),
@@ -1355,7 +1817,7 @@ class Service {
 
   _assertActive(task, allowLanded = true) {
     if (task.status === 'archived') throw new Error(`보관된 작업입니다: ${task.id}`);
-    if (!allowLanded && task.status !== 'active') throw new Error(`작업 상태가 ${task.status} 입니다.`);
+    if (!allowLanded && task.status !== 'active') throw new Error(`진행 중인 작업이 아닙니다 (상태: ${task.status}).`);
   }
 
   // ------------------------------------------------------------ land (task -> SVN changelist)
@@ -1382,7 +1844,7 @@ class Service {
     try {
       const r = await git.raw(['merge-file', '-p', '-L', 'svn', '-L', 'base', '-L', 'task', f[0], f[1], f[2]]);
       if (r.code === 0) return { action: 'write', content: r.stdout, merged: true };
-      return { action: 'conflict', reason: r.code > 0 ? `SVN working copy 의 로컬 변경과 충돌 (${r.code}곳)` : 'merge-file 오류' };
+      return { action: 'conflict', reason: r.code > 0 ? `working copy의 로컬 변경과 충돌 (${r.code}곳)` : 'merge-file 오류' };
     } finally {
       for (const x of f) try { fs.unlinkSync(x); } catch (_) { /* ignore */ }
     }
@@ -1396,12 +1858,12 @@ class Service {
   async landTask(ref, { dryRun = false, autoCommit = false, force = false, overwrite = false, inStash = false, at = null } = {}) {
     const { scope, task } = this.resolveTask(ref);
     this._assertActive(task);
-    if (!dryRun && !inStash) this._assertNoUnsavedWc(scope, 'SVN changelist 를 만들지');
+    if (!dryRun && !inStash) this._assertNoUnsavedWc(scope, 'changelist를 만들지');
     if (!inStash) this._assertNoCommitInProgress(scope);
     const wt = await this._worktreeState(scope, task);
-    if (wt.rebasing || wt.merging) throw new Error('sync(rebase/merge)가 진행 중입니다. 먼저 완료하세요.');
+    if (wt.rebasing || wt.merging) throw new Error('sync(rebase/merge)가 진행 중입니다. 끝낸 뒤 다시 하세요.');
     if (wt.dirty.length && !at) {
-      if (!autoCommit) throw new Error(`worktree 에 커밋되지 않은 변경이 ${wt.dirty.length}개 있습니다. svnwt_task_commit 으로 커밋하거나 autoCommit=true 를 사용하세요.`);
+      if (!autoCommit) throw new Error(`worktree에 커밋되지 않은 변경이 ${wt.dirty.length}개 있습니다. svnwt_task_commit으로 커밋하거나 autoCommit=true를 사용하세요.`);
       if (!dryRun) await this.commitTask(task.id, `${task.title} (auto commit before changelist)`);
     } else if (!at && !dryRun) await this._dropBuildOutputs(task.id);
     return this._scopeLock(scope, `작업 #${task.no} SVN changelist 반영`, () => {
@@ -1449,7 +1911,7 @@ class Service {
       const m = await this._merge3(scope, ours, reference, theirs);
       const s = st.get(key(absFrom));
       const svnStatus = s ? s.item : (ours ? 'normal' : 'none');
-      const blockedReason = s && s.changelist && s.changelist !== task.changelist ? `이미 다른 changelist "${s.changelist}" 에 포함된 파일` : null;
+      const blockedReason = s && s.changelist && s.changelist !== task.changelist ? `다른 changelist "${s.changelist}"에 포함된 파일` : null;
       plan.push({ path: c.from, abs: absFrom, action: blockedReason ? 'overlap' : 'move-source', reason: blockedReason, svnStatus });
       plan.push({
         path: c.path, abs: fromPosix(scope.svnPath, c.path), moveFrom: c.from, svnStatus: 'none',
@@ -1477,11 +1939,11 @@ class Service {
       if (s && s.changelist && s.changelist !== task.changelist) {
         if (!s.changelist.startsWith('svnwt-')) {
           item.action = 'overlap';
-          item.reason = `사용자 changelist "${s.changelist}" 에 포함된 파일`;
+          item.reason = `사용자 changelist "${s.changelist}"에 포함된 파일`;
         } else if (item.action === 'conflict') {
           const owner = byChangelist.get(s.changelist);
           item.reason = owner
-            ? `작업 #${owner.no} "${owner.title}" 과 같은 부분을 수정함 — #${owner.no} 를 먼저 SVN 커밋한 뒤 rebase`
+            ? `#${owner.no} "${owner.title}" 작업과 같은 부분을 수정함. 그 작업을 SVN에 커밋한 뒤 rebase 필요`
             : `다른 작업(${s.changelist})과 같은 부분을 수정함`;
           if (owner) item.waitFor = owner.id;
         } else {
@@ -1490,11 +1952,11 @@ class Service {
         }
       }
       if (item.action === 'write' && ours !== null) {
-        try { fs.accessSync(abs, fs.constants.W_OK); } catch (_) { item.action = 'conflict'; item.reason = '읽기 전용 파일 (svn:needs-lock 이면 먼저 svn lock 필요)'; }
+        try { fs.accessSync(abs, fs.constants.W_OK); } catch (_) { item.action = 'conflict'; item.reason = '읽기 전용 파일 (svn:needs-lock이면 svn lock 필요)'; }
       }
       if (item.action === 'conflict' && !item.waitFor && (!s || s.item === 'normal' || s.changelist === task.changelist) && behind > 0 && /로컬 변경과 충돌/.test(item.reason || '')) {
         // the working copy has no local edit here: the overlap is with what was committed to SVN since the task started
-        item.reason = 'SVN 에 새로 커밋된 변경과 같은 부분을 수정함 — 최신 SVN 기준으로 rebase 필요';
+        item.reason = 'SVN에 새로 커밋된 변경과 같은 부분을 수정함. 최신 SVN 기준으로 rebase 필요';
         item.needsRebase = true;
       }
       plan.push(item);
@@ -1528,7 +1990,7 @@ class Service {
           if (m2.action === 'conflict') {
             item.action = 'conflict';
             item.needsRebase = true;
-            item.reason = 'SVN 에 새로 커밋된 변경과 같은 부분을 수정함 — 최신 SVN 기준으로 rebase 필요';
+            item.reason = 'SVN에 새로 커밋된 변경과 같은 부분을 수정함. 최신 SVN 기준으로 rebase 필요';
             continue;
           }
           target = m2.action === 'write' ? m2.content : (m2.action === 'delete' ? null : pristine);
@@ -1608,7 +2070,7 @@ class Service {
           (existed ? rec.changed : rec.created).push(p.path);
         } catch (e) {
           errors.push(`${p.path}: ${e.message}`);
-          failed.push({ path: p.path, reason: `파일을 쓰지 못함 (${e.code || e.message}) — IIS·Visual Studio 등이 잡고 있으면 닫고 다시 하세요` });
+          failed.push({ path: p.path, reason: `파일을 쓰지 못함 (${e.code || e.message}). IIS·Visual Studio 등이 잡고 있으면 닫고 다시 하세요` });
           continue;
         }
         if (p.svnStatus === 'none' || p.svnStatus === 'unversioned') toAdd.push(p.abs);
@@ -1678,7 +2140,7 @@ class Service {
   /** Reverse a land: take the task's changes back out of the SVN working copy (keeps other local edits). */
   async unlandTask(ref) {
     const { scope, task } = this.resolveTask(ref);
-    if (!task.landed) throw new Error('SVN 에 반영(land)된 적이 없는 작업입니다.');
+    if (!task.landed) throw new Error('SVN에 반영(land)한 적이 없는 작업입니다.');
     this._assertNoCommitInProgress(scope);
     this._assertNoUnsavedWc(scope, 'SVN 반영을 되돌리지');
     const git = await this.git(scope);
@@ -1936,7 +2398,7 @@ class Service {
     const { scope, task } = this.resolveTask(ref);
     const git = await this.git(scope);
     const wt = await this._worktreeState(scope, task);
-    if (wt.dirty.length && !opts.autoCommit) throw new Error(`worktree 에 커밋되지 않은 변경이 ${wt.dirty.length}개 있습니다. svnwt_task_commit 으로 커밋하거나 autoCommit=true 를 사용하세요.`);
+    if (wt.dirty.length && !opts.autoCommit) throw new Error(`worktree에 커밋되지 않은 변경이 ${wt.dirty.length}개 있습니다. svnwt_task_commit으로 커밋하거나 autoCommit=true를 사용하세요.`);
     if (wt.dirty.length && !opts.dryRun) await this.commitTask(task.id, `${task.title} (auto commit)`);
     else if (!opts.dryRun) await this._dropBuildOutputs(task.id);
     const { tip, base } = await this._range(scope, task);
@@ -2196,7 +2658,7 @@ class Service {
     const git = await this.git(scope);
     const root = scope.svnPath; // only the scope: svn status of a whole large checkout is what made this slow
     const wt = await this._worktreeState(scope, task);
-    if (wt.rebasing || wt.merging) throw new Error('worktree 에서 rebase 가 진행 중입니다. 먼저 끝내세요.');
+    if (wt.rebasing || wt.merging) throw new Error('worktree에서 rebase가 진행 중입니다. 끝낸 뒤 다시 하세요.');
     let sha = null;
     if (isTest) {
       sha = await this._taskCommit(scope, task, at); // uncommitted worktree edits are not part of a test (it is pinned to a commit)
@@ -2335,7 +2797,7 @@ class Service {
       try { await this._endStash(scope, this.resolveTask(task.id).task, marker); } catch (er) { restoreErr = er; }
       step(restoreErr ? `되돌리기 실패: ${restoreErr.message} (보관본: ${dir})` : '되돌리기 완료');
       if (restoreErr) throw new Error(`${labelSubj} 중간에 멈췄고 되돌리기도 실패했습니다. 보관본: ${dir} (${restoreErr.message})`);
-      const err = new Error(e.cancelled ? `${labelObj} 취소했습니다. working copy 는 원래대로 되돌렸습니다.` : `${label} 실패 (원래 상태로 되돌렸습니다, 보관본: ${dir}): ${e.message}`);
+      const err = new Error(e.cancelled ? `${labelObj} 취소하고 working copy를 되돌렸습니다.` : `${label} 실패 (원래 상태로 되돌렸습니다, 보관본: ${dir}): ${e.message}`);
       err.cancelled = !!e.cancelled;
       throw err;
     }
@@ -2527,12 +2989,12 @@ class Service {
   async _refreshStashCommitLocked(ref, { token } = {}) {
     const { scope, task } = this.resolveTask(ref);
     const m = this._commitMarker(scope);
-    if (!m || m.kind !== 'stash' || m.task !== task.id || m.phase !== 'ready') throw new Error('이 작업은 커밋 준비 중이 아닙니다.');
+    if (!m || m.kind !== 'stash' || m.task !== task.id || m.phase !== 'ready') throw new Error('이 작업은 커밋 준비 상태가 아닙니다.');
     const t0 = Date.now();
     const step = (msg) => this._step(`[커밋 준비 갱신 #${task.no}] ${msg} (+${((Date.now() - t0) / 1000).toFixed(1)}s)`);
     const check = () => { if (token && token.cancelled) { const e = new Error('커밋 준비 갱신을 취소했습니다.'); e.cancelled = true; throw e; } };
     const wt = await this._worktreeState(scope, task);
-    if (wt.rebasing || wt.merging) throw new Error('worktree 에서 rebase 가 진행 중입니다. 먼저 끝내세요.');
+    if (wt.rebasing || wt.merging) throw new Error('worktree에서 rebase가 진행 중입니다. 끝낸 뒤 다시 하세요.');
     if (wt.dirty.length) { step(`worktree 의 커밋 안 된 변경 ${wt.dirty.length}개를 git 커밋`); await this.commitTask(task.id, `${task.title} (SVN 커밋 전 자동 커밋)`); } else await this._dropBuildOutputs(task.id, step);
     step('SVN 에 이미 커밋됐는지 확인');
     if (await this.commitDone(task.id)) return { ok: false, committed: true, task: task.id };
@@ -2583,7 +3045,7 @@ class Service {
       step(`${e.cancelled ? '취소함' : `실패: ${e.message}`}. 커밋 준비를 모두 되돌리는 중`);
       m.written = record;
       try { await this._endStash(scope, this.resolveTask(task.id).task, m); } catch (_) { /* reported below */ }
-      const err = new Error(e.cancelled ? '커밋 준비 갱신을 취소했습니다. working copy 는 커밋 준비 전으로 되돌렸습니다.' : `커밋 준비 갱신 실패 (커밋 준비 전으로 되돌렸습니다, 보관본: ${m.stash}): ${e.message}`);
+      const err = new Error(e.cancelled ? '커밋 준비 갱신을 취소하고 working copy를 커밋 준비 전으로 되돌렸습니다.' : `커밋 준비 갱신 실패 (커밋 준비 전으로 되돌렸습니다, 보관본: ${m.stash}): ${e.message}`);
       err.cancelled = !!e.cancelled;
       throw err;
     }
@@ -2806,8 +3268,8 @@ class Service {
   _commitMarker(scope) { return store.readJson(this._markerFile(scope), null); }
   _assertNoCommitInProgress(scope) {
     const m = this._commitMarker(scope);
-    if (m && m.kind === 'test') throw new Error(`작업 ${m.task} 이(가) 로컬(SVN working copy)에 반영돼 있습니다 (${m.at}). 먼저 되돌리거나 그 작업을 커밋 준비하세요.`);
-    if (m) throw new Error(`작업 ${m.task} 의 SVN 커밋이 진행 중입니다 (${m.at}). 커밋 창을 닫은 뒤 다시 시도하세요.`);
+    if (m && m.kind === 'test') throw new Error(`작업 ${m.task}: 로컬(SVN working copy)에 반영돼 있습니다 (${m.at}). 되돌리거나 그 작업을 커밋 준비하세요.`);
+    if (m) throw new Error(`작업 ${m.task}: SVN 커밋이 진행 중입니다 (${m.at}). 커밋 창을 닫은 뒤 다시 하세요.`);
   }
 
   // ---------------------------------------------------------------- test on the working copy (one at a time)
@@ -2997,7 +3459,7 @@ class Service {
       if (mine.length) targets = mine;
     }
     const command = msbuild && targets.length ? targets.map((t) => `"${msbuild}" "${t}" -p:Configuration=Debug -m -v:m -nologo`).join(' && ') : null;
-    const missing = !msbuild ? 'Visual Studio MSBuild 를 찾지 못했습니다' : !targets.length ? `.sln / 프로젝트 파일을 찾지 못했습니다 (${scope.svnPath} 아래·위)` : null;
+    const missing = !msbuild ? 'Visual Studio MSBuild를 찾지 못했습니다' : !targets.length ? `.sln / 프로젝트 파일을 찾지 못했습니다 (${scope.svnPath} 아래·위)` : null;
     return { scope: scope.id, msbuild, target: targets[0] || null, targets, candidates: rels, command, missing };
   }
 
@@ -3267,7 +3729,7 @@ class Service {
       if (m.action === 'write') isolated = m.content;
       else if (m.action === 'none') isolated = pristine;
       else if (m.action === 'delete') continue;
-      else throw new Error(`${rel}: 이 작업의 변경만 분리할 수 없습니다 (${m.reason}). 최신 SVN 기준으로 rebase 하고 changelist 를 갱신하세요.`);
+      else throw new Error(`${rel}: 이 작업의 변경만 분리할 수 없습니다 (${m.reason}). 최신 SVN 기준으로 rebase 하고 changelist를 갱신하세요.`);
       if (!bufEq(isolated, wc)) out.push({ rel, abs, wc, isolated, shared: !!(task.landed.shared || {})[rel] });
     }
     return out;
@@ -3276,7 +3738,7 @@ class Service {
   /** What a commit of this task will contain; files whose other changes are set aside during the commit. */
   async commitPlan(ref) {
     const { scope, task } = this.resolveTask(ref);
-    if (task.status !== 'landed') throw new Error('SVN changelist 를 만든(커밋 대기) 작업만 커밋할 수 있습니다.');
+    if (task.status !== 'landed') throw new Error('changelist를 만든(커밋 대기) 작업만 커밋할 수 있습니다.');
     const git = await this.git(scope);
     const tip = await git.revParse('refs/heads/' + task.branch);
     const iso = await this._isolation(scope, task);
@@ -3284,7 +3746,7 @@ class Service {
     return {
       task: task.id, changelist: task.changelist, targets: help.targets, files: task.landed.files, messageFile: help.messageFile,
       message: help.suggestedMessage, stale: tip !== task.landed.commit,
-      setAside: iso.map((x) => ({ path: x.rel, reason: x.shared ? `다른 작업(${task.landed.shared[x.rel]})의 변경` : 'working copy 의 다른 로컬 수정' })),
+      setAside: iso.map((x) => ({ path: x.rel, reason: x.shared ? `다른 작업(${task.landed.shared[x.rel]})의 변경` : 'working copy의 다른 로컬 수정' })),
     };
   }
 
@@ -3300,7 +3762,7 @@ class Service {
    */
   async beginCommit(ref, { external = false } = {}) {
     const { scope, task } = this.resolveTask(ref);
-    if (task.status !== 'landed') throw new Error('SVN changelist 를 만든(커밋 대기) 작업만 커밋할 수 있습니다.');
+    if (task.status !== 'landed') throw new Error('changelist를 만든(커밋 대기) 작업만 커밋할 수 있습니다.');
     this._assertNoCommitInProgress(scope);
     this._assertNoUnsavedWc(scope, '커밋을 시작하지');
     const svn = await this.svn();
@@ -3697,11 +4159,18 @@ class Service {
    * reviews and the agent session, viewable in "보관된 작업". Uncommitted worktree changes are committed first.
    * keepHistory=false: nothing is kept (as 0.4.7 and earlier).
    */
-  async removeTask(ref, { force = false, keepBranch = false, keepHistory = true } = {}) {
+  async removeTask(ref, opts = {}) {
+    const { scope, task } = this.resolveTask(ref);
+    if (task.status === 'archived') return { task: task.id, archived: true, warnings: [] };
+    // one at a time per task: two VS Code windows that both notice the commit (svnwt.archiveAfterCommit = always)
+    return store.withLock(path.join(scope.home, 'tasks', task.id + '.archive.lock'), () => this._removeTask(task.id, opts), { op: `작업 #${task.no} 보관`, timeoutMs: 10 * 60 * 1000 });
+  }
+
+  async _removeTask(ref, { force = false, keepBranch = false, keepHistory = true } = {}) {
     const { scope, task } = this.resolveTask(ref);
     if (task.status === 'archived') return { task: task.id, archived: true, warnings: [] };
     if (task.status === 'landed' && !force) {
-      throw new Error(`SVN changelist(${task.changelist})가 아직 커밋되지 않았습니다. 커밋 후 정리하거나, svnwt_task_unland 로 되돌리거나, force=true 를 사용하세요.`);
+      throw new Error(`SVN changelist(${task.changelist})가 아직 커밋되지 않았습니다. 커밋한 뒤 보관하거나, svnwt_task_unland로 되돌리거나, force=true를 사용하세요.`);
     }
     const git = await this.git(scope);
     const warnings = [];
@@ -3720,30 +4189,20 @@ class Service {
         archive = { ref: aref, tip, base, commits: Number(n) || 0, files: (await git.nameStatus(base, tip)).length, statusBefore: task.status };
       } catch (e) { warnings.push(`커밋 기록을 보관하지 못했습니다: ${e.message}`); }
     }
-    // 1) remove junctions/copies first so recursive deletes never reach the SVN working copy
-    for (const l of task.links || []) {
-      try {
-        const st = fs.lstatSync(l.path);
-        if (l.type === 'junction') { if (st.isSymbolicLink() || st.isDirectory()) fs.unlinkSync(l.path); }
-        else fs.unlinkSync(l.path);
-      } catch (e) { if (e.code !== 'ENOENT') warnings.push(`${l.path}: ${e.message}`); }
+    const d = await this._discardWorktree(scope, git, task, { keepBranch });
+    warnings.push(...d.warnings);
+    if (!d.gone) {
+      const why = d.inUse.some((x) => x.code === 'LINK') ? '링크를 지우지 못해' : '다른 프로그램(터미널, 빌드, 편집기 등)이 쓰고 있어';
+      warnings.push(`worktree 폴더를 ${why} 지금은 다 지우지 못했습니다: ${task.worktree}. 쓰는 프로그램이 끝나면 자동으로 지웁니다.`);
     }
-    const r = await git.raw(['worktree', 'remove', '--force', task.workPath]);
-    if (r.code !== 0 && fs.existsSync(task.workPath)) warnings.push(decode(r.stderr).trim());
-    await git.raw(['worktree', 'prune']);
-    if (fs.existsSync(task.worktree)) {
-      const leftovers = (task.links || []).filter((l) => { try { fs.lstatSync(l.path); return true; } catch (_) { return false; } });
-      if (!leftovers.length) {
-        try { fs.rmSync(task.worktree, { recursive: true, force: true }); } catch (e) { warnings.push(`폴더 삭제 실패 (VS Code 등에서 열려 있으면 닫은 뒤 다시 시도): ${e.message}`); }
-      } else warnings.push(`링크가 남아 있어 폴더를 지우지 않았습니다: ${task.worktree}`);
-    }
-    if (!keepBranch) await git.raw(['branch', '-D', task.branch]);
     const fresh = this.resolveTask(task.id).task; // commitTask above may have saved it
     fresh.status = 'archived';
     fresh.archivedAt = now();
     if (archive) fresh.archive = archive;
+    if (keepBranch) fresh.keepBranch = true;
+    if (!d.gone) fresh.cleanup = { at: now() }; // sweepWorktrees removes the rest of the folder
     this._saveTask(scope, fresh);
-    return { task: task.id, archived: true, history: !!archive, warnings };
+    return { task: task.id, archived: true, history: !!archive, worktreeLeft: d.gone ? null : task.worktree, warnings };
   }
 
   listReviews(ref) {
@@ -3902,6 +4361,26 @@ class Service {
     store.touchEvents({ scope: scope.id, task: task.id, session: s.entries.length });
   }
 
+  /**
+   * What the review's status box says about the task's agent: the step it is on, and the answer of its last run
+   * (a question's answer would otherwise be gone with the notification that showed its first line).
+   * @returns {{step:string|null, answer:{text:string, at:string}|null, note:string|null}}
+   */
+  agentActivity(ref) {
+    const { scope, task } = this.resolveTask(ref);
+    const tail = store.readJsonCached(this._sessionFile(scope, task.id), null, (s) => (s && Array.isArray(s.entries) ? s.entries.slice(-60) : []));
+    const entries = Array.isArray(tail) ? tail : [];
+    let from = -1;
+    for (let i = entries.length - 1; i >= 0; i--) if (entries[i].role === 'user') { from = i; break; }
+    const run = entries.slice(from + 1); // what followed the last request
+    const last = run[run.length - 1] || null;
+    const firstLine = (s) => String(s || '').split('\n').map((l) => l.trim()).find(Boolean) || '';
+    const step = last ? (last.role === 'tool' ? (last.label || last.name) : firstLine(last.text)) : null;
+    const said = run.filter((e) => e.role === 'assistant' && String(e.text || '').trim()).pop() || null;
+    const info = run.filter((e) => e.role === 'info' && e.text).pop() || null;
+    return { step: step || null, answer: said ? { text: String(said.text).trim(), at: said.at } : null, note: info ? info.text : null };
+  }
+
   /** state: idle | running | waiting | error */
   setAgentState(ref, state, extra = {}) {
     const { scope, task } = this.resolveTask(ref);
@@ -3927,4 +4406,4 @@ class Service {
   }
 }
 
-module.exports = { Service, BASE_REF, BASE_BRANCH, isInside, relPosix, fromPosix, summarizeDirty };
+module.exports = { Service, BASE_REF, BASE_BRANCH, isInside, relPosix, fromPosix, summarizeDirty, svnWcOf };

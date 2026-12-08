@@ -1,7 +1,7 @@
 {
   "name": "svn-worktree",
   "displayName": "SVN Worktree (svnwt)",
-  "description": "SVN working copy에서 작업 단위 git worktree, PR 형태의 리뷰, 작업별 SVN changelist를 제공하고 Copilot에 MCP 도구로 노출합니다.",
+  "description": "SVN working copy의 일을 작업별 git worktree에서 하고, 리뷰한 뒤 그 작업의 변경만 SVN에 커밋합니다. Copilot이 쓰는 MCP 도구를 함께 제공합니다.",
   "version": "0.5.14",
   "publisher": "svnwt",
   "license": "MIT",
@@ -61,7 +61,7 @@
       {
         "view": "svnwt.tasks",
         "when": "svnwt.noScope",
-        "contents": "SVN working copy 안의 폴더를 scope로 등록하면 작업(task)마다 별도 worktree에서 작업할 수 있습니다.\n[폴더를 scope로 등록](command:svnwt.initScope)\n[환경 점검 (Git / SVN)](command:svnwt.checkEnvironment)"
+        "contents": "SVN working copy 안의 폴더를 scope로 등록하면 작업마다 worktree를 따로 만들어 고칩니다.\n[폴더를 scope로 등록](command:svnwt.initScope)\n[환경 점검 (Git / SVN)](command:svnwt.checkEnvironment)"
       }
     ],
     "commands": [
@@ -79,7 +79,7 @@
       },
       {
         "command": "svnwt.checkSvn",
-        "title": "SVN 지금 확인 (서버 새 커밋 · 기준 갱신 · 커밋 완료)",
+        "title": "SVN 지금 확인",
         "category": "SVN Worktree",
         "icon": "$(cloud-download)"
       },
@@ -147,7 +147,7 @@
       },
       {
         "command": "svnwt.createTask",
-        "title": "새 작업 (직접)",
+        "title": "새 작업 만들기",
         "category": "SVN Worktree",
         "icon": "$(add)"
       },
@@ -204,18 +204,18 @@
       },
       {
         "command": "svnwt.commitSvnChoose",
-        "title": "SVN 커밋 (방법 선택)…",
+        "title": "SVN 커밋 방법 선택…",
         "category": "SVN Worktree"
       },
       {
         "command": "svnwt.cancelCommit",
-        "title": "커밋 준비 취소 (되돌리기)",
+        "title": "커밋 준비 취소",
         "category": "SVN Worktree",
         "icon": "$(discard)"
       },
       {
         "command": "svnwt.discardLeftovers",
-        "title": "남은 변경 버리기 (커밋에서 빠진 파일)",
+        "title": "커밋에서 빠진 변경 버리기",
         "category": "SVN Worktree",
         "icon": "$(discard)"
       },
@@ -252,7 +252,7 @@
       },
       {
         "command": "svnwt.removeTask",
-        "title": "작업 보관 (worktree 정리, 커밋 기록 유지)",
+        "title": "작업 보관",
         "category": "SVN Worktree",
         "icon": "$(archive)"
       },
@@ -262,18 +262,33 @@
         "category": "SVN Worktree"
       },
       {
+        "command": "svnwt.relocateScopes",
+        "title": "scope 저장 위치 옮기기",
+        "category": "SVN Worktree"
+      },
+      {
+        "command": "svnwt.checkUpdate",
+        "title": "업데이트 확인",
+        "category": "SVN Worktree"
+      },
+      {
         "command": "svnwt.installInstructions",
         "title": "Copilot 지침 다시 설치",
         "category": "SVN Worktree"
       },
       {
         "command": "svnwt.exportVisualStudio",
-        "title": "Visual Studio용 MCP 설정 내보내기",
+        "title": "Visual Studio Copilot Chat에 svnwt 등록",
+        "category": "SVN Worktree"
+      },
+      {
+        "command": "svnwt.openInVisualStudio",
+        "title": "worktree를 Visual Studio에서 열기",
         "category": "SVN Worktree"
       },
       {
         "command": "svnwt.agent.newTask",
-        "title": "새 작업 (에이전트에게 맡기기)",
+        "title": "에이전트에게 새 작업 맡기기",
         "category": "SVN Worktree",
         "icon": "$(sparkle)"
       },
@@ -282,6 +297,12 @@
         "title": "에이전트에게 지시…",
         "category": "SVN Worktree",
         "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "svnwt.delegateTask",
+        "title": "에이전트에게 맡기기…",
+        "category": "SVN Worktree",
+        "icon": "$(sparkle)"
       },
       {
         "command": "svnwt.agent.approve",
@@ -307,6 +328,11 @@
         "category": "SVN Worktree"
       },
       {
+        "command": "svnwt.agent.enableAgentsButtons",
+        "title": "Agents 창 제목 표시줄에 버튼 표시 (실험)",
+        "category": "SVN Worktree"
+      },
+      {
         "command": "svnwt.locks",
         "title": "잠금 상태 확인/해제",
         "category": "SVN Worktree"
@@ -324,7 +350,7 @@
       },
       {
         "command": "svnwt.refreshPrepare",
-        "title": "커밋 준비 갱신 (새 커밋 반영)",
+        "title": "커밋 준비 갱신",
         "category": "SVN Worktree",
         "icon": "$(sync)"
       },
@@ -367,37 +393,37 @@
       {
         "category": "SVN Worktree",
         "command": "svnwt.diffToWindow",
-        "title": "diff 를 새 창으로 분리 (다음에도 새 창에)",
+        "title": "diff를 새 창으로 분리",
         "icon": "$(multiple-windows)"
       },
       {
         "category": "SVN Worktree",
         "command": "svnwt.diffToReview",
-        "title": "diff 를 리뷰 화면 탭으로 (다음에도 리뷰 화면 위에)",
+        "title": "diff를 리뷰 화면 탭으로",
         "icon": "$(screen-normal)"
       },
       {
         "category": "SVN Worktree",
         "command": "svnwt.nextChange",
-        "title": "다음 변경 (파일 끝에서는 다음 파일로)",
+        "title": "다음 변경",
         "icon": "$(arrow-down)"
       },
       {
         "category": "SVN Worktree",
         "command": "svnwt.prevChange",
-        "title": "이전 변경 (파일 처음에서는 이전 파일로)",
+        "title": "이전 변경",
         "icon": "$(arrow-up)"
       },
       {
         "category": "SVN Worktree",
         "command": "svnwt.diffEdit",
-        "title": "편집 모드 (diff 에서 파일 고치기)",
+        "title": "편집 모드",
         "icon": "$(edit)"
       },
       {
         "category": "SVN Worktree",
         "command": "svnwt.diffView",
-        "title": "보기 전용으로 (편집 모드 끝, 저장)",
+        "title": "보기 전용으로",
         "icon": "$(lock)"
       },
       {
@@ -415,7 +441,7 @@
       {
         "category": "SVN Worktree",
         "command": "svnwt.applyLocal",
-        "title": "로컬에 반영 (빌드까지)",
+        "title": "로컬에 반영",
         "icon": "$(beaker)"
       },
       {
@@ -442,13 +468,13 @@
       },
       {
         "command": "svnwt.reopenTask",
-        "title": "커밋 완료 취소 (진행 중으로 되돌리기)",
+        "title": "커밋 완료 취소",
         "category": "SVN Worktree",
         "icon": "$(debug-step-back)"
       },
       {
         "command": "svnwt.setInstructionsFolder",
-        "title": "프로젝트 지침 폴더 선택 (.github/instructions)…",
+        "title": "프로젝트 지침 폴더 선택…",
         "category": "SVN Worktree",
         "icon": "$(law)"
       },
@@ -704,6 +730,11 @@
           "group": "3@1"
         },
         {
+          "command": "svnwt.openInVisualStudio",
+          "when": "view == svnwt.tasks && svnwt.visualStudio && viewItem =~ /^task\\.(active|landed|local|prepared|committed)/",
+          "group": "3@2"
+        },
+        {
           "command": "svnwt.renameTask",
           "when": "view == svnwt.tasks && viewItem =~ /^task\\./",
           "group": "8@1"
@@ -722,6 +753,38 @@
           "command": "svnwt.purgeTask",
           "when": "view == svnwt.tasks && viewItem == task.archived",
           "group": "9@1"
+        }
+      ],
+      "agents/changes/actions/primary": [
+        {
+          "command": "svnwt.openReview",
+          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\./",
+          "group": "navigation@0"
+        },
+        {
+          "command": "svnwt.applyLocal",
+          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.active(?!.*\\.(empty|busy))/",
+          "group": "navigation@1"
+        },
+        {
+          "command": "svnwt.commitSvn",
+          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.(landed|local)(?!.*\\.busy)/",
+          "group": "navigation@2"
+        },
+        {
+          "command": "svnwt.cancelCommit",
+          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.prepared/",
+          "group": "navigation@2"
+        },
+        {
+          "command": "svnwt.endLocal",
+          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.local/",
+          "group": "navigation@3"
+        },
+        {
+          "command": "svnwt.showTasks",
+          "when": "isSessionsWindow && svnwt.sessionTask",
+          "group": "navigation@9"
         }
       ],
       "explorer/context": [
@@ -767,6 +830,10 @@
         {
           "command": "svnwt.openTerminal",
           "when": "false"
+        },
+        {
+          "command": "svnwt.openInVisualStudio",
+          "when": "svnwt.visualStudio"
         },
         {
           "command": "svnwt.copyCommitCommand",
@@ -971,6 +1038,27 @@
           "default": "",
           "description": "svn.exe 경로. 비우면 PATH, TortoiseSVN, SlikSVN 기본 위치에서 찾습니다."
         },
+        "svnwt.storageFolder": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "scope의 git 저장소와 worktree를 두는 폴더. 비우면 %LOCALAPPDATA%\\svnwt\\scopes. C: 드라이브가 작거나 빌드가 경로 길이 제한(260자)에 걸리면 D:\\svnwt 같은 짧은 경로로 바꾸세요. working copy 안의 폴더는 쓸 수 없습니다. 바꾸면 기존 scope를 옮길지 묻습니다."
+        },
+        "svnwt.archiveAfterCommit": {
+          "type": "string",
+          "enum": [
+            "ask",
+            "always",
+            "never"
+          ],
+          "enumDescriptions": [
+            "보관할지 묻습니다. 답하지 않으면 하루 뒤 한 번 더 묻습니다.",
+            "묻지 않고 보관합니다. 커밋에서 빠진 변경이 남은 작업만 묻습니다.",
+            "보관하지 않습니다."
+          ],
+          "default": "ask",
+          "description": "SVN 커밋이 끝난 작업을 보관할지. 보관하면 worktree와 브랜치를 지우고 커밋 기록·리뷰는 '보관된 작업'에 남깁니다."
+        },
         "svnwt.addWorktreeToWorkspace": {
           "type": "string",
           "enum": [
@@ -979,17 +1067,17 @@
             "never"
           ],
           "default": "always",
-          "description": "Copilot(MCP)이 작업을 만들면 해당 worktree 폴더를 현재 작업 영역에 추가합니다. Copilot이 worktree 파일을 편집하려면 작업 영역에 있어야 합니다. Agents 창에서는 추가하지 않습니다 (세션마다 폴더가 정해지는 창)."
+          "description": "Copilot이 작업을 만들면 그 worktree를 작업 영역에 추가합니다. Copilot은 작업 영역에 있는 파일만 편집합니다. Agents 창에서는 추가하지 않습니다."
         },
         "svnwt.installCopilotInstructions": {
           "type": "boolean",
           "default": true,
-          "description": "VS Code 사용자 프로필에 Copilot 지침 파일(svnwt.instructions.md)을 설치해 모든 작업 영역에서 svnwt 워크플로를 따르도록 합니다."
+          "description": "Copilot 지침 파일(svnwt.instructions.md)을 VS Code 사용자 프로필에 설치합니다. 모든 작업 영역의 Copilot이 svnwt 작업 방식을 따릅니다."
         },
         "svnwt.rulesInCopilotHome": {
           "type": "boolean",
           "default": true,
-          "description": "사이드바 \"규칙\"의 내용을 Copilot 홈의 copilot-instructions.md (%USERPROFILE%\\.copilot, COPILOT_HOME 이 있으면 그 폴더)에도 씁니다. Copilot 세션과 Copilot CLI 는 VS Code 사용자 지침 파일을 읽지 않고 이 파일을 읽습니다. svnwt 는 파일 안의 svnwt:rules 구간만 고치고, 끄면 그 구간을 지웁니다."
+          "description": "사이드바 \"규칙\"을 Copilot 홈의 copilot-instructions.md(%USERPROFILE%\\.copilot 또는 COPILOT_HOME)에도 씁니다. Copilot 세션과 Copilot CLI는 VS Code 사용자 지침 파일 대신 이 파일을 읽습니다. 파일의 svnwt:rules 구간만 고치고, 끄면 그 구간을 지웁니다."
         },
         "svnwt.commitTool": {
           "type": "string",
@@ -1000,13 +1088,13 @@
             "ask"
           ],
           "enumDescriptions": [
-            "커밋 준비만 함: TortoiseSVN 커밋 창을 직접 열면 이 작업 파일만 체크돼 있도록 정리하고, 커밋이 감지되면 자동으로 원상복구",
-            "TortoiseSVN 커밋 창을 직접 띄움 (이 작업 파일과 커밋 메시지가 채워진 상태)",
+            "커밋 준비: TortoiseSVN 커밋 창을 열면 이 작업 파일만 체크돼 있음",
+            "이 작업 파일과 커밋 메시지를 채운 TortoiseSVN 커밋 창을 엶",
             "VS Code 확인 창에서 바로 svn commit",
             "매번 선택"
           ],
           "default": "prepare",
-          "description": "\"SVN 커밋…\" 동작. 어느 방법이든 이 작업의 변경만 커밋되도록 다른 변경은 잠시 빼 두었다가 되돌립니다."
+          "description": "\"SVN 커밋…\"으로 커밋하는 방법. 어느 방법이든 이 작업의 변경만 커밋하고, 빼 둔 다른 변경은 커밋 뒤에 되돌립니다."
         },
         "svnwt.agent.model": {
           "type": "string",
@@ -1017,7 +1105,7 @@
           "type": "number",
           "default": 0,
           "minimum": 0,
-          "description": "svnwt 에이전트(@svnwt, 백그라운드 에이전트)가 지시 한 번에 모델을 부를 수 있는 최대 횟수. 0 = 제한 없음 (중지 버튼으로 멈춤). 오래된 대화는 자동으로 줄여서 보냅니다."
+          "description": "에이전트가 지시 한 번에 모델을 부르는 최대 횟수. 0이면 제한 없음."
         },
         "svnwt.agent.commandApproval": {
           "type": "string",
@@ -1026,11 +1114,11 @@
             "auto"
           ],
           "enumDescriptions": [
-            "명령마다 확인 (작업별 \"항상 허용\" 가능)",
-            "확인 없이 실행 (worktree 안, svn 쓰기 명령은 항상 차단)"
+            "명령마다 확인",
+            "확인 없이 실행 (svn 쓰기 명령은 항상 차단)"
           ],
           "default": "ask",
-          "description": "에이전트의 run_command 실행 승인 방식"
+          "description": "에이전트가 worktree에서 명령을 실행하기 전에 확인할지"
         },
         "svnwt.agent.newFileEol": {
           "type": "string",
@@ -1039,12 +1127,12 @@
             "lf"
           ],
           "default": "crlf",
-          "description": "에이전트가 새로 만드는 파일의 줄바꿈 (기존 파일은 원래 형식 유지)"
+          "description": "에이전트가 새로 만드는 파일의 줄바꿈. 기존 파일은 바꾸지 않습니다."
         },
         "svnwt.agent.chatSessions": {
           "type": "boolean",
           "default": false,
-          "description": "(실험) VS Code Chat 세션 목록에 svnwt 작업을 표시. VS Code 제안 API 가 필요해 \"SVN Worktree: Chat 세션 목록에 작업 표시 (실험)\" 명령으로 켭니다."
+          "description": "(실험) VS Code Chat 세션 목록에 svnwt 작업을 표시합니다. \"SVN Worktree: Chat 세션 목록에 작업 표시 (실험)\" 명령으로 켜세요."
         },
         "svnwt.reviewAskTarget": {
           "type": "string",
@@ -1054,12 +1142,12 @@
             "background"
           ],
           "enumDescriptions": [
-            "Copilot Chat 에 \"@svnwt /continue <번호>\" 로 보냄: 그 작업의 에이전트 세션에서 이어서 진행 (채팅에 보임). @svnwt 는 Local 세션에서만 동작하므로, 채팅을 Copilot 세션으로 열 때(svnwt.chatSessionType)는 \"copilot\" 과 같이 보냄",
-            "Copilot Chat 에이전트에 작업 번호·worktree 와 함께 새 채팅으로 보냄 (MCP 도구 사용, 세션 종류는 svnwt.chatSessionType)",
-            "백그라운드 에이전트에게 보냄 (끝나면 알림에 답변 첫 줄이 보임)"
+            "@svnwt 채팅으로 보냄. 그 작업의 에이전트 세션에서 이어서 진행합니다. @svnwt는 Local 세션에서만 동작하므로, 채팅 세션 종류(svnwt.chatSessionType)가 Copilot이면 \"copilot\"처럼 보냅니다.",
+            "Copilot 새 채팅으로 보냄. 세션 종류는 svnwt.chatSessionType을 따릅니다.",
+            "백그라운드 에이전트에게 보냄. 진행 상황과 답변은 리뷰 화면에 나옵니다."
           ],
           "default": "chat",
-          "description": "\"이 부분 질문/수정 지시\" 요청을 보낼 곳. 선택한 코드, 파일·줄 위치, 그 부분의 작업 diff 가 함께 들어갑니다."
+          "description": "\"이 부분 질문/수정 지시\"와 \"리뷰 지적 반영 요청\"을 보낼 곳."
         },
         "svnwt.chatSessionType": {
           "type": "string",
@@ -1069,29 +1157,29 @@
             "local"
           ],
           "enumDescriptions": [
-            "VS Code 의 새 채팅 기본값을 따름: Copilot 세션이 있고 chat.defaultToCopilotHarness 가 켜져 있으면 Copilot, 아니면 Local",
+            "VS Code의 새 채팅 기본값을 따름 (Copilot 세션이 있고 chat.defaultToCopilotHarness가 켜져 있으면 Copilot, 아니면 Local)",
             "Copilot 세션 (VS Code 1.140 이상, 없으면 Local)",
             "Local 세션"
           ],
           "default": "auto",
-          "description": "svnwt 가 Copilot Chat 에 요청을 보낼 때(Copilot으로 진행, 이 부분 질문/수정 지시, Copilot에게 리뷰·충돌 해결 요청 등) 새로 여는 채팅 세션의 종류. 상태 표시줄의 svnwt: Copilot / svnwt: Local 을 누르면 바뀝니다. Agents 창에서는 이 설정과 관계없이 그 창의 새 세션으로 엽니다 (보고 있던 세션의 폴더·세션 종류)."
+          "description": "svnwt가 Copilot Chat에 요청을 보낼 때 여는 채팅 세션의 종류. 상태 표시줄의 \"svnwt: Copilot\" / \"svnwt: Local\"을 눌러도 바뀝니다. Agents 창에서는 이 설정과 관계없이 그 창의 세션으로 보냅니다."
         },
         "svnwt.memoryWarnMB": {
           "type": "number",
           "default": 3000,
           "minimum": 0,
-          "description": "VS Code 창(renderer 프로세스) 메모리가 이 값(MB)을 넘으면 창을 다시 로드하라고 알립니다. 창 하나가 약 4GB 가 되면 VS Code 가 강제로 종료합니다 (window terminated unexpectedly, code -536870904). 2분마다 확인하고 기록은 svnwt 홈의 memory.log. 0 이면 알리지 않음 (기록은 계속). Windows 만."
+          "description": "VS Code 창의 메모리가 이 값(MB)을 넘으면 창을 다시 로드하라고 알립니다. 창 하나가 약 4GB가 되면 VS Code가 강제로 종료합니다 (code -536870904). 0이면 알리지 않습니다. Windows 전용."
         },
         "svnwt.svnWatch": {
           "type": "boolean",
           "default": true,
-          "description": "SVN working copy 를 백그라운드에서 확인합니다 (1분마다, VS Code 창으로 돌아올 때 svn info 한 번). TortoiseSVN 으로 update 하면 SVN 기준을 다시 읽고, 진행 중인 작업을 새 기준으로 rebase 할지 묻습니다. 직접 커밋한 changelist 작업은 커밋 완료로 표시합니다."
+          "description": "working copy를 백그라운드에서 확인합니다. svn update를 하면 진행 중인 작업을 새 기준으로 rebase할지 묻고, SVN에 커밋한 작업은 커밋 완료로 표시합니다."
         },
         "svnwt.svnServerCheckMinutes": {
           "type": "number",
           "default": 10,
           "minimum": 0,
-          "description": "SVN 서버에 scope 폴더의 새 커밋이 있는지 확인하는 간격(분). 남이 커밋한 것이 있으면 svn update 할지 묻습니다. 0 이면 확인하지 않습니다 (svnwt.svnWatch 가 켜져 있을 때)."
+          "description": "SVN 서버에 새 커밋이 있는지 확인하는 간격(분). 새 커밋이 있으면 svn update할지 묻습니다. 0이면 확인하지 않습니다. svnwt.svnWatch가 켜져 있어야 합니다."
         },
         "svnwt.diffPlacement": {
           "type": "string",
@@ -1101,12 +1189,12 @@
             "beside"
           ],
           "enumDescriptions": [
-            "리뷰 화면 위(같은 탭 그룹)에 전체 폭으로 엽니다 (양쪽 비교). 제목줄의 이전/다음 파일, 리뷰 화면 버튼으로 이동",
-            "diff 전용 새 창에 엽니다. 다음 파일도 그 창에서 바뀝니다",
-            "리뷰 화면 옆 칸에 엽니다 (좁으면 VS Code 가 한 줄 diff 로 바꿈)"
+            "리뷰 화면과 같은 탭 그룹에 전체 폭으로 엽니다",
+            "새 창에 엽니다. 다음 파일도 그 창에 엽니다",
+            "리뷰 화면 옆 칸에 엽니다 (좁으면 VS Code가 한 줄 diff로 바꿈)"
           ],
           "default": "review",
-          "description": "변경 파일을 눌렀을 때 diff 를 여는 위치. diff 제목줄 … 메뉴의 \"새 창으로 분리\" / \"리뷰 화면 탭으로\" 를 누르면 그 방식이 여기에 저장되어 다음에도 같은 방식으로 열립니다."
+          "description": "변경 파일을 눌렀을 때 diff를 여는 위치. diff 제목줄 … 메뉴의 \"diff를 새 창으로 분리\" / \"diff를 리뷰 화면 탭으로\"를 눌러도 바뀝니다."
         },
         "svnwt.localApply.agentRequests": {
           "type": "string",
@@ -1117,11 +1205,11 @@
           ],
           "default": "ask",
           "enumDescriptions": [
-            "에이전트가 로컬 반영(테스트)을 요청하면 반영할지 묻습니다 (예 / 아니요 / 항상)",
+            "반영할지 묻습니다",
             "묻지 않고 반영합니다",
-            "반영하지 않고 거절합니다"
+            "거절합니다"
           ],
-          "description": "에이전트(svnwt_test_request)가 작업을 SVN working copy 에 반영해 테스트하려고 할 때. 반영하는 동안 다른 로컬 변경은 빼 두었다가 테스트가 끝나면 되돌립니다."
+          "description": "에이전트가 테스트하려고 작업을 로컬에 반영하겠다고 요청할 때. 반영하는 동안 다른 로컬 변경은 빼 두었다가 테스트가 끝나면 되돌립니다."
         }
       }
     },
@@ -1130,7 +1218,7 @@
         "id": "svnwt.agent",
         "name": "svnwt",
         "fullName": "SVN Worktree",
-        "description": "작업별 worktree 에서 일하는 에이전트 (한 대화 = 한 작업)",
+        "description": "작업별 worktree에서 일하는 에이전트. 대화 하나가 작업 하나입니다.",
         "isSticky": true,
         "commands": [
           {

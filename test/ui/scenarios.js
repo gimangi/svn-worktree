@@ -480,7 +480,7 @@ async function scenarios(d, ctx) {
     assert(outside.every((p) => { try { return require('fs').statSync(require('path').join(ctx.wc, p)).isDirectory(); } catch (_) { return false; } }), outside.join(', '));
     return { note: `${lines[idx].trim()}: ${inCl.join(', ')}${outside.length ? ` / 묶음 밖(폴더): ${outside.join(', ')}` : ''}` };
   });
-  await step({ scenario: S4, action: '"커밋 취소 (되돌리기)"', expect: 'changelist 원상복구, 상태 표시줄 사라짐' }, async () => {
+  await step({ scenario: S4, action: '"커밋 준비 취소"', expect: 'changelist 원상복구, 상태 표시줄 사라짐' }, async () => {
     await d.webview(`(doc) => { doc.querySelector('.next button[data-cmd="cancelCommit"]').click(); return true; }`, 8000, P.docs);
     await d.waitFor(`![...document.querySelectorAll('.statusbar-item')].some((e) => /커밋 준비됨/.test(e.textContent))`, 15000, 'status bar cleared');
     let st = svnSt();
@@ -565,7 +565,7 @@ async function scenarios(d, ctx) {
     assert(/echo clean/.test(build) && /echo done/.test(build), build);
     return { note: `svn status: ${changed.join(' ')} / 알림: ${(await d.notifications()).join(' | ').slice(0, 200)}` };
   });
-  await step({ scenario: S6, action: '"커밋 취소 (되돌리기)"', expect: '빼 두었던 changelist 3개와 직접 고친 내용이 그대로 돌아옴' }, async () => {
+  await step({ scenario: S6, action: '"커밋 준비 취소"', expect: '빼 두었던 changelist 3개와 직접 고친 내용이 그대로 돌아옴' }, async () => {
     await d.webview(`(doc) => { doc.querySelector('.next button[data-cmd="cancelCommit"]').click(); return true; }`, 15000, String(agentTask.no) + '-');
     await d.waitFor(`![...document.querySelectorAll('.statusbar-item')].some((e) => /커밋 준비됨/.test(e.textContent))`, 30000, 'status bar cleared');
     let st = svnSt();
@@ -611,7 +611,7 @@ async function scenarios(d, ctx) {
     assert(/README/.test(note), note);
     return { note };
   });
-  await step({ scenario: S7, action: '"버리기" 확인', expect: 'README 의 작업 변경이 SVN working copy 에서 빠지고 changelist 가 비고, 상태 상자는 "worktree 정리"' }, async () => {
+  await step({ scenario: S7, action: '"버리기" 확인', expect: 'README 의 작업 변경이 SVN working copy 에서 빠지고 changelist 가 비고, 상태 상자는 "보관"' }, async () => {
     await d.click('.monaco-dialog-box .dialog-buttons .monaco-button', '버리기');
     let st = svnSt();
     for (let i = 0; i < 40 && /svnwt-.*docs-usage/.test(st); i++) { await sleep(300); st = svnSt(); }
@@ -619,7 +619,7 @@ async function scenarios(d, ctx) {
     const readme = require('fs').readFileSync(path.join(ctx.wc, 'trunk', 'app', 'README.md'), 'utf8');
     assert(!/docs\/guide\.md/.test(readme), readme);
     let b = [];
-    const PRIMARY = '보관 (worktree 정리)';
+    const PRIMARY = '보관';
     for (let i = 0; i < 30 && b[0] !== PRIMARY; i++) {
       await sleep(300);
       b = await d.webview(`(doc) => [...doc.querySelectorAll('.next .actions button')].map((x) => x.textContent)`, 8000, P.docs);
@@ -627,14 +627,14 @@ async function scenarios(d, ctx) {
     assert(b[0] === PRIMARY, b.join(', '));
     return { note: `changelist 비움, 알림: ${(await d.notifications()).join(' | ').slice(0, 160)}` };
   });
-  await step({ scenario: S7, action: '커밋 완료된 작업(#1) 리뷰 화면', expect: '"보관 (worktree 정리)" 주 버튼과 "변경 사항 보기"만, 드문 것("SVN 남은 변경 정리…", "커밋 완료 취소")은 링크' }, async () => {
+  await step({ scenario: S7, action: '커밋 완료된 작업(#1) 리뷰 화면', expect: '"보관" 주 버튼과 "변경 사항 보기"만, 드문 것("SVN 남은 변경 정리…", "커밋 완료 취소")은 링크' }, async () => {
     await d.click('.monaco-list-row', 'main에서 mul');
     const r = await d.webview(`(doc) => ({ title: doc.querySelector('.next-title').textContent, buttons: [...doc.querySelectorAll('.next .actions button')].map((b) => b.textContent) })`, 8000, P.sample);
     const links = await d.webview(`(doc) => [...doc.querySelectorAll('.next .sub a')].map((a) => a.textContent)`, 8000, P.sample);
-    assert(r.title === '커밋 완료' && r.buttons[0] === '보관 (worktree 정리)' && r.buttons.length <= 2 && links.includes('SVN 남은 변경 정리…'), JSON.stringify({ r, links }));
+    assert(r.title === '커밋 완료' && r.buttons[0] === '보관' && r.buttons.length <= 2 && links.includes('SVN 남은 변경 정리…'), JSON.stringify({ r, links }));
     return { note: `${r.title} · ${r.buttons.join(', ')} · 링크: ${links.join(', ')}` };
   });
-  await step({ scenario: S7, action: '"보관 (worktree 정리)" 클릭', expect: '확인 창: 커밋 기록·리뷰·대화는 "보관된 작업"에 남음' }, async () => {
+  await step({ scenario: S7, action: '"보관" 클릭', expect: '확인 창: 커밋 기록·리뷰·대화는 "보관된 작업"에 남음' }, async () => {
     await d.webview(`(doc) => { doc.querySelector('.next button[data-cmd="remove"]').click(); return true; }`, 8000, P.sample);
     await d.waitFor(`!!document.querySelector('.monaco-dialog-box')`, 10000, 'dialog');
     const note = `${await dialog()} [버튼: ${(await dialogButtons()).join(', ')}]`;
@@ -696,8 +696,8 @@ async function scenarios(d, ctx) {
     return ctx.svc.getSession(t.id).entries.map((e) => (e.role === 'tool' ? `${e.ok === undefined ? '…' : e.ok ? '✓' : '✗'} ${e.label}` : String(e.text || '')).replace(/\s+/g, ' ').trim()).join(' | ');
   };
   let agentTaskNo = null;
-  await step({ scenario: S8, action: '트리 제목줄 "새 작업 (에이전트에게 맡기기)" → 할 일 입력', expect: '작업 생성, 리뷰 화면이 열리고 트리에 "에이전트 실행 중"' }, async () => {
-    await d.command('SVN Worktree: 새 작업 (에이전트에게 맡기기)');
+  await step({ scenario: S8, action: '트리 제목줄 "에이전트에게 새 작업 맡기기" → 할 일 입력', expect: '작업 생성, 리뷰 화면이 열리고 트리에 "에이전트 실행 중"' }, async () => {
+    await d.command('SVN Worktree: 에이전트에게 새 작업 맡기기');
     await sleep(800);
     await d.type('README 에 에이전트 설명을 한 줄 추가해줘');
     await d.key('Enter');
@@ -707,11 +707,11 @@ async function scenarios(d, ctx) {
     return { note: row.replace(/, has actions/, '') };
   });
   await step({ scenario: S8, action: '에이전트가 run_command 를 요청', expect: '창을 막지 않는 알림 (실행 / 이 작업에서 항상 허용 / 거부), 트리에 "명령 승인 대기"' }, async () => {
-    await d.waitFor(`[...document.querySelectorAll('.notifications-toasts .notification-list-item-message')].some((e) => /명령을 실행하려고/.test(e.textContent))`, 30000, 'approval notification');
-    const msg = (await d.notifications()).find((m) => /명령을 실행하려고/.test(m)) || '';
+    await d.waitFor(`[...document.querySelectorAll('.notifications-toasts .notification-list-item-message')].some((e) => /에이전트가 실행하려는 명령/.test(e.textContent))`, 30000, 'approval notification');
+    const msg = (await d.notifications()).find((m) => /에이전트가 실행하려는 명령/.test(m)) || '';
     assert(/build-ok/.test(msg), msg);
     assert(!(await d.eval(`!!document.querySelector('.monaco-dialog-box')`)), 'a modal dialog blocks the window');
-    const buttons = await d.eval(`[...document.querySelectorAll('.notifications-toasts .notification-list-item')].filter((e) => /명령을 실행하려고/.test(e.textContent)).flatMap((e) => [...e.querySelectorAll('.monaco-button')].map((b) => b.textContent.trim()))`);
+    const buttons = await d.eval(`[...document.querySelectorAll('.notifications-toasts .notification-list-item')].filter((e) => /에이전트가 실행하려는 명령/.test(e.textContent)).flatMap((e) => [...e.querySelectorAll('.monaco-button')].map((b) => b.textContent.trim()))`);
     assert(['실행', '이 작업에서 항상 허용', '거부'].every((b) => buttons.includes(b)), buttons.join(', '));
     await d.waitFor(`[...document.querySelectorAll('.monaco-list-row')].some((r) => /명령 승인 대기/.test(r.getAttribute('aria-label') || ''))`, 10000, 'waiting row');
     return { note: `${msg.slice(0, 160)} [버튼: ${buttons.join(', ')}]` };
@@ -938,15 +938,15 @@ async function scenarios(d, ctx) {
     assert(fsx.existsSync(path.join(scope0.svnPath, 'NOTES.txt')), 'svn update did not run: ' + JSON.stringify({ msg, toasts: await d.notifications(), marker: ctx.svc.pendingCommits().map((m) => m.task), svn: scope0.svnPath }));
     return { note: msg };
   });
-  await step({ scenario: S12, action: '이어서 뜨는 알림 "새 기준으로 rebase 할까요?" → rebase', expect: '진행 중인 작업이 새 SVN 기준으로 옮겨짐 (worktree 에 NOTES.txt), 충돌 없으면 조용히 끝남' }, async () => {
-    const msg = await toastButton('/rebase 할까요/', 'rebase');
+  await step({ scenario: S12, action: '이어서 뜨는 알림 "새 기준으로 rebase할까요?" → rebase', expect: '진행 중인 작업이 새 SVN 기준으로 옮겨짐 (worktree 에 NOTES.txt), 충돌 없으면 조용히 끝남' }, async () => {
+    const msg = await toastButton('/rebase할까요/', 'rebase');
     // a clean task is rebased; one that changed the same lines as newer SVN commits is left as it was and reported
     let left = [];
     let conflictMsg = '';
     for (let i = 0; i < 60; i++) {
       await sleep(500);
       left = (await ctx.svc.tasksBehind(scope0.id)).filter((t) => !t.blocked);
-      conflictMsg = (await d.notifications()).find((x) => /rebase 하지 않았습니다/.test(x)) || '';
+      conflictMsg = (await d.notifications()).find((x) => /rebase하지 않았습니다/.test(x)) || '';
       if (!left.some((t) => t.id === ctx.fresh.id) && (!left.length || conflictMsg)) break;
     }
     assert(!left.some((t) => t.id === ctx.fresh.id) && fsx.existsSync(path.join(ctx.fresh.workPath, 'NOTES.txt')), 'clean task not rebased: ' + JSON.stringify(left));

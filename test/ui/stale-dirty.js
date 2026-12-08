@@ -220,11 +220,11 @@ async function main() {
     fs.appendFileSync(ctx.abs, '\r\n// written by another program\r\n');
     await sleep(500);
     store.touchEvents({ test: 'stale' });
-    await d.waitFor(`[...document.querySelectorAll('.notifications-toasts .notification-list-item-message')].some((e) => e.textContent.includes('저장하지 않은 편집이 있는 동안'))`, 10000, 'stale warning').catch(() => {});
+    await d.waitFor(`[...document.querySelectorAll('.notifications-toasts .notification-list-item-message')].some((e) => e.textContent.includes('저장하지 않은 편집이 있는데'))`, 10000, 'stale warning').catch(() => {});
     await snap('4-warned');
     t = await toasts();
     console.log('toasts:', JSON.stringify(t), JSON.stringify(await toastButtons()));
-    check('stale editor: warned', t.some((x) => /저장하지 않은 편집이 있는 동안/.test(x)), t.join(' | '));
+    check('stale editor: warned', t.some((x) => /저장하지 않은 편집이 있는데/.test(x)), t.join(' | '));
     await sleep(1500); // toasts slide in: click once they stand still
     const clicked = await d.click('.notifications-toasts .monaco-button', '편집 버리고 다시 읽기').then(() => true, () => false);
     await sleep(1500);
@@ -265,7 +265,7 @@ async function main() {
     check('working copy: svn update (MCP) refused', !up.ok && /저장하지 않은 편집/.test(up.out + up.err) && fs.readFileSync(ctx.wcFile, 'utf8') === wcBefore, (up.out + up.err).replace(/\s+/g, ' ').slice(0, 140));
     await d.key('F1');
     await d.waitFor(`!!document.querySelector('.quick-input-widget:not([style*="display: none"]) input')`, 5000, 'command palette');
-    await d.type('SVN Worktree: 로컬에 반영 (빌드까지)');
+    await d.type('SVN Worktree: 로컬에 반영');
     await sleep(800);
     await d.key('Enter');
     await sleep(1200);

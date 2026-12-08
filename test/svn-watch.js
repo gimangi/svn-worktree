@@ -81,14 +81,14 @@ async function main() {
     const { w, asked, state, calls } = setup();
     state.server = [commit(5)];
     await w.tick({ local: true, server: true });
-    assert.strictEqual(open(asked, /svn update 할까요/).length, 1, 'asked once');
+    assert.strictEqual(open(asked, /svn update할까요/).length, 1, 'asked once');
     assert.deepStrictEqual(asked[0].buttons, ['svn update', '나중에']);
     const n = calls.wcRevision;
     await w.tick({ local: true, server: false });
     await w.tick({ local: true, server: true });
     assert.strictEqual(calls.wcRevision, n + 2, 'the working copy is still checked while the question is open');
     assert.strictEqual(calls.serverCommits, 2, 'the server is still checked');
-    assert.strictEqual(open(asked, /svn update 할까요/).length, 1, 'the same revision is not asked about twice');
+    assert.strictEqual(open(asked, /svn update할까요/).length, 1, 'the same revision is not asked about twice');
     ok('an unanswered "svn update 할까요?" does not stop the checks, and is not asked again for the same revision');
 
     // the user ran svn update in TortoiseSVN meanwhile: the base follows although the question is still open
@@ -104,14 +104,14 @@ async function main() {
     state.server = [commit(5)];
     await w.tick({ local: true, server: true });
     await w.checkNow();
-    assert.strictEqual(open(asked, /svn update 할까요/).length, 2, 'asked again by the command');
+    assert.strictEqual(open(asked, /svn update할까요/).length, 2, 'asked again by the command');
     state.server = [];
     await w.checkNow();
     assert(status.some((s) => /새 커밋 없음/.test(s)), 'says when there is nothing: ' + status.join(' | '));
     state.marker = { task: '5-a' };
     status.length = 0;
     await w.checkNow();
-    assert(status.some((s) => /확인하지 않았습니다/.test(s)), 'says when a scope was skipped: ' + status.join(' | '));
+    assert(status.some((s) => /SVN 확인 건너뜀/.test(s)), 'says when a scope was skipped: ' + status.join(' | '));
     ok('"SVN 지금 확인": asks again with a question still open, says "새 커밋 없음", says when a scope is skipped');
   }
 
@@ -122,19 +122,19 @@ async function main() {
     await w.tick({ local: true, server: true });
     state.server = [commit(5), commit(6)];
     await w.tick({ local: true, server: true });
-    assert.strictEqual(open(asked, /svn update 할까요/).length, 2, 'new revision: asked again');
+    assert.strictEqual(open(asked, /svn update할까요/).length, 2, 'new revision: asked again');
     state.behind = [{ id: '5-a', no: 5, title: 'a', behind: 1, blocked: null }];
     asked[0].answer('svn update'); // the older question, answered late
     await settle();
     assert.deepStrictEqual(calls.refreshScope, [{ svnUpdate: true }]);
-    const rb = open(asked, /rebase 할까요/);
+    const rb = open(asked, /rebase할까요/);
     assert.strictEqual(rb.length, 1, 'rebase question after the update');
     assert(/r2 → r6/.test(rb[0].message), rb[0].message);
     // the checks go on while the rebase question is open, and it is not asked twice for the same base
     const n = calls.wcRevision;
     await w.tick({ local: true, server: true });
     assert.strictEqual(calls.wcRevision, n + 1);
-    assert.strictEqual(open(asked, /rebase 할까요/).length, 1);
+    assert.strictEqual(open(asked, /rebase할까요/).length, 1);
     rb[0].answer('rebase');
     await settle();
     assert.deepStrictEqual(calls.syncTask, ['5-a']);
@@ -147,13 +147,13 @@ async function main() {
     state.wcRev = 4;
     state.behind = [{ id: '5-a', no: 5, title: 'a', behind: 1, blocked: null }];
     await w.tick({ local: true, server: false });
-    const rb = open(asked, /rebase 할까요/);
+    const rb = open(asked, /rebase할까요/);
     assert.strictEqual(rb.length, 1);
     state.behind = []; // rebased by hand / committed meanwhile
     rb[0].answer('rebase');
     await settle();
     assert.deepStrictEqual(calls.syncTask, []);
-    assert(status.some((s) => /rebase 할 작업이 없습니다/.test(s)), status.join(' | '));
+    assert(status.some((s) => /rebase할 작업이 없습니다/.test(s)), status.join(' | '));
     ok('"rebase" answered after the tasks caught up: nothing is rebased, one status line');
   }
 
@@ -165,7 +165,7 @@ async function main() {
     const p = w.offerRebase(scope, 1, { always: true }).then((r) => { done = r; });
     await settle();
     assert.strictEqual(done, false);
-    open(asked, /rebase 할까요/)[0].answer('rebase');
+    open(asked, /rebase할까요/)[0].answer('rebase');
     await p;
     assert.strictEqual(done, true);
     assert.deepStrictEqual(calls.syncTask, ['5-a']);
@@ -179,9 +179,9 @@ async function main() {
     state.conflict = ['app/a.cpp'];
     const p = w.offerRebase(scope, 1, { always: true });
     await settle();
-    open(asked, /rebase 할까요/)[0].answer('rebase');
+    open(asked, /rebase할까요/)[0].answer('rebase');
     await p; // does not wait for the conflict question
-    const cq = open(asked, /rebase 하지 않았습니다/);
+    const cq = open(asked, /rebase하지 않았습니다/);
     assert.strictEqual(cq.length, 1, 'conflict reported');
     assert.deepStrictEqual(calls.syncTask, ['5-a', '5-a:abort']);
     const n = calls.wcRevision;
@@ -201,7 +201,7 @@ async function main() {
     state.behind = [{ id: '5-a', no: 5, title: 'a', behind: 1, blocked: null }];
     const p = w.offerRebase(scope, 1, { always: true });
     await settle();
-    open(asked, /rebase 할까요/)[0].answer('나중에');
+    open(asked, /rebase할까요/)[0].answer('나중에');
     assert.strictEqual(await p, false);
     assert.deepStrictEqual(calls.syncTask, []);
     assert.strictEqual(commands.length, 0);

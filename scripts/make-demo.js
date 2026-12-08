@@ -31,7 +31,7 @@ const GUIDE = `# SVN Worktree 데모
 
 - SVN 저장소: \`repo\` (file://)
 - SVN working copy: \`wc\`  ← VS Code에서 이 폴더를 엽니다
-- svnwt 데이터(git 저장소, worktree): \`wc.svnwt\`
+- svnwt 데이터(git 저장소, worktree): \`%LOCALAPPDATA%\\svnwt\\scopes\\demo\` (설정 svnwt.storageFolder 로 바꿀 수 있음)
 
 미리 준비된 것
 - scope \`demo\` = \`wc\\trunk\`
@@ -63,7 +63,10 @@ async function main() {
   const svc = new Service();
   // drop previous demo registration + folder
   for (const s of svc.listScopes().filter((x) => x.svnPath.toLowerCase().startsWith(target.toLowerCase() + path.sep))) {
-    await svc.removeScope(s.id, { force: true });
+    const r = await svc.removeScope(s.id, { force: true });
+    // the demo starts from nothing each time: its repository and archived tasks go too (the worktrees are gone by now)
+    spawnSync('powershell.exe', ['-NoProfile', '-Command', 'Remove-Item -LiteralPath $env:T -Recurse -Force -ErrorAction SilentlyContinue'],
+      { env: { ...process.env, T: r.home }, stdio: 'inherit', cwd: require('os').tmpdir() });
   }
   if (fs.existsSync(target)) {
     // Remove contents (git objects / .svn files are read-only => PowerShell -Force). A folder kept open by
