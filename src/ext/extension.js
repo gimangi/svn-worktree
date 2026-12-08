@@ -20,6 +20,7 @@ const unsaved = require('./unsaved');
 const { createNotify, createTaskStates } = require('./notify');
 const { shortStep, shortCommand } = require('./steps');
 const agentsWindow = require('./agentsWindow');
+const windowRelay = require('./windowRelay');
 const proposedApi = require('./proposedApi');
 const { createSelfUpdate } = require('./selfUpdate');
 const { createHousekeeping } = require('./housekeeping');
@@ -886,13 +887,12 @@ async function askAboutSelection() {
   const code = sel.isEmpty ? ed.document.lineAt(sel.start.line).text : ed.document.getText(sel);
   const svnSide = ed.document.uri.scheme === SCHEME && !GitFs.parse(ed.document.uri).work;
   const side = svnSide ? ' (SVN 기준 쪽)' : '';
-  const text = await vscode.window.showInputBox({
+  const asked = await askRequestText(task, {
     title: `#${task.no} ${rel}:${from}${to !== from ? `-${to}` : ''}${side}: 질문하거나 고칠 내용`,
-    prompt: `${(await taskRequestTarget(task)).label}에 보냅니다 (svnwt.reviewAskTarget 설정)`,
     placeHolder: '예: 이 조건이 왜 필요해? / 여기 null 체크 추가하고 커밋해줘',
-    ignoreFocusOut: true,
   });
-  if (!text || !text.trim()) return;
+  if (!asked) return;
+  const { text } = asked;
   const hunks = svnSide ? '' : await hunksAround(task.id, rel, from, to);
   const lang = ed.document.languageId || '';
   const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}\n… (생략)` : s);
@@ -905,36 +905,101 @@ async function askAboutSelection() {
     '\`\`\`',
     ...(hunks ? ['', '이 부분의 작업 변경 (SVN 기준 대비):', '\`\`\`diff', clip(hunks, 8000), '\`\`\`'] : []),
     '',
-    `요청: ${text.trim()}`,
+    `요청: ${text}`,
     '(질문이면 코드를 고치지 말고 답만. 고치라는 요청이면 이 작업 worktree 에서 고치고 커밋)',
   ].join('\n');
-  await sendTaskRequest(task, prompt);
+  await sendTaskRequest(task, prompt, { here: asked.here });
 }
 
-/** Where a request about a task goes (setting svnwt.reviewAskTarget), as the input box says before it is sent. */
-async function taskRequestTarget(task) {
+/**
+ * Where a request about a task goes, as the input box says before it is sent: setting svnwt.reviewAskTarget, and in
+ * an editor window the Agents window's session of this task while that is where the user works (src/ext/windowRelay.js).
+ * `here`: what the user picked in the input box (true: this window's chat, false: the Agents window).
+ */
+async function taskRequestTarget(task, { here } = {}) {
   const target = vscode.workspace.getConfiguration('svnwt').get('reviewAskTarget') || 'chat';
   if (target === 'background') return { kind: 'background', label: '백그라운드 에이전트' };
   const session = await chatSessionTarget();
   if (session === 'agents') return { kind: 'copilot', label: inShownSession(task) ? '지금 보이는 세션' : 'Agents 창의 새 세션' };
+  const relay = here === true ? null : windowRelay.find(vscode, service, task);
+  if (relay && (here === false || relay.preferred)) return { kind: 'relay', label: 'Agents 창의 세션' };
   if (target === 'copilot' || session !== 'local') return { kind: 'copilot', label: session === 'copilot' ? 'Copilot 세션' : 'Copilot Chat' };
   return { kind: 'local', label: '채팅 @svnwt' };
 }
 
 /**
- * Send `prompt` about `task` to the agent of the user's choice: the background agent, a Copilot chat (MCP tools),
- * or @svnwt in a Local chat session (continues the task's own conversation).
+ * The text of a request about `task`, typed into an input box that names where it goes. With an Agents window that
+ * shows the task's session, a button of the box switches between that window and this window's chat.
+ * @returns {Promise<{text:string, here?:boolean}|null>} here: set when the user switched (see taskRequestTarget)
  */
-async function sendTaskRequest(task, prompt) {
-  const { kind } = await taskRequestTarget(task);
+async function askRequestText(task, { title, placeHolder, value = '' }) {
+  const first = await taskRequestTarget(task);
+  const relay = first.kind === 'background' ? null : windowRelay.find(vscode, service, task);
+  if (!relay) {
+    const text = await vscode.window.showInputBox({ title, prompt: `${first.label}에 보냅니다 (svnwt.reviewAskTarget 설정)`, placeHolder, value, ignoreFocusOut: true });
+    return text && text.trim() ? { text: text.trim() } : null;
+  }
+  const local = first.kind === 'relay' ? await taskRequestTarget(task, { here: true }) : first;
+  let here = first.kind !== 'relay';
+  let picked = false;
+  const box = vscode.window.createInputBox();
+  Object.assign(box, { title, placeholder: placeHolder, value, ignoreFocusOut: true });
+  const show = () => {
+    box.prompt = here ? `이 창의 ${local.label}에 보냅니다 (⇄: Agents 창의 세션)` : `Agents 창의 세션에 보냅니다 (⇄: 이 창의 ${local.label})`;
+    box.buttons = [{ iconPath: new vscode.ThemeIcon('arrow-swap'), tooltip: here ? 'Agents 창의 세션에 보내기' : `이 창의 ${local.label}에 보내기` }];
+  };
+  show();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; box.dispose(); resolve(v); };
+    box.onDidTriggerButton(() => { here = !here; picked = true; show(); });
+    box.onDidAccept(() => { const text = box.value.trim(); finish(text ? { text, here: picked ? here : undefined } : null); });
+    box.onDidHide(() => finish(null));
+    box.show();
+  });
+}
+
+/** A request about `task` for an agent that does not know the task yet (a Copilot session, the Agents window). */
+function taskRequestText(task, prompt) {
+  return `SVN Worktree 작업 #${task.no} "${task.title}" (worktree: ${task.workPath}) 에 대한 요청입니다. svnwt 규칙대로 이 worktree 에서만 작업하세요. ${RULES_FIRST}\n\n${prompt}`;
+}
+
+/**
+ * Editor window: the request into the Agents window's session of this task, when that is where the user works
+ * (`force`: whatever was used last). The Agents window then comes to the front.
+ * @returns {Promise<boolean>} false: no such window, or it did not take the request: send it in this window
+ */
+async function relayToAgentsWindow(task, query, { prefill = false, force = false } = {}) {
+  const found = windowRelay.find(vscode, service, task);
+  if (!found || !(force || found.preferred)) return false;
+  if (!(await windowRelay.send(vscode, found.win, { task, prompt: query, prefill }, { log }))) return false;
+  vscode.window.setStatusBarMessage(`#${task.no} 요청을 Agents 창의 세션에 보냈습니다.`, 5000);
+  return true;
+}
+
+/**
+ * Send `prompt` about `task` to the agent of the user's choice: the background agent, a Copilot chat (MCP tools),
+ * or @svnwt in a Local chat session (continues the task's own conversation). `here`: see taskRequestTarget.
+ */
+async function sendTaskRequest(task, prompt, { here } = {}) {
+  const { kind } = await taskRequestTarget(task, { here });
   if (kind === 'background') {
     await vscode.commands.executeCommand('svnwt.agent.instruct', task.id, prompt);
     vscode.commands.executeCommand('svnwt.openReview', task.id);
     return;
   }
+  if (kind === 'relay') {
+    if (await relayToAgentsWindow(task, taskRequestText(task, prompt), { force: true })) {
+      if (here === false) windowRelay.usedThere();
+      return;
+    }
+    await sendTaskRequest(task, prompt, { here: true }); // that window did not take it
+    return;
+  }
+  windowRelay.usedHere();
   // @svnwt (the extension's chat participant) answers only in Local sessions: a Copilot session gets the plain request
   if (kind === 'copilot') {
-    await openChat(`SVN Worktree 작업 #${task.no} "${task.title}" (worktree: ${task.workPath}) 에 대한 요청입니다. svnwt 규칙대로 이 worktree 에서만 작업하세요. ${RULES_FIRST}\n\n${prompt}`, { task });
+    await openChat(taskRequestText(task, prompt), { task, relay: false });
     return;
   }
   const query = `@svnwt /continue ${task.no} ${prompt}`;
@@ -1149,14 +1214,10 @@ function registerCommands(ctx) {
   // @svnwt chat or the background agent), and the input box names that place.
   reg('svnwt.delegateTask', async (arg) => {
     const t = await pickTask(arg);
-    const target = await taskRequestTarget(t);
     const goal = !t.agent ? String(t.description || t.title || '').trim() : '';
-    const text = await vscode.window.showInputBox({
-      title: `#${t.no} ${t.title}: 에이전트에게 맡기기`, prompt: `${target.label}에 보냅니다 (svnwt.reviewAskTarget 설정)`,
-      placeHolder: '할 일', value: goal, ignoreFocusOut: true,
-    });
-    if (!text || !text.trim()) return;
-    await sendTaskRequest(t, text.trim());
+    const asked = await askRequestText(t, { title: `#${t.no} ${t.title}: 에이전트에게 맡기기`, placeHolder: '할 일', value: goal });
+    if (!asked) return;
+    await sendTaskRequest(t, asked.text, { here: asked.here });
   });
   ctx.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(() => { updateInTaskContext(); updateDiffNavContext(); }));
   ctx.subscriptions.push(vscode.window.tabGroups.onDidChangeTabs(() => updateDiffNavContext()));
@@ -2145,11 +2206,16 @@ function chatTypeStatus(ctx) {
 
 /**
  * Start a new chat request in the session type the user works with; the clipboard when there is no chat.
- * `task`: the request is about this task. In the Agents window it then goes into the session on screen.
+ * `task`: the request is about this task. In the Agents window it then goes into the session on screen; in an editor
+ * window into the Agents window's session of the task while the user works there (`relay: false`: already decided).
  */
-async function openChat(query, { task } = {}) {
+async function openChat(query, { task, relay = true } = {}) {
   try {
     const target = await chatSessionTarget();
+    if (task && relay && target !== 'agents') {
+      if (await relayToAgentsWindow(task, query)) return;
+      windowRelay.usedHere();
+    }
     if (target === 'agents') {
       try {
         if (task && inShownSession(task) && await agentsWindow.toShownSession(vscode, query)) return;
@@ -2662,8 +2728,10 @@ async function activate(ctx) {
     reviewShowing: (id) => ReviewPanel.isShowing(id),
     // "채팅에서 이어가기" where @svnwt is not the way (the Agents window): the task named in the input box of the
     // session on screen (a new session when that one is about something else), left to finish
+    // An editor window: the same into the Agents window's session of the task, while the user works there
     continueInChat: (t) => {
-      const text = `SVN Worktree 작업 #${t.no} "${t.title}" (worktree: ${t.workPath}) 에 대한 요청입니다. svnwt 규칙대로 이 worktree 에서만 작업하세요. ${RULES_FIRST}\n\n`;
+      const text = taskRequestText(t, '');
+      if (!agentsWindow.isAgentsWindow(vscode)) return relayToAgentsWindow(t, text, { prefill: true });
       return (inShownSession(t) ? agentsWindow.toShownSession : agentsWindow.newSession)(vscode, text, { prefill: true });
     },
   }).then((a) => { agent = a; return a; }, (e) => { log(`agent: ${e && e.stack}`); return null; });
@@ -2672,6 +2740,15 @@ async function activate(ctx) {
   // Agents window: its workspace folders are those of the shown session, so they change with the session
   ctx.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => syncSessionTask()));
   syncSessionTask();
+  // Agents window: takes the requests an editor window sends to the session of a task (src/ext/windowRelay.js)
+  windowRelay.start(ctx, {
+    vscode, log,
+    deliver: (r) => {
+      const t = sessionTask();
+      if (!t || t.id !== r.taskId) return false; // another session by now
+      return agentsWindow.toShownSession(vscode, r.prompt, { prefill: !!r.prefill });
+    },
+  });
   resumeAfterRestart(ctx, agentReady).catch((e) => log(`이어서 진행: ${e.message}`));
 
   log(`활성화됨 (MCP: ${path.join(ctx.extensionPath, 'src', 'mcp', 'server.js')})`);

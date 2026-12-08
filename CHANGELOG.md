@@ -48,6 +48,11 @@
   - `Alt+Q` *질문/수정 지시*, *에이전트에게 맡기기*, 리뷰 반영 요청, rebase 충돌 해결 요청은 보이는 세션에 보내고, *채팅에서 이어가기* 는 보이는 세션의 입력란에 채움. 입력 상자에 어디로 보내는지 표시 (*지금 보이는 세션* / *Agents 창의 새 세션*)
   - 보이는 세션이 다른 작업의 것(그 작업의 worktree, 또는 열린 작업이 그것 하나인 scope)이거나 scope 와 무관한 폴더의 것이면 이전처럼 새 세션을 엶. 새 작업 요청과 *Copilot 리뷰 요청* 은 항상 새 세션
   - 편집기 창의 동작(Copilot / Local 새 세션)은 그대로
+- **편집기 창에서 보낸 요청을 Agents 창의 그 작업 세션으로**: Agents 창에서 에이전트와 작업하다가 편집기 창의 diff 에서 `Alt+Q` 를 누르면 편집기 창에 새 채팅이 열려, 하던 대화와 끊겼음
+  - Agents 창이 그 작업의 세션(작업 worktree, 또는 열린 작업이 그것 하나인 scope 폴더)을 보여 주고 있고, 편집기 창의 채팅에 마지막으로 요청을 보낸 뒤에 Agents 창을 썼으면 요청이 그 세션으로 가고 Agents 창이 앞으로 나옴. `Alt+Q` *질문/수정 지시*, *에이전트에게 맡기기*, 리뷰 반영·충돌 해결 요청, *채팅에서 이어가기* 에 적용
+  - 입력 상자에 *Agents 창의 세션에 보냅니다* 라고 표시하고, 오른쪽 위 ⇄ 버튼으로 이 창의 채팅과 바꿈. 고른 쪽은 다른 쪽을 다시 쓸 때까지 유지됨
+  - Agents 창이 몇 초 안에 받지 않으면(닫힘, 그새 다른 세션) 이전처럼 편집기 창의 채팅으로 보냄. Agents 창이 없거나 다른 작업의 세션을 보이고 있으면 동작은 이전과 같음
+  - 창마다 확장 호스트가 달라 svnwt 홈의 `windows` 폴더에 파일로 주고받음 (`src/core/windows.js`, `src/ext/windowRelay.js`). `svnwt.reviewAskTarget` 이 `background` 면 지금처럼 백그라운드 에이전트로 보냄
 
 - **scope 데이터(git 저장소, worktree)를 `%LOCALAPPDATA%\svnwt\scopes\<scope>` 에 둠**: working copy 옆 `<working copy>.svnwt` 에 두었는데, scope 의 working copy 가 다른 working copy 안에 있으면(svn:externals 폴더, working copy 안에 따로 체크아웃한 폴더) 그 자리가 바깥 working copy 안이라 `svn status` 와 TortoiseSVN 커밋 창에 미버전 항목으로 나왔음
   - 새 scope 는 저장 폴더 아래에 만듦. worktree 는 scope 폴더 전체를 작업마다 체크아웃하므로, C: 용량이 부족하거나 빌드가 경로 길이(260자) 제한에 걸리면 새 설정 `svnwt.storageFolder` 로 다른 폴더(예: `D:\svnwt`)를 지정. working copy 안의 폴더는 거부
