@@ -1,0 +1,193 @@
+'use strict';
+require('./hide-windows');
+/**
+ * 확인 / 보류 marks of a task's changed files (src/core/viewed.js, Git.rawStatus) against a real SVN + git setup.
+ *   set ELECTRON_RUN_AS_NODE=1 & "<Code.exe>" test\viewed.js
+ */
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const assert = require('assert');
+const { execFileSync } = require('child_process');
+
+const ROOT = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'svnwt-viewed-'));
+process.env.SVNWT_HOME = path.join(ROOT, 'home');
+const viewed = require('../src/core/viewed');
+const { Service } = require('../src/core/service');
+const env = require('../src/core/env');
+
+let step = 0;
+function ok(msg) { console.log(`  ok ${++step} - ${msg}`); }
+const W = (p, s) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
+const R = (p) => fs.readFileSync(p, 'utf8');
+
+async function main() {
+  const t = await env.detect(true);
+  assert(t.git && t.svn, 'git/svn required');
+  const SVN = t.svn.path;
+  const svn = (...args) => execFileSync(SVN, ['--non-interactive', ...args], { encoding: 'utf8', windowsHide: true });
+  const repo = path.join(ROOT, 'repo');
+  execFileSync(path.join(path.dirname(SVN), 'svnadmin.exe'), ['create', repo]);
+  const url = 'file:///' + repo.replace(/\\/g, '/');
+  const wc = path.join(ROOT, 'wc');
+  svn('checkout', url, wc);
+  const app = path.join(wc, 'app');
+  W(path.join(app, 'a.cs'), 'class A {\r\n}\r\n');
+  W(path.join(app, 'old.txt'), 'old name\r\n');
+  W(path.join(app, 'other.js'), 'var x = 1;\r\n');
+  svn('add', app);
+  svn('commit', '-m', 'initial', wc);
+  svn('update', wc);
+  const s = new Service();
+  const scope = (await s.initScope(app)).scope;
+  const T = await s.createTask(scope.id, { title: 'marks' });
+  W(path.join(T.workPath, 'a.cs'), 'class A {\r\n  int n;\r\n}\r\n');
+  W(path.join(T.workPath, 'b.js'), 'function b() {}\r\n');
+  fs.renameSync(path.join(T.workPath, 'old.txt'), path.join(T.workPath, 'new.txt'));
+  await s.commitTask(T.id, 'first');
+
+  // ---------------------------------------------------------------- blobs of both sides
+  let info = await s.taskInfo(T.id, { checkSvn: false });
+  const by = (p) => info.files.find((f) => f.path === p);
+  assert.deepStrictEqual(info.files.map((f) => f.path).sort(), ['a.cs', 'b.js', 'new.txt'], JSON.stringify(info.files));
+  for (const f of info.files) assert(/^[0-9a-f]{40}:[0-9a-f]{40}$/.test(f.blobs), JSON.stringify(f));
+  assert(/^0{40}:/.test(by('b.js').blobs), 'added: no base blob');
+  assert.strictEqual(by('new.txt').status, 'R');
+  assert.strictEqual(by('new.txt').from, 'old.txt');
+  assert(by('a.cs').add === 1 && by('a.cs').status === 'M', 'numstat still merged in');
+  ok('rawStatus: changed files with both blob ids (added, renamed, modified); numstat unchanged');
+
+  // ---------------------------------------------------------------- no marks yet (also: a task of an older version)
+  let sum = viewed.summary(info.files, viewed.read(s, T.id));
+  assert.deepStrictEqual(sum.n, { total: 3, ok: 0, hold: 0, changed: 0, todo: 3, low: 0, left: 3 });
+  assert(!viewed.used(viewed.read(s, T.id)));
+  assert.strictEqual(sum.last, null);
+  ok('no file of marks: every file todo');
+
+  // ---------------------------------------------------------------- 확인 / 보류
+  viewed.mark(s, T.id, [by('a.cs'), by('b.js')], 'ok', info.tip);
+  viewed.mark(s, T.id, [by('new.txt')], 'hold', info.tip, '이름 바꾼 이유 확인');
+  assert(viewed.setLast(s, T.id, 'b.js') && !viewed.setLast(s, T.id, 'b.js'), 'setLast reports a change only once');
+  sum = viewed.summary(info.files, viewed.read(s, T.id));
+  assert.deepStrictEqual(sum.n, { total: 3, ok: 2, hold: 1, changed: 0, todo: 0, low: 0, left: 1 });
+  assert.strictEqual(sum.by['new.txt'].note, '이름 바꾼 이유 확인');
+  assert(viewed.used(viewed.read(s, T.id)));
+  assert.strictEqual(sum.last, 'b.js');
+  assert.strictEqual(viewed.nextOpen(info.files, sum, 0), -1, 'only a hold left: nothing open');
+  assert(fs.existsSync(path.join(scope.home, 'tasks', T.id + '.viewed.json')));
+  ok('mark ok / hold with a note, last looked at; a hold does not count as open');
+
+  // ---------------------------------------------------------------- counts for the task tree
+  assert(viewed.remember(s, T.id, sum.n) && !viewed.remember(s, T.id, sum.n), 'written once while the counts stay');
+  assert.deepStrictEqual(viewed.readOf(s.resolveScope(scope.id), T.id).sum, { ok: 2, hold: 1, changed: 0, total: 3 });
+  const { taskRow, scopeWcState } = require('../src/ext/taskRow');
+  const row = taskRow(s, s.resolveScope(scope.id), s.resolveTask(T.id).task, s.listTasks({ scope: scope.id }), scopeWcState(s, scope.id));
+  assert(row.description.includes('확인 2/3 · 보류 1'), row.description);
+  ok('counts kept for the task tree: ' + row.description);
+
+  // ---------------------------------------------------------------- a new commit changes one file
+  const tip1 = info.tip;
+  W(path.join(T.workPath, 'b.js'), 'function b() { return 2; }\r\n');
+  await s.commitTask(T.id, 'second');
+  info = await s.taskInfo(T.id, { checkSvn: false });
+  sum = viewed.summary(info.files, viewed.read(s, T.id));
+  assert.strictEqual(sum.by['b.js'].state, 'changed');
+  assert.strictEqual(sum.by['b.js'].since, tip1);
+  assert.strictEqual(sum.by['a.cs'].state, 'ok', 'untouched file stays ok');
+  assert.strictEqual(sum.by['new.txt'].state, 'hold');
+  assert.deepStrictEqual([sum.n.ok, sum.n.changed, sum.n.left], [1, 1, 2]);
+  const git = await s.git(s.resolveScope(scope.id));
+  assert.strictEqual(String(await git.blob(sum.by['b.js'].since, 'b.js')), 'function b() {}\r\n', 'the content as it was when marked');
+  const order = info.files.map((f) => f.path);
+  assert.strictEqual(order[viewed.nextOpen(info.files, sum, order.indexOf('a.cs'))], 'b.js');
+  ok('a commit to a marked file: 확인 후 바뀜 with the tip of the mark; others keep their marks; nextOpen finds it');
+
+  viewed.mark(s, T.id, [by('b.js')], 'ok', info.tip);
+  assert.strictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['b.js'].state, 'ok');
+  viewed.mark(s, T.id, [by('new.txt')], null);
+  sum = viewed.summary(info.files, viewed.read(s, T.id));
+  assert.strictEqual(sum.by['new.txt'].state, 'todo');
+  assert.strictEqual(order[viewed.nextOpen(info.files, sum, order.indexOf('new.txt'))], 'new.txt', 'wraps around to itself');
+  ok('marking again / dropping a mark');
+
+  // ---------------------------------------------------------------- rebase onto a new SVN base
+  W(path.join(app, 'other.js'), 'var x = 2;\r\n');
+  svn('commit', '-m', 'someone else', wc);
+  svn('update', wc);
+  assert((await s.syncTask(T.id)).ok);
+  info = await s.taskInfo(T.id, { checkSvn: false });
+  sum = viewed.summary(info.files, viewed.read(s, T.id));
+  assert(info.baseIsLatest);
+  assert(sum.by['a.cs'].state === 'ok' && sum.by['b.js'].state === 'ok', JSON.stringify(sum.by));
+  ok('rebase onto an SVN change of another file: marks stay');
+
+  W(path.join(app, 'a.cs'), 'class A { // svn side\r\n}\r\n');
+  svn('commit', '-m', 'someone edits a.cs', wc);
+  svn('update', wc);
+  const sy = await s.syncTask(T.id);
+  if (!sy.ok) { // conflict on a.cs: take both
+    W(path.join(T.workPath, 'a.cs'), 'class A { // svn side\r\n  int n;\r\n}\r\n');
+    assert((await s.syncTask(T.id, { cont: true })).ok);
+  }
+  info = await s.taskInfo(T.id, { checkSvn: false });
+  sum = viewed.summary(info.files, viewed.read(s, T.id));
+  assert.strictEqual(sum.by['a.cs'].state, 'changed', JSON.stringify(sum.by));
+  assert.strictEqual(sum.by['b.js'].state, 'ok');
+  assert(R(path.join(T.workPath, 'a.cs')).includes('svn side'));
+  ok('SVN changed a marked file underneath: 확인 후 바뀜');
+
+  // ---------------------------------------------------------------- change blocks
+  W(path.join(T.workPath, 'b.js'), 'function b() { return 2; }\r\n// one\r\nvar k = 1;\r\nvar k2 = 2;\r\nvar k3 = 3;\r\n// two\r\n');
+  await s.commitTask(T.id, 'blocks');
+  info = await s.taskInfo(T.id, { checkSvn: false });
+  const hunks = await s.changeLines(T.id, 'b.js');
+  assert(hunks.length >= 1 && hunks.every((h) => typeof h.newLen === 'number' && typeof h.oldLen === 'number'), JSON.stringify(hunks));
+  const fb = by('b.js');
+  assert.strictEqual(viewed.seeBlocks(s, T.id, fb, ['1,0,1,6'], 3), 1);
+  assert.strictEqual(viewed.seeBlocks(s, T.id, fb, ['1,0,1,6', 'x'], 3), 2, 'keys are kept once');
+  sum = viewed.summary(info.files, viewed.read(s, T.id));
+  assert.deepStrictEqual(sum.by['b.js'].blocks, { seen: 2, total: 3 });
+  assert.deepStrictEqual(viewed.seenBlocks(viewed.read(s, T.id), fb), ['1,0,1,6', 'x']);
+  assert.strictEqual(sum.by['b.js'].state, 'changed', 'blocks do not touch the mark');
+  viewed.mark(s, T.id, [fb], null);
+  assert.deepStrictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['b.js'].blocks, { seen: 2, total: 3 }, 'dropping the mark keeps the blocks seen');
+  assert.deepStrictEqual(viewed.summary(info.files.map((f) => (f.path === 'b.js' ? { ...f, blobs: 'other' } : f)), viewed.read(s, T.id)).by['b.js'].blocks, null, 'another blob: blocks start over');
+  ok(`change blocks: line counts per block (${hunks.length}), seen keys per blob, independent of the mark`);
+
+  // ---------------------------------------------------------------- files rarely read
+  W(path.join(T.workPath, 'Form1.Designer.cs'), 'partial class Form1 {}\r\n');
+  W(path.join(T.workPath, 'other.js'), 'var x  =  2;\r\n'); // only spacing against the SVN base (var x = 2;)
+  await s.commitTask(T.id, 'generated and spacing');
+  info = await s.taskInfo(T.id, { checkSvn: false });
+  assert(by('other.js') && by('other.js').ws === true, JSON.stringify(by('other.js')));
+  assert(!by('a.cs').ws && !by('b.js').ws);
+  sum = viewed.summary(info.files, viewed.read(s, T.id));
+  assert.strictEqual(sum.by['Form1.Designer.cs'].low, 'generated');
+  assert.strictEqual(sum.by['other.js'].low, 'whitespace');
+  assert.strictEqual(sum.n.low, 2);
+  const isLow = viewed.lowMatcher(['src/**', '*.txt']);
+  assert(isLow('src/a/b.cs') && isLow('src/x') && isLow('NOTE.TXT') && !isLow('a/note.txt') && !isLow('srcx/a'));
+  // next open file: the rarely read ones last
+  const files2 = info.files;
+  const names = files2.map((f) => f.path);
+  viewed.mark(s, T.id, files2.filter((f) => !['b.js', 'Form1.Designer.cs', 'other.js'].includes(f.path)), 'ok', info.tip);
+  sum = viewed.summary(files2, viewed.read(s, T.id));
+  assert.strictEqual(names[viewed.nextOpen(files2, sum, names.indexOf('Form1.Designer.cs'))], 'b.js', 'a normal file first');
+  viewed.mark(s, T.id, [by('b.js')], 'ok', info.tip);
+  sum = viewed.summary(files2, viewed.read(s, T.id));
+  assert(['Form1.Designer.cs', 'other.js'].includes(names[viewed.nextOpen(files2, sum, names.indexOf('b.js'))]), 'then the rarely read ones');
+  ok('generated (pattern) and spacing-only files are low priority; nextOpen takes them last');
+
+  // ---------------------------------------------------------------- what Copilot's review gets
+  viewed.mark(s, T.id, [by('a.cs')], 'hold', info.tip, 'null 처리 확인');
+  const tool = require('../src/mcp/tools').TOOLS.find((x) => x.name === 'svnwt_task_review_get');
+  const got = await tool.handler(s, { task: T.id });
+  assert(got.userReview && got.userReview.heldForAnotherLook.some((h) => h.file === 'a.cs' && h.note === 'null 처리 확인'), JSON.stringify(got.userReview));
+  assert(/heldForAnotherLook/.test(tool.description));
+  ok('svnwt_task_review_get: userReview with held files and notes');
+}
+
+main().then(() => {
+  console.log('all passed');
+  try { execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Remove-Item -LiteralPath $env:T -Recurse -Force -ErrorAction SilentlyContinue'], { env: { ...process.env, T: ROOT }, stdio: 'ignore' }); } catch (_) { /* leftovers */ }
+}, (e) => { console.error(e); process.exit(1); });

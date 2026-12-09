@@ -404,6 +404,62 @@
       },
       {
         "category": "SVN Worktree",
+        "command": "svnwt.viewedMark",
+        "title": "확인 표시",
+        "icon": "$(circle-large-outline)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.viewedUnmark",
+        "title": "확인 취소",
+        "icon": "$(pass-filled)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.viewedHold",
+        "title": "보류",
+        "icon": "$(debug-pause)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.viewedUnhold",
+        "title": "보류 풀기",
+        "icon": "$(debug-continue)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.viewedRemaining",
+        "title": "남은 파일",
+        "icon": "$(checklist)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.viewedToggle",
+        "title": "확인 표시/취소"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.viewedSince",
+        "title": "확인한 뒤 바뀐 부분"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.viewedMany",
+        "title": "여러 파일 확인 표시"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.viewedOpenLeft",
+        "title": "남은 파일 diff 보기",
+        "icon": "$(diff-multiple)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.viewedAskHolds",
+        "title": "보류한 파일 질문"
+      },
+      {
+        "category": "SVN Worktree",
         "command": "svnwt.backToReview",
         "title": "리뷰 화면으로",
         "icon": "$(git-pull-request)"
@@ -897,6 +953,46 @@
           "when": "svnwt.diffNav"
         },
         {
+          "command": "svnwt.viewedMark",
+          "when": "svnwt.diffMarks && !svnwt.diffViewed"
+        },
+        {
+          "command": "svnwt.viewedUnmark",
+          "when": "svnwt.diffMarks && svnwt.diffViewed"
+        },
+        {
+          "command": "svnwt.viewedHold",
+          "when": "svnwt.diffMarks && !svnwt.diffHeld"
+        },
+        {
+          "command": "svnwt.viewedUnhold",
+          "when": "svnwt.diffMarks && svnwt.diffHeld"
+        },
+        {
+          "command": "svnwt.viewedRemaining",
+          "when": "svnwt.diffMarks"
+        },
+        {
+          "command": "svnwt.viewedToggle",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.viewedSince",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.viewedMany",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.viewedOpenLeft",
+          "when": "svnwt.diffMarks"
+        },
+        {
+          "command": "svnwt.viewedAskHolds",
+          "when": "false"
+        },
+        {
           "command": "svnwt.nextFile",
           "when": "svnwt.diffNav"
         },
@@ -1005,14 +1101,39 @@
           "group": "navigation@-4"
         },
         {
-          "command": "svnwt.prevFile",
+          "command": "svnwt.nextFile",
           "when": "svnwt.diffNav",
           "group": "navigation@-3"
         },
         {
-          "command": "svnwt.nextFile",
-          "when": "svnwt.diffNav",
+          "command": "svnwt.viewedMark",
+          "when": "svnwt.diffMarks && !svnwt.diffViewed",
           "group": "navigation@-2"
+        },
+        {
+          "command": "svnwt.viewedUnmark",
+          "when": "svnwt.diffMarks && svnwt.diffViewed",
+          "group": "navigation@-2"
+        },
+        {
+          "command": "svnwt.viewedRemaining",
+          "when": "svnwt.diffMarks",
+          "group": "1_view@0"
+        },
+        {
+          "command": "svnwt.viewedHold",
+          "when": "svnwt.diffMarks && !svnwt.diffHeld",
+          "group": "1_view@1"
+        },
+        {
+          "command": "svnwt.viewedUnhold",
+          "when": "svnwt.diffMarks && svnwt.diffHeld",
+          "group": "1_view@1"
+        },
+        {
+          "command": "svnwt.prevFile",
+          "when": "svnwt.diffNav",
+          "group": "1_view@2"
         },
         {
           "command": "svnwt.backToReview",
@@ -1222,6 +1343,12 @@
           "minimum": 0,
           "description": "SVN 서버에 새 커밋이 있는지 확인하는 간격(분). 새 커밋이 있으면 svn update할지 묻습니다. 0이면 확인하지 않습니다. svnwt.svnWatch가 켜져 있어야 합니다."
         },
+        "svnwt.reviewLowFiles": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["**/*.designer.cs","**/*.designer.vb","**/*.g.cs","**/*.g.i.cs","**/*.resx","**/*.edmx","**/*.edmx.diagram","**/Service References/**/Reference.cs","**/*.min.js","**/*.min.css","**/*.map","**/package-lock.json","**/yarn.lock","**/pnpm-lock.yaml"],
+          "markdownDescription": "리뷰 화면에서 *볼 필요가 적은 파일* 로 아래에 모아 접어 둘 파일 (glob, 대소문자 무시). 공백만 바뀐 파일도 함께 모입니다. diff의 `Alt+Enter` 는 이 파일들을 마지막에 엽니다."
+        },
         "svnwt.diffPlacement": {
           "type": "string",
           "enum": [
@@ -1325,6 +1452,21 @@
         "command": "svnwt.backToReview",
         "key": "escape",
         "when": "(svnwt.diffNav || (isInDiffEditor && (resourceScheme == svnwt-git || resourcePath =~ /svnwt[\\\\/](scopes[\\\\/])?[^\\\\/]+[\\\\/]wt[\\\\/]/i))) && editorTextFocus && !findWidgetVisible && !suggestWidgetVisible && !editorHasSelection && !editorHasMultipleSelections && !parameterHintsVisible && !renameInputVisible && !inSnippetMode && !inlineChatVisible && !inlineSuggestionVisible && !markersNavigationVisible && !codeActionMenuVisible && !isComposing"
+      },
+      {
+        "command": "svnwt.viewedMark",
+        "key": "alt+enter",
+        "when": "svnwt.diffMarks && !svnwt.diffViewed && editorFocus && !findInputFocussed"
+      },
+      {
+        "command": "svnwt.viewedUnmark",
+        "key": "alt+enter",
+        "when": "svnwt.diffMarks && svnwt.diffViewed && editorFocus && !findInputFocussed"
+      },
+      {
+        "command": "svnwt.viewedHold",
+        "key": "shift+alt+enter",
+        "when": "svnwt.diffMarks && editorFocus && !findInputFocussed"
       },
       {
         "command": "svnwt.diffEdit",

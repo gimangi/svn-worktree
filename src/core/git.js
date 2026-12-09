@@ -102,9 +102,32 @@ class Git {
     return res;
   }
 
+  /**
+   * nameStatus with the blob ids of both sides: `blobs` "<old>:<new>" (zeros for a missing side). Same process
+   * count as nameStatus; the review keeps a file "확인함" while its blobs stay the same.
+   */
+  async rawStatus(from, to) {
+    const parts = decode(await this.buf(['diff', '--raw', '--no-abbrev', '-z', '-M', '-l0', from, to])).split('\0');
+    const res = [];
+    for (let i = 0; i < parts.length;) {
+      const h = parts[i++];
+      if (!h || h[0] !== ':') continue;
+      const [, , a, b, st = ''] = h.slice(1).split(' ');
+      const code = st[0];
+      if (code === 'R' || code === 'C') {
+        const src = parts[i++];
+        const dst = parts[i++];
+        res.push({ status: code, score: parseInt(st.slice(1), 10) || 0, from: src, path: dst, blobs: `${a}:${b}` });
+      } else {
+        res.push({ status: code, path: parts[i++], blobs: `${a}:${b}` });
+      }
+    }
+    return res;
+  }
+
   /** numstat map path -> {add, del, binary} */
-  async numstat(from, to) {
-    const out = decode(await this.buf(['diff', '--numstat', '-z', '-M', '-l0', from, to]));
+  async numstat(from, to, extra = []) {
+    const out = decode(await this.buf(['diff', '--numstat', '-z', '-M', '-l0', ...extra, from, to]));
     const parts = out.split('\0');
     const map = {};
     for (let i = 0; i < parts.length; i++) {

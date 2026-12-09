@@ -26,6 +26,7 @@ const proposedApi = require('./proposedApi');
 const { createSelfUpdate } = require('./selfUpdate');
 const { createHousekeeping } = require('./housekeeping');
 const { createVisualStudio } = require('./visualStudio');
+const viewedUi = require('./viewed');
 
 const { unlessStale } = createNotify(vscode);
 let taskState = null; // why a late answer no longer applies (src/ext/notify.js), set in activate
@@ -576,6 +577,7 @@ function updateDiffNavContext() {
   vscode.commands.executeCommand('setContext', 'svnwt.changesCanEdit', !!changes && changesCanEdit(changes));
   // a diff tab from before 0.5.13 (restored after the upgrade): on the file itself without having been asked to
   if (k && k.edit && !String(tab.label).endsWith(EDIT_MARK) && !legacyTried.has(k.right)) { legacyTried.add(k.right); setDiffEdit(false, { legacy: true }); }
+  viewedUi.onDiff();
 }
 const legacyTried = new Set(); // right-side URIs of old diff tabs already turned read-only (or left alone: unsaved edits)
 // multi-file diff tabs opened by openChanges / openCommit: tab label -> task id (Esc goes back to that task's review)
@@ -596,7 +598,7 @@ function changesTaskOf(tab) {
 }
 /** A task's "변경 사항" multi-file diff (worktree files, read-only) whose files can be opened for editing. */
 function changesCanEdit(tab) {
-  if (!/ — 변경 사항 \(\d+\)/.test(String(tab.label || ''))) return false;
+  if (!/ — (남은 )?변경 사항 \(\d+\)/.test(String(tab.label || ''))) return false;
   const id = changesTaskOf(tab);
   try { return !!id && service.resolveTask(id).task.status !== 'archived'; } catch (_) { return false; }
 }
@@ -639,7 +641,10 @@ async function openFileDiff(taskId, f, opts = {}) {
   const info = await service.taskInfo(task.id, { checkSvn: false });
   const files = info.files || [];
   const idx = Math.max(0, files.findIndex((x) => x.path === f.path));
-  const { left, right } = diffUris(scope, task, info.base, f, info.tip, opts.edit);
+  const uris = diffUris(scope, task, info.base, f, info.tip, opts.edit);
+  const { right } = uris;
+  // opts.since: a tip the file was marked 확인함 at (src/ext/viewed.js): what changed after that
+  const left = opts.since ? GitFs.uri(scope.id, opts.since, f.path) : uris.left;
   diffNav = { taskId: task.id, files, index: idx, right: right.toString(), left: left.toString(), fresh: !opts.at, edit: !!opts.edit };
   let where;
   let detach = false;
@@ -647,7 +652,8 @@ async function openFileDiff(taskId, f, opts = {}) {
   if (own) where = { preview: true, preserveFocus: false, viewColumn: own.viewColumn };
   else { where = await showOptions(task.id); detach = diffPlacement() === 'window'; }
   if (opts.at) where.selection = new vscode.Range(opts.at, opts.at);
-  await vscode.commands.executeCommand('vscode.diff', left, right, diffLabel(scope, task, f, idx, files.length, right), where);
+  const label = diffLabel(scope, task, f, idx, files.length, right);
+  await vscode.commands.executeCommand('vscode.diff', left, right, opts.since ? label.replace(`(r${scope.revision} ↔`, '(확인한 뒤 ↔') : label, where);
   if (right.scheme === 'file') unsaved.warnStale({ uri: right }, { force: true });
   if (detach) await moveDiffToNewWindow();
   updateDiffNavContext();
@@ -809,13 +815,15 @@ async function editFromChanges() {
   await openFileDiff(task.id, f, { edit: true, at: right ? ed.selection.active : undefined });
 }
 
-async function openChanges(taskId) {
+/** only: Map path -> left revision (null = SVN base): just those files, "— 남은 변경 사항" (src/ext/viewed.js). */
+async function openChanges(taskId, { only = null } = {}) {
   const { scope, task } = service.resolveTask(taskId);
   const info = await service.taskInfo(task.id, { checkSvn: false });
-  if (!info.files.length) { vscode.window.showInformationMessage('커밋된 변경 사항이 없습니다.'); return; }
-  const resources = info.files.map((f) => changesRow(scope, f, info.base,
+  const files = only ? info.files.filter((f) => only.has(f.path)) : info.files;
+  if (!files.length) { vscode.window.showInformationMessage(only ? '남은 파일이 없습니다.' : '커밋된 변경 사항이 없습니다.'); return; }
+  const resources = files.map((f) => changesRow(scope, f, (only && only.get(f.path)) || info.base,
     task.status === 'archived' ? GitFs.uriNamed(scope.id, info.tip, f.path) : GitFs.uriWork(scope.id, task.id, f.path, path.join(task.workPath, ...f.path.split('/')))));
-  await showChanges(task.id, `#${task.no} ${task.title} — 변경 사항 (${info.files.length})`, resources);
+  await showChanges(task.id, `#${task.no} ${task.title} — ${only ? '남은 ' : ''}변경 사항 (${files.length})`, resources);
 }
 
 /** One git commit of a task as a multi-file diff (its parent ↔ the commit). */
@@ -1250,6 +1258,8 @@ function registerCommands(ctx) {
     await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
     await openFileDiff(taskId, files[index]);
   });
+  viewedUi.register(ctx, reg, { get service() { return service; }, nav: () => diffNav, syncNav: syncDiffNav, step: stepDiff, openDiff: openFileDiff, isTaskDiff: () => !!taskDiffOf(activeTab()),
+    openChanges, askRequestText, sendTaskRequest, refreshTree: () => tree && tree.refresh() });
 
   reg('svnwt.askCopilotReview', async (arg) => {
     const t = await pickTask(arg);
@@ -1411,6 +1421,7 @@ function registerCommands(ctx) {
   reg('svnwt.commitSvn', async (arg) => {
     const t = await pickTask(arg, (x) => x.status === 'active' || x.status === 'landed');
     if (t && !(await confirmUnansweredReview(t))) return undefined;
+    if (t && !(await viewedUi.confirmLeft(t))) return undefined;
     return prepareCommit(t);
   });
   reg('svnwt.commitSvnChoose', async (arg) => commitTaskToSvn(await pickTask(arg, (x) => x.status === 'landed'), 'ask'));

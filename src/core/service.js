@@ -1337,15 +1337,19 @@ class Service {
     const p = (async () => {
       const at = Date.now();
       const { git, tip, base } = await this._range(scope, task);
-      const [stats, names, log, count] = await Promise.all([
+      const [stats, names, log, count, ws] = await Promise.all([
         git.numstat(base, tip),
-        git.nameStatus(base, tip),
+        git.rawStatus(base, tip),
         git.buf(['log', '--format=%H%x1f%an%x1f%aI%x1f%s', `${base}..${tip}`]),
         archived ? null : git.buf(['rev-list', '--left-right', '--count', `${tip}...${BASE_REF}`]),
+        // files that changed only in spacing (ws: true): the review puts them with the files rarely read
+        git.numstat(base, tip, ['-w', '--ignore-blank-lines', '--ignore-cr-at-eol']),
       ]);
       const commits = decode(log).split('\n').filter(Boolean).map((l) => { const [sha, author, date, subject] = l.split('\x1f'); return { sha, author, date, subject }; });
       const [ahead, behind] = count ? decode(count).trim().split(/\s+/).map(Number) : [0, 0];
-      const v = { tip, base, files: names.map((f) => Object.assign({}, f, stats[f.path] || {})), commits, ahead, behind };
+      // git leaves out a file whose diff is empty once spacing is ignored, or lists it with 0 0
+      const onlySpace = (f) => { const a = stats[f.path]; const b = ws[f.path]; return !!(a && !a.binary && (a.add || a.del) && (!b || (!b.add && !b.del))); };
+      const v = { tip, base, files: names.map((f) => Object.assign({}, f, stats[f.path] || {}, onlySpace(f) ? { ws: true } : {})), commits, ahead, behind };
       cache.delete(k);
       if (want) {
         cache.set(k, { want, at, v });
@@ -1602,7 +1606,8 @@ class Service {
       const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(l);
       if (!m) continue;
       const [a, b, c, d] = [Number(m[1]), m[2] === undefined ? 1 : Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
-      out.push({ old: Math.max(1, b === 0 ? a + 1 : a), new: Math.max(1, d === 0 ? c + 1 : c) });
+      // oldLen / newLen: lines of each side (0 = nothing on that side); the review counts blocks seen by them
+      out.push({ old: Math.max(1, b === 0 ? a + 1 : a), new: Math.max(1, d === 0 ? c + 1 : c), oldLen: b, newLen: d });
     }
     return out;
   }

@@ -61,6 +61,8 @@ Git/SVN이 없으면 확장이 설치 안내를 띄웁니다. 다른 위치에 �
 
 **키보드로 리뷰** — 리뷰 화면: `↑` `↓` (또는 `j` `k`) 로 파일·커밋 행 이동, `Enter` 로 열기. diff: `Alt+↓` / `Alt+↑` 다음·이전 변경 (파일 끝에서 다음 파일로 이어짐), `Alt+Shift+↓` / `Alt+Shift+↑` 다음·이전 파일, `Alt+E` 편집 모드, `Esc` 리뷰 화면으로 (보던 행에 그대로), `Alt+Q` 선택한 부분 질문/수정 지시. *모든 변경 사항 보기* 와 커밋별 diff 에서도 `Alt+↓` / `Alt+↑` 와 `Esc` 가 같습니다. diff 제목줄 버튼에 마우스를 올리면 툴팁에 키가 보입니다. 전체 목록은 리뷰 화면의 *변경된 파일* 옆 *단축키* 링크(마우스를 올리면 요약), 제목줄의 키보드 버튼, 명령 *SVN Worktree: 단축키 보기·바꾸기* 로 열고, 거기서 바로 바꿀 수 있습니다.
 
+**어디까지 봤는지 (확인 / 보류)** — 리뷰 화면의 파일 앞 동그라미를 누르거나 `Space` 로 *확인함*, `H` 로 *보류* 를 표시합니다. *변경된 파일* 옆에 *확인 n/N · 보류 · 바뀜* 개수와 *남은 n개만* 이 보이고, 마지막으로 본 파일에는 왼쪽 선이 있습니다. diff 에서는 `Alt+Enter` (제목줄 동그라미 버튼) 로 확인하고 확인 안 한 다음 파일로 넘어가며, 다 보면 리뷰 화면으로 돌아갑니다. `Alt+Shift+Enter` 는 보류, *…* 메뉴의 *남은 파일* 은 남은 파일 목록입니다. 확인한 파일이 그 뒤 커밋이나 rebase 로 바뀌면 *확인 후 바뀜* 이 되고, *바뀐 부분* 으로 확인한 때와 지금을 비교합니다. 보류할 때 적은 메모는 *보류 질문* 으로 작업 에이전트에게 보낼 수 있고, *남은 파일 diff* 는 확인 안 한 파일만 한 번에 엽니다. 생성 파일과 공백만 바뀐 파일은 *볼 필요가 적은 파일* 로 맨 아래에 모이고(설정 `svnwt.reviewLowFiles`), 파일이 많으면 폴더별로 묶여 폴더 단위로 접거나 확인합니다. diff 에서는 화면에 다 보인 변경 블록을 세어 *블록 4/9* 로 보여 주고, 안 본 블록은 스크롤바에 표시합니다. 확인 표시를 쓴 작업은 *커밋 준비* 전에 남은 파일이 있으면 한 번 묻습니다. 전체 목록은 리뷰 화면의 *변경된 파일* 옆 *단축키* 링크(마우스를 올리면 요약), 제목줄의 키보드 버튼, 명령 *SVN Worktree: 단축키 보기·바꾸기* 로 열고, 거기서 바로 바꿀 수 있습니다.
+
 **규칙** — 작업 피드백 중 앞으로 항상 지킬 내용("앞으로 주석은 한국어로")은 Copilot 이 `svnwt_rule_add` 로 저장합니다. 피드백이 다른 작업에도 해당할 것 같으면 에이전트가 "규칙에 추가할까요?" 하고 묻고, 그렇다고 할 때만 저장합니다. 사이드바 *규칙* 에 목록과 추가 시각·작업 번호가 보이고, 추가/수정/삭제할 수 있습니다. 규칙은 사용자 지침 파일 `svnwt-rules.instructions.md` 로 Local 채팅에 들어가고, svnwt 도구 결과에도 함께 나갑니다 (`svnwt_status`, `svnwt_task_create`, `svnwt_task_info`). Copilot 세션과 Copilot CLI 는 이 지침 파일을 읽지 않고 Copilot 홈의 `copilot-instructions.md` (`%USERPROFILE%\.copilot`, `COPILOT_HOME` 이 있으면 그 폴더)를 읽으므로, 규칙을 그 파일의 `svnwt:rules` 구간에도 씁니다. 파일에 직접 적어 둔 다른 내용은 건드리지 않고, 규칙이 없거나 `svnwt.rulesInCopilotHome` 을 끄면 그 구간만 지웁니다. 에이전트가 커밋하면 결과에 규칙이 다시 나오고(`check`), 규칙이 있는 동안에는 `svnwt_task_changelist` 가 규칙과 대조했다는 확인(`rulesChecked`) 없이 작업을 리뷰 대기로 넘기지 않습니다. Copilot 이 읽는 다른 지침 파일(`.github/copilot-instructions.md`, `AGENTS.md` 등)은 *규칙 → 다른 지침 파일* 에 나옵니다.
 
 **SVN 이 바뀌면 svnwt 가 묻습니다** — 백그라운드에서 SVN 을 확인합니다 (working copy 는 1분마다와 VS Code 로 돌아올 때 `svn info` 한 번, 서버는 10분마다). TortoiseSVN 으로 update 하면 SVN 기준을 조용히 다시 읽고, 진행 중인 작업이 옛 기준이면 "새 기준으로 rebase 할까요?" 하고 묻습니다. 서버에 남이 커밋한 것이 있으면 svn update 할지 묻습니다. 같은 줄을 고쳐 충돌하면 rebase 하지 않고 알려 줍니다. 설정 `svnwt.svnWatch`, `svnwt.svnServerCheckMinutes`. 바로 확인하려면 명령 *SVN 지금 확인*.
@@ -159,8 +161,10 @@ test\svn-watch.js, test\notify.js  # 백그라운드 SVN 확인, 지난 알림�
 test\agents-window.js              # Agents 창 구분·새 세션·보이는 세션에 보내기·작업 목록 행·세션의 작업·argv.json (VS Code 없이)
 test\window-relay.js               # 편집기 창의 요청을 Agents 창 세션으로 전달: 창 파일·요청·답, 보낼 창 고르기 (VS Code 없이)
 test\participant.js                # @svnwt 채팅 참가자·Chat 세션 목록 등록 (VS Code 없이)
+test\viewed.js                     # 확인 / 보류 표시: blob 비교, 새 커밋·rebase 뒤 확인 후 바뀜 (VS Code 없이)
 test\ui\restart-restore.js         # 창 다시 로드·확장 다시 시작 뒤 리뷰·diff 탭, 첫 작업 흐름
 test\ui\diff-readonly.js           # 작업 diff 보기 전용·편집 모드, 업그레이드 직후의 diff 탭·단축키
+test\ui\viewed.js                  # 확인 / 보류 표시: 리뷰 화면, diff 의 Alt+Enter, 확인 후 바뀜
 test\local-apply.js                # 로컬 반영: 빼 두기·그대로 두기·되돌리기, 빌드 찾기 (VS Code 없이)
 test\upgrade.js [ref]               # 이전 버전(git ref)이 만든 데이터를 현재 코드가 이어받는지
 test\ui\upgrade-ext.js old.vsix new.vsix  # 설치본 위에 새 vsix 를 덮어 설치하는 업그레이드

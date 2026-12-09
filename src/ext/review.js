@@ -1,6 +1,9 @@
 'use strict';
 const vscode = require('vscode');
 const { STATUS_TEXT, UI_WT_MAX_AGE_MS, stateLabel } = require('./tree');
+const path = require('path');
+const viewed = require('../core/viewed');
+const viewedUi = require('./viewed');
 
 const esc = (s) => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const VERDICT = { approve: ['승인', 'ok'], request_changes: ['변경 요청', 'bad'], comment: ['코멘트', 'info'] };
@@ -11,11 +14,13 @@ const SEVERITY = { blocker: ['차단', 'bad'], major: ['중요', 'bad'], minor: 
 const REVIEWER = { copilot: 'Copilot', agent: '에이전트' };
 const STATUS_CLASS = { active: 'info', landed: 'warn', committed: 'ok', archived: 'muted' };
 // shown as the tooltip of the small "단축키" link next to the file list
-const KEYS_TIP = '리뷰 화면: ↑↓ 이동 · Enter 열기\ndiff: Alt+↓ / Alt+↑ 다음·이전 변경 (파일 끝에서 다음 파일로)\nAlt+Shift+↓ / Alt+Shift+↑ 다음·이전 파일 · Alt+E 편집 모드 · Esc 리뷰 화면\n누르면 단축키 보기·바꾸기';
+const KEYS_TIP = '리뷰 화면: ↑↓ 이동 · Enter 열기 · Space 확인 · H 보류 (폴더 행: Enter 접기 · Space 모두 확인)\ndiff: Alt+↓ / Alt+↑ 다음·이전 변경 (파일 끝에서 다음 파일로)\nAlt+Shift+↓ / Alt+Shift+↑ 다음·이전 파일 · Alt+Enter 확인하고 다음 파일 · Alt+Shift+Enter 보류\nAlt+E 편집 모드 (편집 중 Alt+↑/↓는 줄 이동) · Esc 리뷰 화면\n누르면 단축키 보기·바꾸기';
 const PV_TIP = '미리보기 탭이라 다른 작업을 열면 이 탭이 바뀝니다. 누르면 이 탭을 유지합니다.';
 /** "#6" of a task id like "6-readme" (what the tree shows). */
 const taskNo = (id) => { const m = /^(\d+)-/.exec(String(id || '')); return m ? '#' + m[1] : String(id || ''); };
 const FILE_ROWS_MAX = 300; // changed files listed in the review until "모두 표시"
+// tooltip of the mark at the start of a file row (확인 / 보류, src/core/viewed.js)
+const VIEW_TIP = { todo: '확인 표시 (Space)', ok: '확인함 · 누르면 취소', changed: '확인한 뒤 바뀜 · 누르면 다시 확인', hold: '보류 · 누르면 확인' };
 
 /**
  * PR-like review panel for one task.
@@ -73,6 +78,7 @@ class ReviewPanel {
     this.taskId = taskId;
     this.parts = null; // another task: the page is loaded anew (push)
     this.allFiles = false;
+    this.onlyLeft = false;
     try {
       const home = this.ctx.service.resolveTask(taskId).scope.home;
       this.panel.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.file(home)] };
@@ -163,6 +169,13 @@ class ReviewPanel {
         case 'agentRebase': return vscode.commands.executeCommand('svnwt.resolveRebaseWithAgent', this.taskId);
         case 'refresh': c.service.worktreeTouched(this.taskId); return this.update();
         case 'showAllFiles': this.allFiles = true; return this.update();
+        case 'viewed': return vscode.commands.executeCommand('svnwt.viewedToggle', this.taskId, m.path);
+        case 'hold': return vscode.commands.executeCommand('svnwt.viewedHold', this.taskId, m.path);
+        case 'sinceDiff': return vscode.commands.executeCommand('svnwt.viewedSince', this.taskId, m.path);
+        case 'onlyLeft': this.onlyLeft = !this.onlyLeft; return this.update();
+        case 'viewedMany': return vscode.commands.executeCommand('svnwt.viewedMany', this.taskId, m.paths);
+        case 'openLeft': return vscode.commands.executeCommand('svnwt.viewedOpenLeft', this.taskId);
+        case 'askHolds': return vscode.commands.executeCommand('svnwt.viewedAskHolds', this.taskId);
         case 'checkSvn': return vscode.commands.executeCommand('svnwt.checkSvn', this.taskId);
         case 'instruct': return vscode.commands.executeCommand('svnwt.agent.instruct', this.taskId);
         case 'delegate': return vscode.commands.executeCommand('svnwt.delegateTask', this.taskId);
@@ -207,6 +220,10 @@ class ReviewPanel {
     try {
       const info = await this.ctx.service.taskInfo(this.taskId, { checkSvn, wtMaxAgeMs: UI_WT_MAX_AGE_MS });
       if (gen !== this.gen) return;
+      if (info.task.status !== 'archived') {
+        try { info.viewed = viewed.summary(info.files || [], viewed.read(this.ctx.service, this.taskId), { isLow: viewedUi.isLow() }); } catch (_) { /* no marks */ }
+        if (info.viewed) viewedUi.counts(this.taskId, info.viewed.n);
+      }
       const reviews = this.ctx.service.listReviews(this.taskId);
       const runs = this.ctx.service.listArtifacts(this.taskId);
       let activity = null;
@@ -460,15 +477,69 @@ class ReviewPanel {
 
     // A task with thousands of changed files (build output committed by mistake …): each row is a dozen DOM nodes
     // and the table is rebuilt whenever one file changes. The first rows only, the rest on request.
-    const shown = this.allFiles ? files : files.slice(0, FILE_ROWS_MAX);
-    const moreRow = shown.length < files.length
-      ? `<tr class="more"><td colspan="3" class="muted">나머지 ${(files.length - shown.length).toLocaleString()}개는 표시하지 않았습니다 · <a href="#" data-cmd="showAllFiles">모두 표시</a> · <a href="#" data-cmd="openChanges">모든 변경 사항 보기</a></td></tr>` : '';
-    const fileRows = shown.map((f) => `
-      <tr class="file nav" tabindex="0" data-file='${esc(JSON.stringify(f))}'>
-        <td><span class="st st-${esc(f.status)}">${esc(f.status)}</span></td>
-        <td class="path">${f.from ? `<span class="muted">${esc(f.from)} → </span>` : ''}${esc(f.path)}${t.landed && t.landed.shared && t.landed.shared[f.path] ? ` <span class="badge info" title="같이 고친 작업: ${esc(t.landed.shared[f.path])}">공유</span>` : ''}</td>
-        <td class="num"><span class="plus">+${f.add || 0}</span> <span class="minus">-${f.del || 0}</span>${f.binary ? ' <span class="muted">binary</span>' : ''}</td>
-      </tr>`).join('') + moreRow;
+    // 확인 / 보류 marks (not for an archived task): the mark column, "남은 것만", folders, the files rarely read
+    const vs = info.viewed || null;
+    const vOf = (f) => (vs && vs.by[f.path]) || { state: 'todo' };
+    const cols = vs ? 4 : 3;
+    // comments of the latest review per file (a badge on the row, the text as its tooltip)
+    const latestRev = reviews[reviews.length - 1];
+    const cmOf = new Map();
+    for (const c of (latestRev && latestRev.comments) || []) { if (!cmOf.has(c.file)) cmOf.set(c.file, []); cmOf.get(c.file).push(c); }
+    const cmStale = !!(latestRev && latestRev.commit && latestRev.commit !== info.tip);
+    const row = (f, { inGroup = null, name = null } = {}) => {
+      const v = vOf(f);
+      const mark = !vs ? '' : v.state === 'hold' ? ` <span class="badge warn">보류</span>${v.note ? ` <span class="muted note">${esc(v.note)}</span>` : ''}`
+        : v.state === 'changed' ? ` <span class="badge info">확인 후 바뀜</span>${v.since ? ' <a href="#" class="since" title="확인한 때와 지금 비교">바뀐 부분</a>' : ''}` : '';
+      const low = vs && v.low ? ` <span class="badge muted">${v.low === 'whitespace' ? '공백만' : '생성'}</span>` : '';
+      const cms = cmOf.get(f.path) || (f.from && cmOf.get(f.from)) || [];
+      const cm = cms.length ? ` <span class="badge ${cmStale ? 'muted' : 'info'} cm" title="${esc(cms.map((c) => `${c.line ? c.line + ': ' : ''}${String(c.body).split('\n')[0]}`).join('\n'))}">코멘트 ${cms.length}</span>` : '';
+      const blk = vs && v.blocks && v.state !== 'ok' && v.blocks.total > 1 && v.blocks.seen ? ` <span class="muted blk" title="diff에서 화면에 다 보인 변경 블록">블록 ${v.blocks.seen}/${v.blocks.total}</span>` : '';
+      const label = name !== null ? `${f.from && path.posix.dirname(f.from) !== path.posix.dirname(f.path) ? `<span class="muted">${esc(f.from)} → </span>` : f.from ? `<span class="muted">${esc(path.posix.basename(f.from))} → </span>` : ''}${esc(name)}`
+        : `${f.from ? `<span class="muted">${esc(f.from)} → </span>` : ''}${esc(f.path)}`;
+      return `
+      <tr class="file nav${vs ? ` v-${v.state}` : ''}${vs && vs.last === f.path ? ' last' : ''}${inGroup !== null ? ' in' : ''}" tabindex="0" data-file='${esc(JSON.stringify(f))}'${inGroup !== null ? ` data-in="${esc(inGroup)}"` : ''}${vs && vs.last === f.path ? ' title="마지막으로 본 파일"' : ''}>
+        ${vs ? `<td class="vck" title="${esc(VIEW_TIP[v.state])}"><span class="vm"></span></td>` : ''}<td><span class="st st-${esc(f.status)}">${esc(f.status)}</span></td>
+        <td class="path">${label}${t.landed && t.landed.shared && t.landed.shared[f.path] ? ` <span class="badge info" title="같이 고친 작업: ${esc(t.landed.shared[f.path])}">공유</span>` : ''}${low}${mark}${cm}${blk}</td>
+        <td class="num">${vs ? `<a href="#" class="vhold" title="${v.state === 'hold' ? '보류 풀기' : '나중에 다시 볼 파일로 표시'} (H)">${v.state === 'hold' ? '보류 풀기' : '보류'}</a> ` : ''}<span class="plus">+${f.add || 0}</span> <span class="minus">-${f.del || 0}</span>${f.binary ? ' <span class="muted">binary</span>' : ''}</td>
+      </tr>`;
+    };
+    /** A folder / the files rarely read: one row with a mark for all of them; its rows fold under it (the page remembers). */
+    const groupRow = (key, label, list, { fold = false, tip = '' } = {}) => {
+      const ok = list.filter((f) => vOf(f).state === 'ok').length;
+      const st = ok === list.length ? 'ok' : ok ? 'part' : 'todo';
+      const add = list.reduce((x, f) => x + (f.add || 0), 0);
+      const del = list.reduce((x, f) => x + (f.del || 0), 0);
+      return `
+      <tr class="dir nav g-${st}" tabindex="0" data-dir="${esc(key)}" data-paths='${esc(JSON.stringify(list.map((f) => f.path)))}'${fold ? ' data-fold="1"' : ''} title="${esc(tip || 'Enter 접기·펼치기 · Space 모두 확인')}">
+        <td class="vck" title="모두 확인 표시/취소 (Space)"><span class="vm"></span></td><td><span class="tw">▾</span></td>
+        <td class="path">${esc(label)} <span class="muted">(${list.length}${ok ? ` · 확인 ${ok}` : ''})</span></td>
+        <td class="num"><span class="plus">+${add}</span> <span class="minus">-${del}</span></td>
+      </tr>`;
+    };
+    const left = (list) => (vs && this.onlyLeft ? list.filter((f) => vOf(f).state !== 'ok') : list);
+    const lowFiles = vs ? files.filter((f) => vOf(f).low) : [];
+    const mainFiles = vs ? files.filter((f) => !vOf(f).low) : files;
+    const list = left(mainFiles);
+    const lowShown = left(lowFiles);
+    const shown = this.allFiles ? list : list.slice(0, FILE_ROWS_MAX);
+    const moreRow = shown.length < list.length
+      ? `<tr class="more"><td colspan="${cols}" class="muted">나머지 ${(list.length - shown.length).toLocaleString()}개는 표시하지 않았습니다 · <a href="#" data-cmd="showAllFiles">모두 표시</a> · <a href="#" data-cmd="openChanges">모든 변경 사항 보기</a></td></tr>`
+      : !list.length && !lowShown.length && files.length ? `<tr class="more"><td colspan="${cols}" class="muted">모두 확인했습니다 · <a href="#" data-cmd="onlyLeft">모두 보기</a></td></tr>` : '';
+    // folders: when the list is long enough to need them and spans several
+    const dirOf = (f) => path.posix.dirname(f.path);
+    const dirs = [...new Set(shown.map(dirOf))];
+    let fileRows;
+    if (vs && shown.length >= 6 && dirs.length >= 2) {
+      const byDir = new Map(dirs.sort().map((d) => [d, []]));
+      for (const f of shown) byDir.get(dirOf(f)).push(f);
+      fileRows = [...byDir].map(([d, fl]) => groupRow(d, d === '.' ? '(루트)' : d + '/', fl) + fl.map((f) => row(f, { inGroup: d, name: path.posix.basename(f.path) })).join('')).join('');
+    } else fileRows = shown.map((f) => row(f)).join('');
+    if (lowShown.length) {
+      fileRows += groupRow(':low', '볼 필요가 적은 파일', lowShown, { fold: true, tip: '생성 파일(설정 svnwt.reviewLowFiles)과 공백만 바뀐 파일. Enter 접기·펼치기 · Space 모두 확인' })
+        + lowShown.map((f) => row(f, { inGroup: ':low' })).join('');
+    }
+    fileRows += moreRow;
+    const viewHead = this.viewHead(vs);
 
     const commitRows = (info.commits || []).map((c) => `
       <li class="commit nav" tabindex="0" data-sha="${esc(c.sha)}" title="이 커밋의 변경 보기"><code>${esc(c.sha.slice(0, 8))}</code> ${esc(c.subject)} <span class="muted">· ${esc(c.author)}, ${esc(new Date(c.date).toLocaleString())}</span></li>`).join('');
@@ -478,7 +549,7 @@ class ReviewPanel {
       const stale = r.commit && r.commit !== info.tip ? '<span class="muted">(이전 커밋 기준)</span>' : '';
       const cm = (r.comments || []).map((c) => `
         <li class="sev-${esc(c.severity)}"><a href="#" class="loc" data-file="${esc(c.file)}" data-line="${esc(c.line || '')}">${esc(c.file)}${c.line ? ':' + esc(c.line) : ''}</a>
-        <span class="badge ${(SEVERITY[c.severity] || [])[1] || 'muted'}">${esc((SEVERITY[c.severity] || [c.severity])[0])}</span>
+        <span class="badge ${(SEVERITY[c.severity] || [])[1] || 'muted'}">${esc((SEVERITY[c.severity] || [c.severity])[0])}</span>${info.viewed && info.viewed.by[c.file] && info.viewed.by[c.file].state === 'ok' ? ' <span class="badge muted" title="이 파일을 확인함으로 표시했습니다">파일 확인함</span>' : ''}
         <div class="body">${esc(c.body)}</div></li>`).join('');
       const checks = r.checks || [];
       const checkLi = (c) => {
@@ -511,11 +582,32 @@ class ReviewPanel {
       ['next', this.renderNext(info, files, { latest, activity })],
       ['desc', descHtml],
       // sections with nothing in them are left out: the status box already says what is missing
-      ['files', files.length ? `<section><h2>변경된 파일 <span class="muted">(${files.length})</span>${this.keysLink()}</h2><table class="files">${fileRows}</table></section>` : ''],
+      ['files', files.length ? `<section><h2>변경된 파일 <span class="muted">(${files.length})</span>${viewHead}${this.keysLink()}</h2>${this.viewBar(vs)}<table class="files">${fileRows}</table></section>` : ''],
       ['commits', commitRows ? `<section><h2>커밋 <span class="muted">(${info.commits.length})</span></h2><ol class="commits" reversed>${commitRows}</ol></section>` : ''],
       ['runs', runs.length ? `<section><h2>테스트 화면 <span class="muted">(${runs.length}회)</span></h2>${this.renderRuns(runs, info.tip)}</section>` : ''],
       ['reviews', reviews.length ? `<section><h2>리뷰</h2>${reviewHtml}</section>` : ''],
     ].filter(([, html]) => html);
+  }
+
+  /** "확인 3/12 · 보류 1 · 남은 9개만" next to the file list title. */
+  viewHead(vs) {
+    if (!vs || !vs.n.total) return '';
+    const n = vs.n;
+    const all = n.ok === n.total;
+    const tip = '파일 앞 동그라미나 Space로 확인 표시, H로 보류. diff에서는 Alt+Enter로 확인하고 다음 파일로 갑니다.';
+    const counts = `<span class="vprog${all ? ' done' : ''}" title="${esc(tip)}">${all ? '모두 확인함' : `확인 ${n.ok}/${n.total}`}${n.hold ? ` · 보류 ${n.hold}` : ''}${n.changed ? ` · 바뀜 ${n.changed}` : ''}</span>`;
+    const filter = this.onlyLeft ? ' · <a href="#" data-cmd="onlyLeft" class="vfilter">모두 보기</a>'
+      : n.ok && !all ? ` · <a href="#" data-cmd="onlyLeft" class="vfilter">남은 ${n.left}개만</a>` : '';
+    // once marks are in use: what is left as one multi-file diff, the held files as a question to the agent
+    const more = (n.ok || n.hold) && !all ? ' · <a href="#" data-cmd="openLeft" class="vfilter" title="확인 안 한 파일을 한 번에 diff로 (확인 후 바뀐 파일은 확인한 때와 비교)">남은 파일 diff</a>' : '';
+    const ask = n.hold ? ' · <a href="#" data-cmd="askHolds" class="vfilter" title="보류한 파일과 메모를 에이전트에게 보냅니다">보류 질문</a>' : '';
+    return ` ${counts}${filter}${more}${ask}`;
+  }
+
+  /** Thin bar under the file list title: share of files marked 확인함. */
+  viewBar(vs) {
+    if (!vs || !vs.n.total || !vs.n.ok) return '';
+    return `<div class="vbar"><i style="width:${Math.round((vs.n.ok / vs.n.total) * 100)}%"></i></div>`;
   }
 
   /** The page for `parts` ([name, html] sections). Its script replaces sections in place when push sends new ones. */
@@ -567,6 +659,24 @@ class ReviewPanel {
   .nav:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
   td.path { font-family: var(--vscode-editor-font-family); }
   td.num { text-align: right; white-space: nowrap; width: 1%; }
+  table.files td.vck { width: 16px; padding-right: 0; cursor: pointer; }
+  .vm { display: inline-block; box-sizing: border-box; width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid var(--vscode-descriptionForeground); vertical-align: -2px; text-align: center; font-size: 10px; line-height: 11px; font-weight: bold; }
+  td.vck:hover .vm { border-color: var(--vscode-focusBorder); }
+  tr.v-ok .vm { background: var(--vscode-testing-iconPassed, #2ea043); border-color: var(--vscode-testing-iconPassed, #2ea043); color: #fff; } tr.v-ok .vm::after { content: '✓'; }
+  tr.v-changed .vm { border-color: var(--vscode-editorWarning-foreground, #bf8700); } tr.v-changed .vm::after { content: '•'; color: var(--vscode-editorWarning-foreground, #bf8700); }
+  tr.v-hold .vm { border-color: var(--vscode-editorWarning-foreground, #bf8700); } tr.v-hold .vm::after { content: '‖'; color: var(--vscode-editorWarning-foreground, #bf8700); font-size: 9px; }
+  tr.v-ok td.path, tr.v-ok td.num > span { opacity: 0.6; }
+  tr.file.last td:first-child { box-shadow: inset 3px 0 0 var(--vscode-focusBorder); }
+  tr.dir { cursor: pointer; } tr.dir td.path { font-family: var(--vscode-editor-font-family); font-weight: 600; } tr.dir:hover { background: var(--vscode-list-hoverBackground); }
+  tr.dir .tw { display: inline-block; width: 18px; text-align: center; transition: transform 0.1s; } tr.dir.folded .tw { transform: rotate(-90deg); }
+  tr.file.in td.path { padding-left: 22px; }
+  tr.g-ok .vm { background: var(--vscode-testing-iconPassed, #2ea043); border-color: var(--vscode-testing-iconPassed, #2ea043); color: #fff; } tr.g-ok .vm::after { content: '✓'; }
+  tr.g-part .vm { background: linear-gradient(90deg, var(--vscode-testing-iconPassed, #2ea043) 50%, transparent 50%); }
+  .note { font-size: 0.9em; font-family: var(--vscode-font-family); } .blk { font-size: 0.85em; margin-left: 4px; font-family: var(--vscode-font-family); }
+  a.vhold { visibility: hidden; margin-right: 8px; font-size: 0.9em; } tr.file:hover a.vhold, tr.file:focus a.vhold, tr.v-hold a.vhold { visibility: visible; }
+  .vprog { font-size: 0.8em; font-weight: normal; margin-left: 6px; color: var(--vscode-descriptionForeground); } .vprog.done { color: var(--vscode-testing-iconPassed, #2ea043); }
+  h2 a.vfilter { font-size: 0.8em; font-weight: normal; }
+  .vbar { height: 2px; background: var(--vscode-panel-border); margin: -3px 0 4px; } .vbar i { display: block; height: 100%; background: var(--vscode-testing-iconPassed, #2ea043); }
   .plus { color: var(--vscode-gitDecoration-addedResourceForeground, #2ea043); }
   .minus { color: var(--vscode-gitDecoration-deletedResourceForeground, #d73a49); }
   .st { display: inline-block; width: 18px; text-align: center; font-weight: bold; border-radius: 3px; }
@@ -601,7 +711,13 @@ class ReviewPanel {
   // when the extension sends new ones (see "parts" below), and nothing has to be wired up again.
   document.addEventListener('click', (e) => {
     let x;
-    if ((x = hit(e, 'a.loc'))) { e.preventDefault(); post({ cmd: 'openFile', file: x.dataset.file, line: Number(x.dataset.line) || 0 }); }
+    const fileOf = (el) => JSON.parse(el.closest('tr.file').dataset.file).path;
+    if ((x = hit(e, 'tr.dir td.vck'))) post({ cmd: 'viewedMany', paths: JSON.parse(x.closest('tr.dir').dataset.paths) });
+    else if ((x = hit(e, 'tr.dir'))) toggleFold(x);
+    else if ((x = hit(e, 'td.vck'))) post({ cmd: 'viewed', path: fileOf(x) });
+    else if ((x = hit(e, 'a.vhold'))) { e.preventDefault(); post({ cmd: 'hold', path: fileOf(x) }); }
+    else if ((x = hit(e, 'a.since'))) { e.preventDefault(); post({ cmd: 'sinceDiff', path: fileOf(x) }); }
+    else if ((x = hit(e, 'a.loc'))) { e.preventDefault(); post({ cmd: 'openFile', file: x.dataset.file, line: Number(x.dataset.line) || 0 }); }
     else if ((x = hit(e, 'a[data-cmd]'))) { e.preventDefault(); post({ cmd: x.dataset.cmd }); }
     else if ((x = hit(e, 'button[data-cmd]'))) post({ cmd: x.dataset.cmd });
     else if ((x = hit(e, 'figure.shot'))) { if (e.target.tagName !== 'VIDEO') post({ cmd: 'openArtifact', file: x.dataset.file }); }
@@ -628,6 +744,23 @@ class ReviewPanel {
     const wasOpen = [...el.querySelectorAll('details[open]')].map((d) => d.className);
     el.innerHTML = html;
     for (const d of el.querySelectorAll('details')) if (d.className && wasOpen.includes(d.className)) d.open = true;
+    applyFold();
+  }
+  // folded folders / group of the files rarely read: their rows are hidden; the page remembers it per group
+  function applyFold() {
+    const fold = state().fold || {};
+    for (const h of document.querySelectorAll('tr.dir')) {
+      const k = h.dataset.dir;
+      const shut = k in fold ? fold[k] : h.dataset.fold === '1';
+      h.classList.toggle('folded', shut);
+      for (const r of document.querySelectorAll('tr.file[data-in]')) if (r.dataset.in === k) r.hidden = shut;
+    }
+  }
+  function toggleFold(h) {
+    const fold = Object.assign({}, state().fold || {});
+    fold[h.dataset.dir] = !h.classList.contains('folded');
+    save({ fold });
+    applyFold();
   }
   function flushPending() {
     for (const [name, html] of [...pending]) {
@@ -659,6 +792,7 @@ class ReviewPanel {
       prev = el;
     }
     for (const [name, el] of have) { pending.delete(name); el.remove(); }
+    applyFold();
     if (document.hasFocus()) restoreNav();
   });
   // keep the scroll position when the page is loaded again (another task and back, the tab moved)
@@ -667,7 +801,8 @@ class ReviewPanel {
   window.addEventListener('scroll', () => save({ scroll: window.scrollY }));
   // keyboard: up/down (j/k) over the file and commit rows, Enter opens. The row is remembered, so coming back
   // from a diff (Esc) continues where you were
-  const navs = () => [...document.querySelectorAll('.nav')];
+  const navs = () => [...document.querySelectorAll('.nav')].filter((el) => !el.hidden);
+  applyFold();
   const focusNav = (i) => { const list = navs(); const el = list[Math.max(0, Math.min(list.length - 1, i))]; if (el) el.focus(); };
   document.addEventListener('focusin', (e) => {
     const t = e.target;
@@ -675,6 +810,13 @@ class ReviewPanel {
   });
   document.addEventListener('keydown', (e) => {
     const t = e.target;
+    // on a file row with marks: Space = 확인 표시, H = 보류 (by key position: also with the Korean input mode on)
+    const dirRow = t && t.classList && t.classList.contains('dir') && !e.ctrlKey && !e.altKey && !e.metaKey;
+    if (dirRow && e.key === ' ') { e.preventDefault(); post({ cmd: 'viewedMany', paths: JSON.parse(t.dataset.paths) }); return; }
+    if (dirRow && e.key === 'Enter') { e.preventDefault(); toggleFold(t); return; }
+    const mk = t && t.classList && t.classList.contains('file') && t.querySelector('td.vck') && !e.ctrlKey && !e.altKey && !e.metaKey;
+    if (mk && e.key === ' ') { e.preventDefault(); post({ cmd: 'viewed', path: JSON.parse(t.dataset.file).path }); return; }
+    if (mk && e.code === 'KeyH' && !e.shiftKey) { e.preventDefault(); post({ cmd: 'hold', path: JSON.parse(t.dataset.file).path }); return; }
     if (t && t.classList && t.classList.contains('nav') && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); t.click(); return; }
     const list = navs();
     if ((t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT')) || e.ctrlKey || e.altKey || e.metaKey || !list.length) return;

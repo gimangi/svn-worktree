@@ -4,6 +4,7 @@
  * list quick pick (svnwt.showTasks, the list of the Agents window, which shows no extension views).
  * No `vscode` here (test/agents-window.js).
  */
+const viewed = require('../core/viewed');
 const STATUS_LABEL = {
   active: '진행 중',
   landed: '커밋 대기',
@@ -58,6 +59,13 @@ function taskRow(service, scope, t, tasks, { local, commit }) {
   const label = stateLabel(t, { local: mineLocal, prepared });
   const nFiles = t.landed && t.landed.files ? t.landed.files.length : null;
   let description = label + (state === 'landed' && nFiles !== null ? ` · ${nFiles}파일` : '') + (mineLocal && mineLocal.ready && mineLocal.by === 'agent' ? ' · 에이전트 테스트' : '');
+  // how far the user got reading the diff (확인 / 보류, counted by the review: src/core/viewed.js)
+  if (open) {
+    try {
+      const sm = viewed.readOf(scope, t.id).sum;
+      if (sm && sm.total && (sm.ok || sm.hold)) description += (sm.ok === sm.total ? ' · 모두 확인' : ` · 확인 ${sm.ok}/${sm.total}`) + (sm.hold ? ` · 보류 ${sm.hold}` : '');
+    } catch (_) { /* no marks */ }
+  }
   let icon = mineLocal ? (mineLocal.ready ? LOCAL_ICON : SPIN_ICON) : prepared ? PREPARED_ICON : (STATUS_ICON[t.status] || ['circle-outline']);
   let contextValue = 'task.' + state;
   // nothing committed yet: nothing to apply or commit
