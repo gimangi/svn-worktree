@@ -4,8 +4,8 @@ require('../hide-windows');
  * Task diffs are read-only until the edit mode, also right after an upgrade.
  *   Code.exe (ELECTRON_RUN_AS_NODE=1) test\ui\diff-readonly.js
  *
- * VS Code runs the extension from a folder that first holds the last commit (the old version: the right side of a
- * diff is the worktree file itself, the diff keys are Alt(+Shift)+←/→) and then this working tree.
+ * VS Code runs the extension from a folder that first holds OLD_REV (the last version before read-only diffs: the right
+ * side of a diff is the worktree file itself, the diff keys are Alt(+Shift)+←/→) and then this working tree.
  * 1. Old version: a task diff is open and kept, the user's keybindings.json has the diff keys the old version wrote.
  * 2. The new version over it + window reload: the restored diff tab turns read-only by itself, typing changes
  *    nothing; keybindings.json has the new keys (other entries untouched).
@@ -30,9 +30,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 process.env.SVNWT_HOME = path.join(ROOT, 'home');
 const nodeEnv = Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1' });
 const KEYS = path.join(ROOT, 'ud', 'User', 'keybindings.json');
+// 0.5.12: the commit before 0.5.13 brought read-only diffs (not HEAD: every later commit has them already)
+const OLD_REV = '17a0804^';
 const WHEN = '(svnwt.diffNav || (isInDiffEditor && (resourceScheme == svnwt-git || resourcePath =~ /svnwt[\\\\/](scopes[\\\\/])?[^\\\\/]+[\\\\/]wt[\\\\/]/i)))';
 
-/** The extension's files of the last commit / of the working tree in EXT. */
+/** The extension's files of OLD_REV / of the working tree in EXT. */
 function putExtension(old) {
   for (const n of ['src', 'media', 'package.json']) {
     spawnSync('powershell.exe', ['-NoProfile', '-Command', 'if (Test-Path $env:T) { Remove-Item -LiteralPath $env:T -Recurse -Force }'], { env: { ...process.env, T: path.join(EXT, n) }, stdio: 'inherit' });
@@ -40,7 +42,7 @@ function putExtension(old) {
   fs.mkdirSync(EXT, { recursive: true });
   if (old) {
     const tar = path.join(ROOT, 'old.tar');
-    let r = spawnSync('git', ['-C', REPO, 'archive', '--format=tar', '-o', tar, 'HEAD', 'src', 'media', 'package.json'], { encoding: 'utf8' });
+    let r = spawnSync('git', ['-C', REPO, 'archive', '--format=tar', '-o', tar, OLD_REV, 'src', 'media', 'package.json'], { encoding: 'utf8' });
     if (r.status !== 0) throw new Error('git archive: ' + r.stderr);
     // Windows' own tar: the one of Git Bash takes "C:" for a host name
     r = spawnSync(path.join(process.env.SystemRoot || 'C:\Windows', 'System32', 'tar.exe'), ['-xf', tar, '-C', EXT], { encoding: 'utf8' });

@@ -1633,10 +1633,48 @@ class Service {
    * Where one file's changes start: [{ old, new }] (1-based line numbers on the SVN-base side / the task side),
    * in file order. Compared like the diff editor shows it: base ↔ worktree file (archived: base ↔ kept tip).
    */
+  /**
+   * Lines of each change of one file (Alt+↓ / Alt+↑ in the diff), cached: the next press on the same file starts no
+   * git process while the branch, the SVN base and the worktree file are unchanged (stat only). An answer older than
+   * 30 s is returned at once and read again behind it (coarse modification times, see _rangeView).
+   */
   async changeLines(ref, file, from = null) {
     const { scope, task } = this.resolveTask(ref);
-    const { git, tip, base } = await this._range(scope, task);
-    const live = task.status !== 'archived' && fs.existsSync(task.workPath);
+    const archived = task.status === 'archived';
+    const live = !archived && fs.existsSync(task.workPath);
+    const branch = archived ? (task.archive && task.archive.ref) : 'refs/heads/' + task.branch;
+    const refs = branch ? this._refStamp(scope, [branch, BASE_REF]) : null;
+    const disk = live ? [file, from].filter(Boolean).map((p) => statKey(fromPosix(task.workPath, p))) : [];
+    const stamp = refs && [refs, live, task.baseCommit || '', (archived && task.archive && task.archive.base) || '', ...disk].join('|');
+    const cache = this._linesCache || (this._linesCache = new Map());
+    const k = `${task.id}\n${file}\n${from || ''}`;
+    const hit = cache.get(k);
+    const flying = this._linesFlying || (this._linesFlying = new Map());
+    const fk = `${k}\n${stamp}`;
+    const read = () => {
+      if (stamp && flying.has(fk)) return flying.get(fk);
+      const at = Date.now();
+      const p = this._changeLines(scope, task, file, from, live, !!refs).then((v) => {
+        if (stamp) {
+          cache.set(k, { stamp, at, v });
+          if (cache.size > 500) cache.delete(cache.keys().next().value);
+        }
+        return v;
+      });
+      if (stamp) { flying.set(fk, p); p.then(() => flying.delete(fk), () => flying.delete(fk)); }
+      return p;
+    };
+    if (stamp && hit && hit.stamp === stamp) {
+      if (Date.now() - hit.at >= 30000) read().catch(() => {});
+      return structuredClone(hit.v);
+    }
+    return structuredClone(await read());
+  }
+
+  async _changeLines(scope, task, file, from, live, cachedRange) {
+    // the cached range view while the refs can be checked by stat (no git process when only the file changed)
+    const git = await this.git(scope);
+    const { tip, base } = cachedRange ? await this._rangeView(scope, task) : await this._range(scope, task);
     const args = ['diff', '--no-color', '-M', '-l0', '--no-ext-diff', '-U0', base];
     if (!live) args.push(tip);
     args.push('--', file);

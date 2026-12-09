@@ -475,10 +475,13 @@ function migrateNavKeys() {
     const mark = text.indexOf(NAV_KEYS_MARK);
     if (mark < 0) return;
     const re = /("key"\s*:\s*"(?:shift\+alt|alt\+shift|alt)\+)(left|right)("\s*,\s*"command"\s*:\s*"svnwt\.(?:next|prev)(?:Change|File)")/gi;
-    const next = text.slice(0, mark) + text.slice(mark).replace(re, (_m, a, k, b) => a + (k.toLowerCase() === 'right' ? 'down' : 'up') + b);
+    // 0.5.16: only in the read-only diff (in the edit mode Alt(+Shift)+↑/↓ move / copy lines as everywhere else)
+    const readOnly = (obj) => obj.replace(/("when"\s*:\s*")((?:[^"\\]|\\.)*)(")/, (m, a, w, b) => (w.includes('svnwt.diffEditing') ? m : `${a}${w} && !svnwt.diffEditing${b}`));
+    const next = text.slice(0, mark) + text.slice(mark).replace(re, (_m, a, k, b) => a + (k.toLowerCase() === 'right' ? 'down' : 'up') + b)
+      .replace(/\{[^{}]*"command"\s*:\s*"svnwt\.(?:next|prev)(?:Change|File)"[^{}]*\}/g, readOnly);
     if (next === text) return;
     fs.writeFileSync(userKeysFile(), next);
-    log('사용자 단축키(keybindings.json)의 svnwt diff 단축키를 Alt(+Shift)+↑/↓ 로 옮겼습니다.');
+    log('사용자 단축키(keybindings.json)의 svnwt diff 단축키를 보기 전용 diff의 Alt(+Shift)+↑/↓로 고쳤습니다.');
   } catch (e) { log('사용자 단축키 옮기기: ' + e.message); }
 }
 async function addNavKeysToUser(conflicts) {
@@ -532,6 +535,7 @@ async function offerNavKeys() {
 
 // the diff on screen and its place in the task's file list (이전/다음 파일)
 let diffNav = null;
+let gitFs = null; // the svnwt-git file system (its blob cache, read ahead by warmChanges)
 /**
  * The tab the user is in. With a diff in a separate window VS Code keeps reporting the main window's group as
  * the active one, while activeTextEditor is the diff's editor: prefer the diff tab that shows that editor.
@@ -613,6 +617,32 @@ async function showChanges(taskId, label, resources) {
   await vscode.commands.executeCommand('vscode.changes', label, resources);
   updateDiffNavContext();
 }
+/**
+ * Base, tip and changed files of a task for its diffs: the cached view the review reads (no git process while
+ * nothing moved; taskInfo would also run git status every time, a lag on each file Alt+↓ / Alt+↑ crosses into).
+ */
+async function diffRange(taskId) {
+  const { scope, task } = service.resolveTask(taskId);
+  let v = { files: [] };
+  try { v = await service._rangeView(scope, task); } catch (e) { if (task.status !== 'archived') throw e; }
+  return { scope, task, base: v.base, tip: v.tip, files: v.files || [] };
+}
+/**
+ * Read ahead what the next Alt+↓ / Alt+↑ needs: the change lines of the diff on screen and, for the step past its
+ * last change, those of the next file and its left side (the GitFs cache).
+ */
+async function warmChanges() {
+  const nav = diffNav;
+  if (!nav || !nav.files[nav.index]) return;
+  try {
+    await changesOf(nav);
+    if (nav.files.length < 2 || diffNav !== nav) return;
+    const next = Object.assign({}, nav, { index: (nav.index + 1) % nav.files.length });
+    const r = await diffRange(nav.taskId);
+    const u = diffUris(r.scope, r.task, r.base, next.files[next.index], r.tip, false);
+    await Promise.all([changesOf(next), gitFs && gitFs._read(u.left), gitFs && r.task.status === 'archived' && u.right.scheme === SCHEME && gitFs._read(u.right)]);
+  } catch (_) { /* only a read ahead */ }
+}
 /** Make diffNav the diff of the active tab (the user may have switched to another diff tab). */
 async function syncDiffNav() {
   const k = taskDiffOf(activeTab());
@@ -622,26 +652,27 @@ async function syncDiffNav() {
     const all = service.listTasks({ scope: scope.id, includeArchived: true }).filter((t) => String(t.no) === k.no);
     const task = all.find((t) => t.status !== 'archived') || all[0];
     if (!task) return false;
-    const info = await service.taskInfo(task.id, { checkSvn: false });
-    const files = info.files || [];
+    const info = await diffRange(task.id);
+    const files = info.files;
     let idx = files.findIndex((f) => diffUris(scope, task, info.base, f, info.tip, k.edit).right.toString() === k.right);
     if (idx < 0) idx = files.findIndex((f) => (f.from || f.path) === k.rel || f.path === k.rel);
     if (idx < 0) return false;
     diffNav = { taskId: task.id, files, index: idx, right: k.right, left: k.left, fresh: false, edit: k.edit };
+    warmChanges();
     return true;
   } catch (_) { return false; }
 }
 
 async function openFileDiff(taskId, f, opts = {}) {
-  const { scope, task } = service.resolveTask(taskId);
-  const info = await service.taskInfo(task.id, { checkSvn: false });
-  const files = info.files || [];
+  const info = await diffRange(taskId);
+  const { scope, task, files } = info;
   const idx = Math.max(0, files.findIndex((x) => x.path === f.path));
   const uris = diffUris(scope, task, info.base, f, info.tip, opts.edit);
   const { right } = uris;
   // opts.since: a tip the file was marked 확인함 at (src/ext/viewed.js): what changed after that
   const left = opts.since ? GitFs.uri(scope.id, opts.since, f.path) : uris.left;
   diffNav = { taskId: task.id, files, index: idx, right: right.toString(), left: left.toString(), fresh: !opts.at, edit: !!opts.edit };
+  warmChanges();
   let where;
   let detach = false;
   const own = diffPlacement() === 'window' ? detachedDiffGroup() : null;
@@ -675,9 +706,8 @@ async function stepDiff(delta, edge) {
   const n = diffNav.files.length;
   const i = (diffNav.index + delta + n) % n;
   const f = diffNav.files[i];
-  // stay in the group the current diff is in
-  const { scope, task } = service.resolveTask(diffNav.taskId);
-  const info = await service.taskInfo(task.id, { checkSvn: false });
+  const info = await diffRange(diffNav.taskId);
+  const { scope, task } = info;
   // the edit mode stays on while walking the files in its tab
   const edit = !!diffNav.edit;
   const { left, right } = diffUris(scope, task, info.base, f, info.tip, edit);
@@ -685,12 +715,13 @@ async function stepDiff(delta, edge) {
   const cur = diffNav.right;
   const home = vscode.window.tabGroups.all.find((g) => g.tabs.some((t) => t.input instanceof vscode.TabInputTextDiff && t.input.modified.toString() === cur));
   diffNav = { taskId: task.id, files: info.files, index: i, right: right.toString(), left: left.toString(), fresh: true, edit };
+  const hunks = changesOf(diffNav); // read while the diff opens
   await vscode.commands.executeCommand('vscode.diff', left, right, diffLabel(scope, task, f, i, n, right),
     { preview: true, viewColumn: home ? home.viewColumn : vscode.ViewColumn.Active });
   if (right.scheme === 'file') unsaved.warnStale({ uri: right }, { force: true });
   updateDiffNavContext();
   if (n > 1 && ((delta > 0 && i === 0) || (delta < 0 && i === n - 1))) vscode.window.setStatusBarMessage(delta > 0 ? '첫 파일로 돌아왔습니다.' : '마지막 파일로 넘어갔습니다.', 3000);
-  if (edge) await gotoChange(edge);
+  if (edge) await gotoChange(edge, hunks);
 }
 
 /** The diff's text editor that has the focus (either side), once the diff opened. */
@@ -711,9 +742,9 @@ function revealChange(ed, h) {
   diffNav.fresh = false;
 }
 const changesOf = (nav) => { const f = nav.files[nav.index]; return service.changeLines(nav.taskId, f.path, f.from).catch(() => []); };
-async function gotoChange(edge) {
+async function gotoChange(edge, pending) {
   const ed = await diffEditor();
-  const hunks = await changesOf(diffNav);
+  const hunks = await (pending || changesOf(diffNav));
   if (ed && hunks.length) revealChange(ed, edge === 'last' ? hunks[hunks.length - 1] : hunks[0]);
 }
 /** 다음/이전 변경 (Alt+↓ / Alt+↑): past the last change of a file it continues in the next file. */
@@ -762,7 +793,7 @@ async function setDiffEdit(edit, { legacy = false } = {}) {
       if (!(await doc.save())) { vscode.window.showWarningMessage(`${path.basename(doc.fileName)}: 저장하지 못해 편집 모드로 남습니다.`); return; }
       vscode.window.setStatusBarMessage(`${path.basename(doc.fileName)} 저장함`, 3000);
     }
-    const info = await service.taskInfo(task.id, { checkSvn: false });
+    const info = await diffRange(task.id);
     const { left, right } = diffUris(scope, task, info.base, f, info.tip, edit);
     if (right.toString() === k.right) return;
     const shown = vscode.window.visibleTextEditors.find((e) => e.document.uri.toString() === k.right);
@@ -2570,7 +2601,8 @@ async function activate(ctx) {
     syncSelectCount();
   }));
   ctx.subscriptions.push(taskView.onDidChangeSelection((e) => { if (e.selection.length) treeTaskId = taskIdOf(e.selection[0]); }));
-  ctx.subscriptions.push(vscode.workspace.registerFileSystemProvider(SCHEME, new GitFs(service), { isReadonly: true, isCaseSensitive: true }));
+  gitFs = new GitFs(service);
+  ctx.subscriptions.push(vscode.workspace.registerFileSystemProvider(SCHEME, gitFs, { isReadonly: true, isCaseSensitive: true }));
   visualStudio = createVisualStudio({ vscode, service, log, pickTask, entry: () => setup.visualStudioEntry(ctx) });
   registerCommands(ctx);
   registerMcp(ctx);

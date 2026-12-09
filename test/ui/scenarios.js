@@ -159,9 +159,17 @@ async function scenarios(d, ctx) {
     assert(r, 'no "…" button in the diff title bar');
     await d.mouse('mousePressed', r.x, r.y); await d.mouse('mouseReleased', r.x, r.y);
     await d.waitFor(`[...document.querySelectorAll('.context-view .monaco-menu .action-label')].some((e) => e.textContent.includes(${JSON.stringify(text)}))`, 5000, `"…" menu entry ${text}`);
+    // the menu can grow after it opened (남은 파일 / 보류 come with a context key set a moment later): click once the
+    // entry stopped moving (a click on the way landed on a separator and left the menu open)
+    for (let i = 0, at = null, still = 0; i < 30 && still < 2; i++) {
+      const p = await d.rect('.context-view .monaco-menu .action-label', text);
+      still = p && at && Math.abs(p.y - at.y) < 1 ? still + 1 : 0;
+      at = p;
+      await sleep(150);
+    }
     await d.click('.context-view .monaco-menu .action-label', text);
   };
-  await step({ scenario: S2, action: '리뷰 화면에서 변경 파일 클릭', expect: '리뷰 화면과 같은 탭 그룹에 전체 폭 diff (좌우 비교), 제목줄에 이전/다음 파일 · 리뷰 화면 · 편집 모드' }, async () => {
+  await step({ scenario: S2, action: '리뷰 화면에서 변경 파일 클릭', expect: '리뷰 화면과 같은 탭 그룹에 전체 폭 diff (좌우 비교), 제목줄에 다음 파일 · 리뷰 화면 · 편집 모드 (이전 파일은 … 메뉴)' }, async () => {
     await d.webview(`(doc) => { doc.querySelector('tr.file').click(); return true; }`, 8000, P.sub);
     const g = await activeDiff(/main\.cpp .*1\/3/);
     assert(g.tabs.some((t) => /add sub function/.test(t)), 'diff not in the review group: ' + JSON.stringify(g.tabs));
@@ -178,13 +186,14 @@ async function scenarios(d, ctx) {
     for (let i = 0; i < 30 && !(await groupsNow()).some((x) => x.sbs); i++) await sleep(250);
     assert((await groupsNow()).some((x) => x.sbs), 'diff is not side by side');
     const btns = await titleButtons();
-    assert(btns.length >= 4, JSON.stringify(btns));
+    // at most 7 extension buttons fit: 이전 변경 파일 is in the "…" menu
+    for (const re of [/^다음 변경 파일/, /^리뷰 화면으로/, /^편집 모드/]) assert(btns.some((x) => re.test(x)), JSON.stringify(btns));
     return { note: `탭 그룹: ${g.tabs.join(' | ')} · 버튼: ${btns.join(', ')}` };
   });
-  await step({ scenario: S2, action: 'diff 제목줄 버튼 툴팁', expect: '이전/다음 변경 · 이전/다음 파일 · 리뷰 화면 버튼에 단축키가 함께 표시됨 (Alt+↑/↓, Alt+Shift+↑/↓, Esc)' }, async () => {
+  await step({ scenario: S2, action: 'diff 제목줄 버튼 툴팁', expect: '이전/다음 변경 · 다음 파일 · 리뷰 화면 버튼에 단축키가 함께 표시됨 (Alt+↑/↓, Alt+Shift+↓, Esc)' }, async () => {
     const labels = await d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].map((a) => a.getAttribute('aria-label') || a.getAttribute('title') || '').filter(Boolean)`);
     const find = (re) => labels.find((x) => re.test(x)) || '';
-    const want = [[/^다음 변경 \(/, /\(Alt\+DownArrow\)$/], [/^이전 변경 \(/, /\(Alt\+UpArrow\)$/], [/^다음 변경 파일/, /\(Shift\+Alt\+DownArrow\)$/], [/^이전 변경 파일/, /\(Shift\+Alt\+UpArrow\)$/], [/^편집 모드/, /\(Alt\+E\)$/]];
+    const want = [[/^다음 변경 \(/, /\(Alt\+DownArrow\)$/], [/^이전 변경 \(/, /\(Alt\+UpArrow\)$/], [/^다음 변경 파일/, /\(Shift\+Alt\+DownArrow\)$/], [/^편집 모드/, /\(Alt\+E\)$/]];
     for (const [name, key] of want) assert(key.test(find(name)), `no key in tooltip ${name}: ${JSON.stringify(labels)}`);
     return { note: labels.filter((x) => /변경|리뷰 화면/.test(x)).join(' · ') };
   });
@@ -235,11 +244,23 @@ async function scenarios(d, ctx) {
     await d.key('z', { ctrl: true });
     for (let i = 0; i < 20 && await dirty(); i++) await sleep(150);
     assert(!(await dirty()), 'undo did not restore the file');
+    // in the edit mode Alt+↓ is the editor's own move line, not the next change
+    const before = await rightText();
+    await d.key('ArrowDown', { alt: true });
+    for (let i = 0; i < 20 && !(await dirty()); i++) await sleep(150);
+    const moved = await groupsNow();
+    assert(await dirty() && (await rightText()) !== before, 'Alt+↓ in the edit mode did not move the line');
+    assert(moved.some((x) => /main\.cpp .*1\/3\) — 편집/.test(x.active)), 'Alt+↓ in the edit mode left the file: ' + JSON.stringify(moved.map((x) => x.active)));
+    await d.key('z', { ctrl: true });
+    for (let i = 0; i < 20 && await dirty(); i++) await sleep(150);
+    assert(!(await dirty()), 'undo did not restore the moved line');
     await d.key('e', { alt: true });
     let g2 = null;
-    for (let i = 0; i < 30; i++) { await sleep(250); g2 = (await groupsNow()).find((x) => /main\.cpp .*1\/3\)/.test(x.active) && !/편집/.test(x.active)); if (g2) break; }
+    // the read-only diff opens first, then the edit tab (a kept tab) is closed: wait for both
+    const oneDiff = (g) => g.tabs.filter((t) => /↔/.test(t)).length === 1;
+    for (let i = 0; i < 30; i++) { await sleep(250); g2 = (await groupsNow()).find((x) => /main\.cpp .*1\/3\)/.test(x.active) && !/편집/.test(x.active)); if (g2 && oneDiff(g2)) break; }
     assert(g2, 'still in the edit mode: ' + JSON.stringify((await groupsNow()).map((x) => x.active)));
-    assert(g2.tabs.filter((t) => /↔/.test(t)).length === 1, 'one diff tab: ' + g2.tabs.join(' | '));
+    assert(oneDiff(g2), 'one diff tab: ' + g2.tabs.join(' | '));
     const aria = await d.eval(`([...document.querySelectorAll('.editor-group-container .tab.active')].map((x) => x.getAttribute('aria-label') || '').find((x) => /↔/.test(x)) || '')`);
     assert(/preview/.test(aria), 'the diff is no longer a preview tab: ' + aria);
     const b2 = await modeButtons();
