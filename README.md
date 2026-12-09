@@ -163,6 +163,7 @@ scripts\run-ui-test.cmd            # 격리 VS Code 를 CDP 로 조작하는 UI 
 test\agent.js                      # 에이전트 루프 (가짜 모델, 실제 SVN 저장소)
 test\svn-watch.js, test\notify.js  # 백그라운드 SVN 확인, 지난 알림의 버튼 (VS Code 없이)
 test\agents-window.js              # Agents 창 구분·작업 목록 행·세션의 작업·argv.json (VS Code 없이)
+test\gitfs-follow.js               # 보기 전용 diff 가 worktree 파일 변경을 따라가는지 (VS Code 없이)
 test\chat-attach.js                # 채팅 입력란에 맥락 넣기, 백그라운드 에이전트로 보내기 (VS Code 없이)
 test\participant.js                # @svnwt 채팅 참가자·Chat 세션 목록 등록 (VS Code 없이)
 test\viewed.js                     # 확인 / 보류 표시: blob 비교, 새 커밋·rebase 뒤 확인 후 바뀜 (VS Code 없이)

@@ -2627,7 +2627,7 @@ async function activate(ctx) {
   }));
   ctx.subscriptions.push(taskView.onDidChangeSelection((e) => { if (e.selection.length) treeTaskId = taskIdOf(e.selection[0]); }));
   gitFs = new GitFs(service);
-  ctx.subscriptions.push(vscode.workspace.registerFileSystemProvider(SCHEME, gitFs, { isReadonly: true, isCaseSensitive: true }));
+  ctx.subscriptions.push(gitFs, vscode.workspace.registerFileSystemProvider(SCHEME, gitFs, { isReadonly: true, isCaseSensitive: true }));
   visualStudio = createVisualStudio({ vscode, service, log, pickTask, entry: () => setup.visualStudioEntry(ctx) });
   registerCommands(ctx);
   registerMcp(ctx);

@@ -12,7 +12,7 @@ const SCHEME = 'svnwt-git';
  * diff editor compares the two paths: different ones are shown as a rename ("R", both paths, the old one struck out).
  * Third form (uriWork): a task's worktree file as it is on disk, read-only. The right side of a task diff until
  * the user turns on the edit mode (then the diff is opened on the file itself). Read from disk on every request and
- * watched, so the diff follows what the agent writes.
+ * watched from the first read on (see _follow), so the diff follows what the agent writes.
  * Using a FileSystemProvider (bytes) lets VS Code apply its own encoding detection (CP949/UTF-8).
  */
 class GitFs {
@@ -22,6 +22,9 @@ class GitFs {
     this.onDidChangeFile = this._emitter.event;
     this.cache = new Map();
     this.bytes = 0;
+    this.following = new Map(); // worktree file (see _key) -> { uri, watcher, timer, refs }
+    const closed = vscode.workspace && vscode.workspace.onDidCloseTextDocument;
+    this._closeSub = closed ? closed.call(vscode.workspace, (doc) => { if (this.following.size && doc.uri.scheme === SCHEME) this._settle(this._key(doc.uri)); }) : null;
   }
 
   static uri(scopeId, rev, rel) {
@@ -92,27 +95,71 @@ class GitFs {
     return data;
   }
 
+  /** One worktree file, however its URI is spelled. */
+  _key(uri) {
+    const p = this._parse(uri);
+    return p.work ? `${p.scopeId}\n${p.work}\n${p.rel}`.toLowerCase() : null;
+  }
+
   /**
-   * Blobs never change. A worktree file: its folder is watched (git and editors replace a file by renaming a new
-   * one over it, which a watch on the file itself loses), one event per burst of writes.
+   * Watches the worktree file behind `uri` and reports its changes. Started by the first read, not only by watch():
+   * VS Code asks for a watch only for a file that has an editor of its own, so the files inside the multi-file diff
+   * were never watched and that diff kept showing the file as it was when opened.
+   * The folder is watched (git and editors replace a file by renaming a new one over it, which a watch on the file
+   * itself loses), one event per burst of writes. The watch ends with the last document of the file (_settle).
    */
+  _follow(uri, file) {
+    const key = this._key(uri);
+    let f = this.following.get(key);
+    if (f) { f.uri = uri; return f; }
+    f = { uri, watcher: null, timer: null, refs: 0 };
+    const name = path.basename(file).toLowerCase();
+    try {
+      f.watcher = fs.watch(path.dirname(file), { persistent: false }, (_ev, changed) => {
+        if (changed && String(changed).toLowerCase() !== name) return;
+        clearTimeout(f.timer);
+        f.timer = setTimeout(() => {
+          if (this._settle(key)) this._emitter.fire(driveCases(f.uri).map((u) => ({ type: vscode.FileChangeType.Changed, uri: u })));
+        }, 150);
+      });
+      f.watcher.on('error', () => {});
+    } catch (_) { return f; } // folder gone: nothing to watch, tried again on the next read
+    this.following.set(key, f);
+    // a read that opens no document (or one that fails) must not leave the folder watched
+    const t = setTimeout(() => this._settle(key), 10000);
+    if (t.unref) t.unref();
+    return f;
+  }
+
+  /** Stops watching a file that neither VS Code (watch) nor an open document needs. True while it is still watched. */
+  _settle(key) {
+    const f = this.following.get(key);
+    if (!f) return false;
+    const docs = (vscode.workspace && vscode.workspace.textDocuments) || [];
+    if (f.refs > 0 || docs.some((d) => !d.isClosed && d.uri.scheme === SCHEME && this._key(d.uri) === key)) return true;
+    this.following.delete(key);
+    clearTimeout(f.timer);
+    if (f.watcher) try { f.watcher.close(); } catch (_) { /* closed */ }
+    return false;
+  }
+
+  /** Blobs never change. A worktree file: see _follow. */
   watch(uri) {
     let file = null;
     try { file = this._workFile(uri); } catch (_) { /* task gone */ }
     if (!file) return new vscode.Disposable(() => {});
-    const name = path.basename(file).toLowerCase();
-    let timer = null;
-    let w = null;
-    try {
-      w = fs.watch(path.dirname(file), { persistent: false }, (_ev, changed) => {
-        if (changed && String(changed).toLowerCase() !== name) return;
-        clearTimeout(timer);
-        timer = setTimeout(() => this._emitter.fire([{ type: vscode.FileChangeType.Changed, uri }]), 150);
-      });
-      w.on('error', () => {});
-    } catch (_) { /* folder gone: nothing to watch */ }
-    return new vscode.Disposable(() => { clearTimeout(timer); if (w) try { w.close(); } catch (_) { /* closed */ } });
+    const key = this._key(uri);
+    const f = this._follow(uri, file);
+    f.refs++;
+    return new vscode.Disposable(() => { f.refs--; this._settle(key); });
   }
+
+  dispose() {
+    for (const f of this.following.values()) { clearTimeout(f.timer); if (f.watcher) try { f.watcher.close(); } catch (_) { /* closed */ } }
+    this.following.clear();
+    if (this._closeSub) this._closeSub.dispose();
+  }
+
 
   async stat(uri) {
     const file = this._workFile(uri);
@@ -129,6 +176,7 @@ class GitFs {
   async readFile(uri) {
     const file = this._workFile(uri);
     if (!file) return this._read(uri);
+    this._follow(uri, file);
     try { return new Uint8Array(await fs.promises.readFile(file)); } catch (_) { throw vscode.FileSystemError.FileNotFound(uri); }
   }
   createDirectory() { throw vscode.FileSystemError.NoPermissions(); }
@@ -137,4 +185,16 @@ class GitFs {
   rename() { throw vscode.FileSystemError.NoPermissions(); }
 }
 
-module.exports = { GitFs, SCHEME };
+/**
+ * `uri` with the drive letter in both cases. VS Code passes a Windows path to the provider in either case ("/C:/…"
+ * when it asks for a watch, "/c:/…" for the open document) and, the provider being case sensitive, a change event
+ * reaches the document only when its path is spelled exactly the same.
+ */
+function driveCases(uri) {
+  const m = /^\/([a-zA-Z]):/.exec(uri.path);
+  if (!m) return [uri];
+  const other = m[1] === m[1].toLowerCase() ? m[1].toUpperCase() : m[1].toLowerCase();
+  return [uri, uri.with({ path: '/' + other + uri.path.slice(2) })];
+}
+
+module.exports = { GitFs, SCHEME, driveCases };
