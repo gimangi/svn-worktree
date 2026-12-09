@@ -7,8 +7,8 @@
  * command. What svnwt does differently in that window:
  * - the task list is a quick pick (svnwt.showTasks, rows from taskListRows below); the review panel, diffs and
  *   notifications work as in an editor window
- * - a chat request about a task goes into the session on screen (toShownSession below; the review and the diffs are
- *   tabs of that session), any other request starts a new session of the window (newSession below)
+ * - svnwt starts no session there and sends nothing into one: a request from a svnwt screen goes into the input of
+ *   the session on screen, as in an editor window (attachToChat in extension.js)
  * - worktree folders are not added to the workspace: the window owns its folder list (one folder per session)
  * - the title bar of a session shows a button for the session's task (menu agents/changes/actions/primary in
  *   package.json, context key svnwt.sessionTask from sessionTarget / sessionContext below): VS Code draws the first
@@ -22,26 +22,11 @@ const { scopeWcState, taskRow } = require('./taskRow');
 
 /** The window's workspace is this file in the user data folder, whatever folder the shown session has. */
 const WORKSPACE_FILE = 'agent-sessions.code-workspace';
-/** "New Session": args { prompt, prefillPrompt } start it in the folder and session type of the shown session. */
-const NEW_SESSION_CMD = 'workbench.action.sessions.newChat';
-/** Types into (or sends to) the chat of the session on screen: { query, isPartialQuery }. */
-const SHOWN_SESSION_CMD = 'workbench.action.chat.open';
 
 function isAgentsWindow(vscode) {
   const f = vscode.workspace.workspaceFile;
   if (!f || f.scheme !== 'file') return false;
   return path.basename(f.fsPath || f.path || '').toLowerCase() === WORKSPACE_FILE;
-}
-
-/**
- * A new session with the request; `prefill` leaves it in the input box for the user to finish.
- * @returns {Promise<boolean>} false: not the Agents window, or the command is not there (another VS Code version)
- */
-async function newSession(vscode, prompt, { prefill = false } = {}) {
-  if (!isAgentsWindow(vscode)) return false;
-  if (!(await vscode.commands.getCommands(true)).includes(NEW_SESSION_CMD)) return false;
-  await vscode.commands.executeCommand(NEW_SESSION_CMD, prefill ? { prompt, prefillPrompt: true } : { prompt });
-  return true;
 }
 
 /**
@@ -60,6 +45,7 @@ function taskListRows(service, { offerButtons = false } = {}) {
     ];
   }
   let archived = 0;
+  let committed = 0;
   let live = 0;
   for (const s of scopes) {
     rows.push({ kind: 'separator', label: `${s.id} · SVN r${s.revision}` });
@@ -72,7 +58,12 @@ function taskListRows(service, { offerButtons = false } = {}) {
     }
     const one = { scope: s }; // what the tree passes for a scope node
     if (!tasks.length) rows.push({ kind: 'action', command: 'svnwt.agent.newTask', args: [one], label: '작업 없음. 새 작업 만들기', icon: ['info'] });
-    try { archived += service.listArchived({ scope: s.id }).length; } catch (_) { /* none */ }
+    committed += tasks.filter((t) => t.committedAt).length;
+    try {
+      const old = service.listArchived({ scope: s.id });
+      archived += old.length;
+      committed += old.filter((t) => t.committedAt).length;
+    } catch (_) { /* none */ }
   }
   const only = scopes.length === 1 ? [{ scope: scopes[0] }] : []; // several scopes: the command asks which
   rows.push({ kind: 'separator', label: '' });
@@ -84,6 +75,8 @@ function taskListRows(service, { offerButtons = false } = {}) {
   let rules = 0;
   try { rules = service.listRules().length; } catch (_) { /* none */ }
   rows.push({ kind: 'action', command: 'svnwt.openRulesFile', label: '규칙 지침 파일 열기', description: `규칙 ${rules}개`, icon: ['law'] });
+  // the tree's "사용 요약" node: once a task was committed to SVN
+  if (committed) rows.push({ kind: 'action', command: 'svnwt.showUsage', label: '사용 요약', description: `SVN 커밋 ${committed}개`, icon: ['graph'] });
   if (offerButtons) rows.push({ kind: 'action', command: 'svnwt.agent.enableAgentsButtons', label: '제목 표시줄에 svnwt 버튼 표시 (실험)', description: '리뷰 열기 · 로컬에 반영 · 커밋 준비', icon: ['beaker'] });
   return rows;
 }
@@ -126,29 +119,4 @@ function sessionContext(service, target) {
   return taskRow(service, target.scope, target.task, tasks, scopeWcState(service, target.scope.id)).contextValue;
 }
 
-/**
- * Whether a request about `task` belongs in the session on screen rather than in a new one. The review and the diffs
- * are tabs of the shown session, so a question asked from them continues that conversation. A new session only when
- * the shown one is clearly about something else: its folder is no scope at all, or it is another task's (that task's
- * worktree, or a scope whose one open task is another one).
- * @param {{kind:string, task?:object}} target sessionTarget of the shown session
- */
-function requestInShownSession(target, task) {
-  if (!target || target.kind === 'none') return false;
-  return !(target.kind === 'task' && task && target.task.id !== task.id);
-}
-
-/**
- * The request into the session on screen (the new-session screen: it starts that session); `prefill` leaves it in
- * the input box. The Agents window registers the chat widget of the shown session for this command (checked with
- * 1.148: sessions.activeSessionChatRevealer). No mode argument: `ask` / `edit` are refused in that window.
- * @returns {Promise<boolean>} false: not the Agents window, or the command is not there
- */
-async function toShownSession(vscode, prompt, { prefill = false } = {}) {
-  if (!isAgentsWindow(vscode)) return false;
-  if (!(await vscode.commands.getCommands(true)).includes(SHOWN_SESSION_CMD)) return false;
-  await vscode.commands.executeCommand(SHOWN_SESSION_CMD, prefill ? { query: prompt, isPartialQuery: true } : { query: prompt });
-  return true;
-}
-
-module.exports = { WORKSPACE_FILE, NEW_SESSION_CMD, SHOWN_SESSION_CMD, isAgentsWindow, newSession, toShownSession, requestInShownSession, taskListRows, sessionTarget, sessionContext };
+module.exports = { WORKSPACE_FILE, isAgentsWindow, taskListRows, sessionTarget, sessionContext };

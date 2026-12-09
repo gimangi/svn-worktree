@@ -4,7 +4,7 @@ const path = require('path');
 const fs = require('fs');
 
 // the state name, description and icon of a task row: shared with the task list quick pick
-const { STATUS_LABEL, stateLabel, scopeWcState, taskRow, archiveBlock } = require('./taskRow');
+const { STATUS_LABEL, stateLabel, scopeWcState, taskRow, usageRows, archiveBlock } = require('./taskRow');
 // longer wording for tooltips / review header
 const STATUS_TEXT = {
   active: 'worktree에서 작업 중',
@@ -53,6 +53,18 @@ class TaskTree {
           it.id = 'rules';
           return { kind: 'rules', item: it };
         };
+        // What using it has added up to, once there is something to show: the first SVN commit of a task.
+        // The row itself costs nothing (task files the scope rows read anyway); the numbers are read when it is opened.
+        const usageNode = () => {
+          const done = scopes.reduce((n, s) => n + this.service.listTasks({ scope: s.id, includeArchived: true }).filter((t) => t.committedAt).length, 0);
+          if (!done) return [];
+          const it = new vscode.TreeItem('사용 요약', vscode.TreeItemCollapsibleState.Collapsed);
+          it.description = `SVN 커밋 ${done}개`;
+          it.tooltip = '이 PC에서 svnwt로 진행한 작업을 집계합니다.';
+          it.iconPath = new vscode.ThemeIcon('graph');
+          it.id = 'usage';
+          return [{ kind: 'usage', item: it }];
+        };
         return [...scopes.map((s) => {
           const it = new vscode.TreeItem(s.id, vscode.TreeItemCollapsibleState.Expanded);
           it.description = `SVN r${s.revision}`;
@@ -61,7 +73,16 @@ class TaskTree {
           it.contextValue = 'scope';
           it.resourceUri = vscode.Uri.file(s.svnPath);
           return { kind: 'scope', scope: s, item: it };
-        }), rulesNode()];
+        }), rulesNode(), ...usageNode()];
+      }
+      if (el.kind === 'usage') {
+        return usageRows(this.service.usageSummary()).map((r) => {
+          const it = new vscode.TreeItem(r.label);
+          it.description = r.description;
+          it.iconPath = new vscode.ThemeIcon(r.icon);
+          it.tooltip = r.tooltip;
+          return { kind: 'hint', item: it };
+        });
       }
       if (el.kind === 'rules') {
         const out = this.service.listRules().slice().reverse().map((r) => {
@@ -182,10 +203,16 @@ class TaskTree {
           tail.push({ kind: 'archive', scope: el.scope, item: it });
         }
         if (!tasks.length) {
+          // no task yet: the two ways to start one, the usual one (hand it to the agent) first
+          const ag = new vscode.TreeItem('에이전트에게 작업 맡기기…');
+          ag.tooltip = '작업과 worktree를 만들고 할 일을 에이전트에게 보냅니다. working copy는 바뀌지 않습니다.';
+          ag.command = { command: 'svnwt.agent.newTask', title: '에이전트에게 새 작업 맡기기', arguments: [el] };
+          ag.iconPath = new vscode.ThemeIcon('sparkle');
           const it = new vscode.TreeItem('작업 없음. 눌러서 새 작업 만들기');
+          it.tooltip = '작업과 worktree만 만듭니다. 직접 고치거나 Copilot Chat으로 진행합니다.';
           it.command = { command: 'svnwt.createTask', title: '새 작업', arguments: [el] };
-          it.iconPath = new vscode.ThemeIcon('info');
-          return [{ kind: 'hint', item: it }, ...tail];
+          it.iconPath = new vscode.ThemeIcon('add');
+          return [{ kind: 'hint', item: ag }, { kind: 'hint', item: it }, ...tail];
         }
         // what is on the scope's working copy now: a task applied for a local test, or a prepared commit (one small file each)
         const wc = scopeWcState(this.service, el.scope.id);

@@ -20,8 +20,9 @@ const unsaved = require('./unsaved');
 const { createNotify, createTaskStates } = require('./notify');
 const { shortStep, shortCommand } = require('./steps');
 const agentsWindow = require('./agentsWindow');
+const chatAttach = require('./chatAttach');
+const { RULES_FIRST, taskRequestText } = chatAttach;
 const { archiveCandidates } = require('./taskRow');
-const windowRelay = require('./windowRelay');
 const proposedApi = require('./proposedApi');
 const { createSelfUpdate } = require('./selfUpdate');
 const { createHousekeeping } = require('./housekeeping');
@@ -79,11 +80,6 @@ function syncSessionTask() {
   if (v === sessionCtx) return;
   sessionCtx = v;
   vscode.commands.executeCommand('setContext', 'svnwt.sessionTask', v);
-}
-/** Agents window: a request about `task` goes into the session on screen (agentsWindow.requestInShownSession). */
-function inShownSession(task) {
-  syncSessionTask();
-  return agentsWindow.requestInShownSession(sessionTgt, task);
 }
 /** @returns {object|null} null in an editor window, and when the session's folder is no scope / has several open tasks */
 function sessionTask() {
@@ -146,9 +142,9 @@ function syncWelcome() {
   let none = false;
   try { none = !service.listScopes().length; } catch (_) { /* unreadable: not "no scope" */ }
   if (none === noScope) return;
+  vscode.commands.executeCommand('setContext', 'svnwt.hasScope', !none);
   noScope = none;
   vscode.commands.executeCommand('setContext', 'svnwt.noScope', none);
-  syncChatTypeItem();
 }
 
 async function withProgress(title, fn) {
@@ -203,7 +199,7 @@ function addToWorkspace(task) {
 /**
  * Adding a folder to a window that has a single folder (or none) open turns the window into an "Untitled (Workspace)"
  * and VS Code restarts the extension host for it: whatever this code was about to do next (open the review, ask
- * "Copilot으로 진행", start the agent) never happens, and notifications already shown lose their buttons.
+ * "채팅에 첨부", start the agent) never happens, and notifications already shown lose their buttons.
  * A window that already is a workspace (workspaceFile set) just gets the folder.
  */
 const RESUME_KEY = 'svnwt.resumeAfterRestart';
@@ -238,16 +234,16 @@ async function addToWorkspaceThen(task, then) {
 /** "작업 #N 을 만들었습니다" with what to do next (also shown again after the restart above). */
 function offerCreated(t, { added, title, description }) {
   const agents = agentsWindow.isAgentsWindow(vscode); // no worktree folders in that window's workspace
-  const actions = ['Copilot으로 진행', ...(added || agents ? [] : ['작업 영역에 추가']), '새 창에서 열기'];
+  const actions = ['채팅에 첨부', ...(added || agents ? [] : ['작업 영역에 추가']), '새 창에서 열기'];
   unlessStale(vscode.window.showInformationMessage(
     `#${t.no} "${t.title}" 작업을 ${added ? '만들고 worktree를 작업 영역에 추가했습니다.' : '만들었습니다.'}`, ...actions), () => taskState.open(t)).then(async (a) => {
     if (a === '작업 영역에 추가') addToWorkspace(t);
     if (a === '새 창에서 열기') vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(t.workPath), { forceNewWindow: true });
-    if (a === 'Copilot으로 진행') {
-      // the chat needs the folder; in a single-folder window that restarts the host, and the request follows then
+    if (a === '채팅에 첨부') {
+      // the chat needs the folder; in a single-folder window that restarts the host, and the text follows then
       const q = `svnwt 작업 ${t.id} (worktree: ${t.workPath}) 를 진행해줘. ${RULES_FIRST} 목표: ${title || t.title}${description ? ' — ' + description : ''}`;
       if (!added && !agents && !(await addToWorkspaceThen(t, { kind: 'copilot', query: q }))) return;
-      await openChat(q);
+      await attachToChat(q);
     }
   }, (e) => log(`새 작업 알림: ${e.message}`));
 }
@@ -266,7 +262,7 @@ async function resumeAfterRestart(ctx, agentReady) {
     try {
       ReviewPanel.show(ctxApi, t.id, { preserveFocus: r.kind !== 'agent' });
       if (r.kind === 'created') offerCreated(t, { added: true, title: r.title, description: r.description });
-      else if (r.kind === 'copilot') await openChat(r.query);
+      else if (r.kind === 'copilot') await attachToChat(r.query);
       else if (r.kind === 'agent') { const a = await agentReady; if (a) await a.runBackground(t.id, r.prompt); }
       else if (r.kind === 'chat') {
         // the chat request was cut off by the restart: it cannot be continued from here, only asked again
@@ -902,9 +898,19 @@ async function askAboutSelection() {
   });
   if (!asked) return;
   const { text } = asked;
-  const hunks = svnSide ? '' : await hunksAround(task.id, rel, from, to);
   const lang = ed.document.languageId || '';
   const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}\n… (생략)` : s);
+  if (asked.chat) {
+    // the chat gets where it is (and the lines themselves as an attachment); what to do with it is typed there.
+    // The SVN side is no file on disk: its lines go in as text.
+    const file = path.join(task.workPath, ...rel.split('/'));
+    const lines = `파일 \`${rel}\` ${from}${to !== from ? `-${to}` : ''}행${side}`;
+    const body = svnSide ? [`${lines}:`, '\`\`\`' + lang, clip(code, 6000), '\`\`\`', ''].join('\n') : `${lines}: `;
+    const range = new vscode.Range(from - 1, 0, to - 1, ed.document.lineAt(Math.min(to, ed.document.lineCount) - 1).text.length);
+    await sendTaskRequest(task, body, { files: svnSide ? [] : [{ uri: vscode.Uri.file(file), range }] });
+    return;
+  }
+  const hunks = svnSide ? '' : await hunksAround(task.id, rel, from, to);
   const prompt = [
     `[리뷰 중 요청] 파일 \`${rel}\` ${from}${to !== from ? `-${to}` : ''}행${side} (worktree: ${path.join(task.workPath, ...rel.split('/'))})`,
     '',
@@ -917,108 +923,26 @@ async function askAboutSelection() {
     `요청: ${text}`,
     '(질문이면 코드를 고치지 말고 답만. 고치라는 요청이면 이 작업 worktree 에서 고치고 커밋)',
   ].join('\n');
-  await sendTaskRequest(task, prompt, { here: asked.here });
+  await sendTaskRequest(task, prompt);
 }
+
+// Requests from a svnwt screen for the chat or the background agent: src/ext/chatAttach.js says what goes where.
+const asksBackground = () => chatAttach.asksBackground(vscode);
+const attachToChat = (text, { files } = {}) => chatAttach.attachToChat(vscode, text, { files, log });
+const askRequestText = (task, opts) => chatAttach.askRequestText(vscode, task, opts);
+const sendTaskRequest = (task, prompt, { files } = {}) => chatAttach.sendTaskRequest(vscode, task, prompt, { files, log });
 
 /**
- * Where a request about a task goes, as the input box says before it is sent: setting svnwt.reviewAskTarget, and in
- * an editor window the Agents window's session of this task while that is where the user works (src/ext/windowRelay.js).
- * `here`: what the user picked in the input box (true: this window's chat, false: the Agents window).
+ * A task just made for `prompt`, handed to the chat: the worktree folder as svnwt.addWorktreeToWorkspace says, the
+ * review, then the request in the chat's input. In a single-folder window adding the folder restarts the extension
+ * host; the new host puts the request there (resumeAfterRestart) and this call does not return.
  */
-async function taskRequestTarget(task, { here } = {}) {
-  const target = vscode.workspace.getConfiguration('svnwt').get('reviewAskTarget') || 'chat';
-  if (target === 'background') return { kind: 'background', label: '백그라운드 에이전트' };
-  const session = await chatSessionTarget();
-  if (session === 'agents') return { kind: 'copilot', label: inShownSession(task) ? '지금 보이는 세션' : 'Agents 창의 새 세션' };
-  const relay = here === true ? null : windowRelay.find(vscode, service, task);
-  if (relay && (here === false || relay.preferred)) return { kind: 'relay', label: 'Agents 창의 세션' };
-  if (target === 'copilot' || session !== 'local') return { kind: 'copilot', label: session === 'copilot' ? 'Copilot 세션' : 'Copilot Chat' };
-  return { kind: 'local', label: '채팅 @svnwt' };
-}
-
-/**
- * The text of a request about `task`, typed into an input box that names where it goes. With an Agents window that
- * shows the task's session, a button of the box switches between that window and this window's chat.
- * @returns {Promise<{text:string, here?:boolean}|null>} here: set when the user switched (see taskRequestTarget)
- */
-async function askRequestText(task, { title, placeHolder, value = '' }) {
-  const first = await taskRequestTarget(task);
-  const relay = first.kind === 'background' ? null : windowRelay.find(vscode, service, task);
-  if (!relay) {
-    const text = await vscode.window.showInputBox({ title, prompt: `${first.label}에 보냅니다 (svnwt.reviewAskTarget 설정)`, placeHolder, value, ignoreFocusOut: true });
-    return text && text.trim() ? { text: text.trim() } : null;
-  }
-  const local = first.kind === 'relay' ? await taskRequestTarget(task, { here: true }) : first;
-  let here = first.kind !== 'relay';
-  let picked = false;
-  const box = vscode.window.createInputBox();
-  Object.assign(box, { title, placeholder: placeHolder, value, ignoreFocusOut: true });
-  const show = () => {
-    box.prompt = here ? `이 창의 ${local.label}에 보냅니다 (⇄: Agents 창의 세션)` : `Agents 창의 세션에 보냅니다 (⇄: 이 창의 ${local.label})`;
-    box.buttons = [{ iconPath: new vscode.ThemeIcon('arrow-swap'), tooltip: here ? 'Agents 창의 세션에 보내기' : `이 창의 ${local.label}에 보내기` }];
-  };
-  show();
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = (v) => { if (done) return; done = true; box.dispose(); resolve(v); };
-    box.onDidTriggerButton(() => { here = !here; picked = true; show(); });
-    box.onDidAccept(() => { const text = box.value.trim(); finish(text ? { text, here: picked ? here : undefined } : null); });
-    box.onDidHide(() => finish(null));
-    box.show();
-  });
-}
-
-/** A request about `task` for an agent that does not know the task yet (a Copilot session, the Agents window). */
-function taskRequestText(task, prompt) {
-  return `SVN Worktree 작업 #${task.no} "${task.title}" (worktree: ${task.workPath}) 에 대한 요청입니다. svnwt 규칙대로 이 worktree 에서만 작업하세요. ${RULES_FIRST}\n\n${prompt}`;
-}
-
-/**
- * Editor window: the request into the Agents window's session of this task, when that is where the user works
- * (`force`: whatever was used last). The Agents window then comes to the front.
- * @returns {Promise<boolean>} false: no such window, or it did not take the request: send it in this window
- */
-async function relayToAgentsWindow(task, query, { prefill = false, force = false } = {}) {
-  const found = windowRelay.find(vscode, service, task);
-  if (!found || !(force || found.preferred)) return false;
-  if (!(await windowRelay.send(vscode, found.win, { task, prompt: query, prefill }, { log }))) return false;
-  vscode.window.setStatusBarMessage(`#${task.no} 요청을 Agents 창의 세션에 보냈습니다.`, 5000);
-  return true;
-}
-
-/**
- * Send `prompt` about `task` to the agent of the user's choice: the background agent, a Copilot chat (MCP tools),
- * or @svnwt in a Local chat session (continues the task's own conversation). `here`: see taskRequestTarget.
- */
-async function sendTaskRequest(task, prompt, { here } = {}) {
-  const { kind } = await taskRequestTarget(task, { here });
-  if (kind === 'background') {
-    await vscode.commands.executeCommand('svnwt.agent.instruct', task.id, prompt);
-    vscode.commands.executeCommand('svnwt.openReview', task.id);
-    return;
-  }
-  if (kind === 'relay') {
-    if (await relayToAgentsWindow(task, taskRequestText(task, prompt), { force: true })) {
-      if (here === false) windowRelay.usedThere();
-      return;
-    }
-    await sendTaskRequest(task, prompt, { here: true }); // that window did not take it
-    return;
-  }
-  windowRelay.usedHere();
-  // @svnwt (the extension's chat participant) answers only in Local sessions: a Copilot session gets the plain request
-  if (kind === 'copilot') {
-    await openChat(taskRequestText(task, prompt), { task, relay: false });
-    return;
-  }
-  const query = `@svnwt /continue ${task.no} ${prompt}`;
-  try {
-    await newLocalChat();
-    await vscode.commands.executeCommand('workbench.action.chat.open', { query, isPartialQuery: false });
-  } catch (_) {
-    await vscode.env.clipboard.writeText(query);
-    vscode.window.showInformationMessage('채팅을 열 수 없어 요청을 클립보드에 복사했습니다. 채팅 입력란에 붙여 넣으세요.');
-  }
+async function startTaskInChat(t, prompt) {
+  refreshAll();
+  const q = taskRequestText(t, prompt);
+  if (vscode.workspace.getConfiguration('svnwt').get('addWorktreeToWorkspace') !== 'never') await addToWorkspaceThen(t, { kind: 'copilot', query: q });
+  ReviewPanel.show(ctxApi, t.id, { preserveFocus: true });
+  await attachToChat(q);
 }
 
 /** Context key for the editor menu: the active editor shows a task file (worktree, SVN-side of a task diff). */
@@ -1129,8 +1053,23 @@ function registerCommands(ctx) {
     const res = await withProgress(`scope 등록 중: ${folder}`, () => service.initScope(folder, { linkOutside: link.v }));
     syncCopilotInstructions(ctx).then(() => tree && tree.refresh()).catch((e) => log(`지침 위치: ${e.message}`));
     refreshAll();
-    vscode.window.showInformationMessage(`scope "${res.scope.id}" 등록 완료 (r${res.scope.revision}, 파일 ${res.snapshot.files}개, ${Math.round(res.snapshot.elapsedMs / 100) / 10}s)` +
-      (res.overlaps && res.overlaps.length ? ` · 겹치는 scope: ${res.overlaps.join(', ')}` : ''));
+    const done = `scope "${res.scope.id}" 등록 완료 (r${res.scope.revision}, 파일 ${res.snapshot.files}개, ${Math.round(res.snapshot.elapsedMs / 100) / 10}s)` +
+      (res.overlaps && res.overlaps.length ? ` · 겹치는 scope: ${res.overlaps.join(', ')}` : '');
+    // a scope without a task: what to do next is one click away (a first-time user has nothing else to go on)
+    let empty = false;
+    try { empty = !service.listTasks({ scope: res.scope.id, includeArchived: true }).length; } catch (_) { /* just the plain message */ }
+    if (!empty) { vscode.window.showInformationMessage(done); return; }
+    vscode.window.showInformationMessage(done, '에이전트에게 맡기기').then((a) => {
+      if (a === '에이전트에게 맡기기') return vscode.commands.executeCommand('svnwt.agent.newTask', { scope: service.resolveScope(res.scope.id) });
+      return undefined;
+    }, (e) => log(`scope 등록 알림: ${e.message}`));
+  });
+
+  // the tree's "사용 요약" node as a list: for the command palette and the Agents window (no tree there)
+  reg('svnwt.showUsage', async () => {
+    const rows = require('./taskRow').usageRows(service.usageSummary());
+    if (!rows.length) { vscode.window.showInformationMessage('아직 SVN에 커밋한 작업이 없습니다.'); return; }
+    await vscode.window.showQuickPick(rows.map((r) => ({ label: `$(${r.icon}) ${r.label}`, description: r.description, detail: r.tooltip })), { title: '사용 요약', placeHolder: '이 PC에서 svnwt로 진행한 작업' });
   });
 
   reg('svnwt.refreshScope', async (arg) => {
@@ -1219,14 +1158,14 @@ function registerCommands(ctx) {
   reg('svnwt.openFileDiff', (taskId, f, opts) => openFileDiff(taskId, f, opts));
   reg('svnwt.openCommit', (taskId, sha) => openCommit(taskId, sha));
   reg('svnwt.askAboutSelection', () => askAboutSelection());
-  // One way to hand a task over from the review: the request goes where svnwt.reviewAskTarget says (Copilot session,
-  // @svnwt chat or the background agent), and the input box names that place.
+  // One way to hand a task over from the review: the task goes into the chat's input, or with
+  // svnwt.reviewAskTarget = background the request is asked here and run by the background agent.
   reg('svnwt.delegateTask', async (arg) => {
     const t = await pickTask(arg);
     const goal = !t.agent ? String(t.description || t.title || '').trim() : '';
     const asked = await askRequestText(t, { title: `#${t.no} ${t.title}: 에이전트에게 맡기기`, placeHolder: '할 일', value: goal });
     if (!asked) return;
-    await sendTaskRequest(t, asked.text, { here: asked.here });
+    await sendTaskRequest(t, asked.text);
   });
   ctx.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(() => { updateInTaskContext(); updateDiffNavContext(); }));
   ctx.subscriptions.push(vscode.window.tabGroups.onDidChangeTabs(() => updateDiffNavContext()));
@@ -1263,7 +1202,7 @@ function registerCommands(ctx) {
 
   reg('svnwt.askCopilotReview', async (arg) => {
     const t = await pickTask(arg);
-    await openChat(`svnwt 작업 ${t.id} 를 리뷰해줘. 무엇을 바꿨는지 설명하지 말고 문제를 찾아줘. svnwt_task_review_get 으로 diff 와 mustCheck(규칙, 바뀐 파일에 적용되는 instructions)를 받고, worktree(${t.workPath})에서 바뀐 파일과 그 코드를 쓰는 쪽을 직접 읽어서 예상되는 버그·누락된 변경·부작용과 규칙/instructions 위반을 검사해. 결과는 svnwt_task_review_submit 으로 기록해 (mustCheck 항목마다 checks, 문제마다 파일:라인 코멘트). 순서는 review_get 결과의 howToReview 를 따르고, 리뷰 중에는 파일을 수정하지 마.`);
+    await attachToChat(`svnwt 작업 ${t.id} 를 리뷰해줘. 무엇을 바꿨는지 설명하지 말고 문제를 찾아줘. svnwt_task_review_get 으로 diff 와 mustCheck(규칙, 바뀐 파일에 적용되는 instructions)를 받고, worktree(${t.workPath})에서 바뀐 파일과 그 코드를 쓰는 쪽을 직접 읽어서 예상되는 버그·누락된 변경·부작용과 규칙/instructions 위반을 검사해. 결과는 svnwt_task_review_submit 으로 기록해 (mustCheck 항목마다 checks, 문제마다 파일:라인 코멘트). 순서는 review_get 결과의 howToReview 를 따르고, 리뷰 중에는 파일을 수정하지 마.`);
   });
 
   // The latest review asked for changes: hand its findings to whoever works on the task (same place as "질문/수정 지시").
@@ -1290,10 +1229,10 @@ function registerCommands(ctx) {
     if (!r) return;
     if (r.ok) vscode.window.showInformationMessage(`#${t.no}: 최신 SVN 기준(r${service.resolveScope(t.scopeId).revision})으로 갱신했습니다.`);
     else {
-      const a = await vscode.window.showWarningMessage(`#${t.no} rebase 충돌 ${r.conflicts.length}개: ${r.conflicts.slice(0, 5).join(', ')}`, '에이전트에게 맡기기', 'Copilot에게 해결 요청', 'rebase 취소');
+      const a = await vscode.window.showWarningMessage(`#${t.no} rebase 충돌 ${r.conflicts.length}개: ${r.conflicts.slice(0, 5).join(', ')}`, '에이전트에게 맡기기', '채팅에 첨부', 'rebase 취소');
       if (a === '에이전트에게 맡기기') return resolveRebaseWithAgent(t, r.conflicts);
       if (a === 'rebase 취소') { await service.syncTask(t.id, { abort: true }); refreshAll(); }
-      if (a === 'Copilot에게 해결 요청') await openChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. ${RULES_FIRST} 충돌 파일: ${r.conflicts.join(', ')}`, { task: t });
+      if (a === '채팅에 첨부') await attachToChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. ${RULES_FIRST} 충돌 파일: ${r.conflicts.join(', ')}`);
     }
   });
 
@@ -1378,11 +1317,11 @@ function registerCommands(ctx) {
     if (!r) return undefined;
     if (!r.ok) {
       const a = await vscode.window.showWarningMessage(`#${t.no} rebase 충돌 ${r.conflicts.length}개: ${r.conflicts.slice(0, 5).join(', ')}. 해결한 뒤 다시 커밋 준비하세요.`,
-        '에이전트에게 맡기기', 'Copilot에게 해결 요청', 'rebase 취소');
+        '에이전트에게 맡기기', '채팅에 첨부', 'rebase 취소');
       if (a === '에이전트에게 맡기기') return resolveRebaseWithAgent(t, r.conflicts);
       if (a === 'rebase 취소') { await service.syncTask(t.id, { abort: true }); refreshAll(); }
       if (a === 'worktree 열기') vscode.commands.executeCommand('svnwt.openWorktree', t.id);
-      if (a === 'Copilot에게 해결 요청') await openChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. ${RULES_FIRST} 충돌 파일: ${r.conflicts.join(', ')}`, { task: t });
+      if (a === '채팅에 첨부') await attachToChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. ${RULES_FIRST} 충돌 파일: ${r.conflicts.join(', ')}`);
       return undefined;
     }
     return vscode.commands.executeCommand('svnwt.land', t.id, { afterRebase: true });
@@ -1413,7 +1352,10 @@ function registerCommands(ctx) {
   });
   reg('svnwt.setInstructionsFolder', async (arg) => chooseInstructionsFolder(ctx, typeof arg === 'string' ? arg : arg && arg.scope ? arg.scope.id : undefined));
   reg('svnwt.commitWorktree', async (arg) => commitWorktree(await pickTask(arg, (x) => x.status === 'active' || x.status === 'landed')));
-  reg('svnwt.applyLocal', async (arg) => localApply.applyLocal(await pickTask(arg, (x) => x.status === 'active' || x.status === 'landed')));
+  reg('svnwt.applyLocal', async (arg) => {
+    const t = await pickTask(arg, (x) => x.status === 'active' || x.status === 'landed');
+    return localApply.applyLocal(t);
+  });
   reg('svnwt.endLocal', async (arg) => localApply.endLocal(arg ? await pickTask(arg) : null));
   reg('svnwt.rebuildLocal', async (arg) => localApply.rebuild(arg ? await pickTask(arg) : null));
   reg('svnwt.setLocalBuild', async (arg) => localApply.setBuild(arg && arg.scope ? arg.scope.id : (arg && arg.kind === 'scope' ? arg.scope.id : undefined)));
@@ -2201,135 +2143,6 @@ async function afterCommit(t, res, output) {
   }
 }
 
-/**
- * Newer VS Code (checked with 1.148): chat sessions have a type (Local, Copilot, Copilot CLI, Cloud), and
- * "workbench.action.chat.open" only types into whatever session the chat view shows (queued behind its request,
- * whatever its type). A new Copilot session is started with its own command, which takes the prompt; a new Local one
- * is opened first and then typed into. Setting svnwt.chatSessionType: auto follows VS Code's default for new sessions
- * (chat.defaultToCopilotHarness, on by default) when the Copilot session type is there.
- * The Agents window has neither command: a request about a task goes into the session on screen, any other one
- * starts a new session of that window (src/ext/agentsWindow.js).
- */
-const COPILOT_SESSION_CMD = 'workbench.action.chat.openNewSessionSidebar.agent-host-copilotcli';
-
-/**
- * Goes into every chat request about an existing task. A Copilot session does not load the user-level instruction
- * files (svnwt-rules.instructions.md), and an agent that is handed the worktree path edits right away, without
- * svnwt_status: it then works without the user's rules. Told in the request, it does fetch them.
- */
-const RULES_FIRST = '코드를 고치기 전에 svnwt_task_info 로 사용자가 정한 규칙(rules)과 프로젝트 지침(projectInstructions)을 받아서 모두 지킬 것.';
-
-/** A new Local session in the chat view, so the request does not land in another task's conversation. */
-async function newLocalChat() {
-  try {
-    await vscode.commands.executeCommand('workbench.action.chat.openNewChatSessionInPlace.local', 'sidebar');
-  } catch (_) { /* older VS Code: one chat, chat.open starts it */ }
-}
-
-/** @returns {Promise<'agents'|'copilot'|'local'>} */
-async function chatSessionTarget() {
-  if (agentsWindow.isAgentsWindow(vscode)) return 'agents';
-  const want = vscode.workspace.getConfiguration('svnwt').get('chatSessionType') || 'auto';
-  if (want === 'local') return 'local';
-  const has = (await vscode.commands.getCommands(true)).includes(COPILOT_SESSION_CMD);
-  if (!has) {
-    if (want === 'copilot') log('채팅: 이 VS Code 에는 Copilot 세션이 없어 Local 세션으로 보냅니다.');
-    return 'local';
-  }
-  if (want === 'copilot') return 'copilot';
-  return vscode.workspace.getConfiguration('chat').get('defaultToCopilotHarness') === false ? 'local' : 'copilot';
-}
-
-/**
- * Status bar item: the session type svnwt opens for chat requests, a click switches Copilot <-> Local (writes
- * svnwt.chatSessionType where it is set, else in user settings). Shown only where there is a choice: an editor window
- * with the Copilot session type and at least one scope. The Copilot command may come a little after activation.
- */
-let chatTypeItem = null;
-let hasCopilotSessions = false;
-function syncChatTypeItem() {
-  if (!chatTypeItem) return;
-  let any = false;
-  try { any = service.listScopes().length > 0; } catch (_) { /* unreadable */ }
-  if (!any || !hasCopilotSessions) { chatTypeItem.hide(); return; }
-  chatSessionTarget().then((target) => {
-    const auto = (vscode.workspace.getConfiguration('svnwt').get('chatSessionType') || 'auto') === 'auto';
-    const name = target === 'copilot' ? 'Copilot' : 'Local';
-    chatTypeItem.text = `$(comment-discussion) svnwt: ${name}`;
-    chatTypeItem.tooltip = `svnwt 채팅 요청을 새 ${name} 세션으로 엽니다${auto ? ' (VS Code의 새 채팅 기본값)' : ''}.\n클릭: ${name === 'Copilot' ? 'Local' : 'Copilot'} 세션으로 바꾸기`;
-    chatTypeItem.show();
-  }, () => chatTypeItem.hide());
-}
-
-function chatTypeStatus(ctx) {
-  const look = async () => {
-    try { hasCopilotSessions = (await vscode.commands.getCommands(true)).includes(COPILOT_SESSION_CMD); } catch (_) { /* keep */ }
-    syncChatTypeItem();
-  };
-  ctx.subscriptions.push(vscode.commands.registerCommand('svnwt.toggleChatSessionType', async () => {
-    if (agentsWindow.isAgentsWindow(vscode)) {
-      vscode.window.showInformationMessage('Agents 창에서는 설정과 관계없이 svnwt 요청을 이 창의 세션으로 보냅니다.');
-      return;
-    }
-    if (!hasCopilotSessions) await look();
-    if (!hasCopilotSessions) {
-      vscode.window.showInformationMessage('이 VS Code에는 Copilot 세션이 없어 svnwt 요청을 Local 세션으로 엽니다.');
-      return;
-    }
-    const next = (await chatSessionTarget()) === 'copilot' ? 'local' : 'copilot';
-    const cfg = vscode.workspace.getConfiguration('svnwt');
-    const i = cfg.inspect('chatSessionType') || {};
-    const where = i.workspaceFolderValue !== undefined ? vscode.ConfigurationTarget.WorkspaceFolder
-      : i.workspaceValue !== undefined ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
-    await cfg.update('chatSessionType', next, where);
-    syncChatTypeItem();
-    vscode.window.setStatusBarMessage(`svnwt 요청을 새 ${next === 'copilot' ? 'Copilot' : 'Local'} 세션으로 엽니다.`, 4000);
-  }));
-  if (agentsWindow.isAgentsWindow(vscode)) return; // the Agents window opens its own session type
-  chatTypeItem = vscode.window.createStatusBarItem('svnwt.chatSessionType', vscode.StatusBarAlignment.Left, 49);
-  chatTypeItem.name = 'SVN Worktree 채팅 세션 종류';
-  chatTypeItem.command = 'svnwt.toggleChatSessionType';
-  ctx.subscriptions.push(chatTypeItem);
-  look().then(() => { if (!hasCopilotSessions) { const t = setTimeout(look, 15000); ctx.subscriptions.push({ dispose: () => clearTimeout(t) }); } });
-  ctx.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
-    if (e.affectsConfiguration('svnwt.chatSessionType') || e.affectsConfiguration('chat.defaultToCopilotHarness')) syncChatTypeItem();
-  }));
-}
-
-/**
- * Start a new chat request in the session type the user works with; the clipboard when there is no chat.
- * `task`: the request is about this task. In the Agents window it then goes into the session on screen; in an editor
- * window into the Agents window's session of the task while the user works there (`relay: false`: already decided).
- */
-async function openChat(query, { task, relay = true } = {}) {
-  try {
-    const target = await chatSessionTarget();
-    if (task && relay && target !== 'agents') {
-      if (await relayToAgentsWindow(task, query)) return;
-      windowRelay.usedHere();
-    }
-    if (target === 'agents') {
-      try {
-        if (task && inShownSession(task) && await agentsWindow.toShownSession(vscode, query)) return;
-        if (await agentsWindow.newSession(vscode, query)) return;
-        log('채팅: 이 Agents 창에는 새 세션 명령이 없어 채팅 열기 명령으로 보냅니다.');
-      } catch (e) { log(`채팅: Agents 창에 새 세션을 열지 못해 채팅 열기 명령으로 보냅니다 (${e.message})`); }
-    }
-    if (target === 'copilot') {
-      try {
-        await vscode.commands.executeCommand(COPILOT_SESSION_CMD, { prompt: query });
-        return;
-      } catch (e) { log(`채팅: Copilot 세션을 열지 못해 Local 세션으로 보냅니다 (${e.message})`); }
-    }
-    await newLocalChat();
-    // agent mode: svnwt MCP tools are only available to the agent.
-    await vscode.commands.executeCommand('workbench.action.chat.open', { query, mode: 'agent' });
-  } catch (_) {
-    await vscode.env.clipboard.writeText(query);
-    vscode.window.showInformationMessage('Copilot Chat을 열 수 없어 요청 문구를 클립보드에 복사했습니다.');
-  }
-}
-
 const ctxApi = {
   get service() { return service; },
   openTaskFile,
@@ -2762,14 +2575,19 @@ async function activate(ctx) {
   };
   svnWatch = createSvnWatch({ vscode, service, refreshAll, log, onCommitted });
   if (!process.env.SVNWT_NO_SVN_WATCH) svnWatch.start(ctx);
-  localApply = createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch: watchExternalCommit, explainBlocked, openChat, saveUnsavedFor, unlessStale, taskState });
+  localApply = createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch: watchExternalCommit, explainBlocked, attachToChat, saveUnsavedFor, unlessStale, taskState });
   localApply.start(ctx);
   selfUpdate = createSelfUpdate({ vscode, ctx, log });
   selfUpdate.start();
   memoryGuard = createMemoryGuard({ vscode, log });
   if (!process.env.SVNWT_NO_MEMORY_GUARD) memoryGuard.start(ctx);
   statusBar(ctx);
-  chatTypeStatus(ctx);
+  // 0.5.15 passed requests between windows through files in <home>/windows (removed): take what it left away
+  try {
+    const dir = path.join(store.appHome(), 'windows');
+    for (const n of fs.readdirSync(dir)) if (/^(\d+|req\.\d+\..+|ack\..+)\.json(\.tmp)?$/.test(n)) fs.rmSync(path.join(dir, n), { force: true });
+    fs.rmdirSync(dir);
+  } catch (_) { /* never was there, or holds something else */ }
 
   checkEnvironment(false).then(async () => {
     // a split commit interrupted by a crash: put the set-aside changes back
@@ -2828,29 +2646,16 @@ async function activate(ctx) {
     },
     openReview: (id) => ReviewPanel.show(ctxApi, id),
     reviewShowing: (id) => ReviewPanel.isShowing(id),
-    // "채팅에서 이어가기" where @svnwt is not the way (the Agents window): the task named in the input box of the
-    // session on screen (a new session when that one is about something else), left to finish
-    // An editor window: the same into the Agents window's session of the task, while the user works there
-    continueInChat: (t) => {
-      const text = taskRequestText(t, '');
-      if (!agentsWindow.isAgentsWindow(vscode)) return relayToAgentsWindow(t, text, { prefill: true });
-      return (inShownSession(t) ? agentsWindow.toShownSession : agentsWindow.newSession)(vscode, text, { prefill: true });
-    },
+    asksBackground,
+    startTaskInChat,
+    // "채팅에서 이어가기": the task named in the input of the chat on screen, left for the user to finish
+    continueInChat: (t) => attachToChat(taskRequestText(t, '')),
   }).then((a) => { agent = a; return a; }, (e) => { log(`agent: ${e && e.stack}`); return null; });
   registerAgentCommands(ctx);
   agentsWindowHint(ctx);
   // Agents window: its workspace folders are those of the shown session, so they change with the session
   ctx.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => syncSessionTask()));
   syncSessionTask();
-  // Agents window: takes the requests an editor window sends to the session of a task (src/ext/windowRelay.js)
-  windowRelay.start(ctx, {
-    vscode, log,
-    deliver: (r) => {
-      const t = sessionTask();
-      if (!t || t.id !== r.taskId) return false; // another session by now
-      return agentsWindow.toShownSession(vscode, r.prompt, { prefill: !!r.prefill });
-    },
-  });
   resumeAfterRestart(ctx, agentReady).catch((e) => log(`이어서 진행: ${e.message}`));
 
   log(`활성화됨 (MCP: ${path.join(ctx.extensionPath, 'src', 'mcp', 'server.js')})`);

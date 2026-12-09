@@ -128,4 +128,31 @@ function archiveCandidates(service) {
   return out;
 }
 
-module.exports = { STATUS_LABEL, stateLabel, scopeWcState, taskRow, archiveBlock, archiveCandidates };
+/**
+ * "사용 요약": what service.usageSummary() counted, as rows (tree node, quick pick of the Agents window).
+ * Only what has a number to show; nothing before the first SVN commit of a task.
+ * @returns {Array<{label:string, description:string, icon:string, tooltip:string}>}
+ */
+function usageRows(u) {
+  if (!u || !u.committed) return [];
+  const day = u.since && !Number.isNaN(Date.parse(u.since)) ? new Date(u.since).toLocaleDateString() : '';
+  const rows = [{
+    label: `SVN에 커밋한 작업 ${u.committed}개`, description: `최근 7일 ${u.committedLast7Days}개${day ? ` · ${day}부터` : ''}`, icon: 'check-all',
+    tooltip: '작업마다 worktree에서 고치고, 확인한 작업만 working copy에 올려 커밋했습니다.',
+  }];
+  if (u.maxParallel >= 2) {
+    rows.push({ label: `동시에 진행한 작업 최대 ${u.maxParallel}개`, description: `지금 ${u.active}개 진행 중`, icon: 'git-branch',
+      tooltip: 'working copy 하나에서 여러 작업이 서로의 변경에 섞이지 않고 진행됐습니다.' });
+  }
+  if (u.reviewFindings) {
+    rows.push({ label: `커밋 전에 리뷰에서 찾은 문제 ${u.reviewFindings}건`, description: `리뷰 ${u.reviews}회`, icon: 'search',
+      tooltip: 'SVN에 올리기 전에 Copilot·에이전트 리뷰가 남긴 코멘트와 규칙·지침 위반 수입니다.' });
+  }
+  if (u.rules || u.examples) {
+    rows.push({ label: `다음 작업에 적용되는 규칙 ${u.rules}개`, description: u.examples ? `리뷰 예시 ${u.examples}개` : '', icon: 'law',
+      tooltip: '한 번 준 피드백은 규칙과 리뷰 예시로 남아 이후 모든 작업에 전달됩니다.' });
+  }
+  return rows;
+}
+
+module.exports = { STATUS_LABEL, stateLabel, scopeWcState, taskRow, usageRows, archiveBlock, archiveCandidates };

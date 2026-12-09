@@ -1,0 +1,79 @@
+'use strict';
+/**
+ * Requests from a svnwt screen for the chat (src/ext/chatAttach.js): context goes into the input of the chat on
+ * screen and is not sent; svnwt opens no session. With svnwt.reviewAskTarget = background: the background agent.
+ *   Code.exe(node) test/chat-attach.js
+ */
+const assert = require('assert');
+const { CHAT_CMD, RULES_FIRST, asksBackground, taskRequestText, attachToChat, askRequestText, sendTaskRequest } = require('../src/ext/chatAttach');
+
+let n = 0;
+const ok = (m) => console.log(`  ok ${++n} - ${m}`);
+const fakeVscode = ({ target, fail = false, typed } = {}) => {
+  const v = {
+    ran: [], boxes: [], clip: null, said: [],
+    workspace: { getConfiguration: (s) => ({ get: (k) => (s === 'svnwt' && k === 'reviewAskTarget' ? target : undefined) }) },
+    commands: { executeCommand: async (id, ...args) => { v.ran.push([id, ...args]); if (fail && id === CHAT_CMD) throw new Error('no chat'); } },
+    window: {
+      showInputBox: async (o) => { v.boxes.push(o); return typed; },
+      showInformationMessage: (m) => { v.said.push(m); },
+    },
+    env: { clipboard: { writeText: async (t) => { v.clip = t; } } },
+  };
+  return v;
+};
+const task = { id: 'app/3-fix', no: 3, title: '로그인 재시도', workPath: 'C:\\wt\\3-fix' };
+
+(async () => {
+  assert.deepStrictEqual([undefined, 'chat', 'copilot', 'background'].map((t) => asksBackground(fakeVscode({ target: t }))), [false, false, false, true]);
+  ok('svnwt.reviewAskTarget: background 만 백그라운드 에이전트, 값이 없거나 chat·copilot(이전 값) 이면 채팅');
+
+  const text = taskRequestText(task, '여기 null 체크 추가');
+  assert(text.includes('#3 "로그인 재시도"') && text.includes('C:\\wt\\3-fix') && text.includes(RULES_FIRST) && text.endsWith('\n\n여기 null 체크 추가'), text);
+  ok('작업 요청 문구: 작업 번호·제목, worktree 경로, 규칙부터 받으라는 말, 그 뒤에 요청');
+
+  let vs = fakeVscode();
+  assert.strictEqual(await attachToChat(vs, '리뷰해줘'), true);
+  const file = { uri: { fsPath: 'C:\\wt\\3-fix\\a.c' }, range: { start: 9, end: 19 } };
+  await attachToChat(vs, '파일 `a.c` 10-20행: ', { files: [file] });
+  await attachToChat(vs, 'x', { files: [] });
+  assert.deepStrictEqual(vs.ran, [
+    [CHAT_CMD, { query: '리뷰해줘', isPartialQuery: true }],
+    [CHAT_CMD, { query: '파일 `a.c` 10-20행: ', isPartialQuery: true, attachFiles: [file] }],
+    [CHAT_CMD, { query: 'x', isPartialQuery: true }],
+  ]);
+  assert(vs.ran.every((r) => r[0] === CHAT_CMD && !('mode' in r[1])), 'one command, no mode');
+  ok('채팅에 넣기: 보이는 채팅의 입력란에만 (보내지 않음, 새 세션·세션 종류·mode 없음), 파일은 첨부로');
+
+  vs = fakeVscode({ fail: true });
+  const logged = [];
+  assert.strictEqual(await attachToChat(vs, '요청', { log: (m) => logged.push(m) }), false);
+  assert.strictEqual(vs.clip, '요청');
+  assert.strictEqual(vs.said.length, 1);
+  assert.strictEqual(logged.length, 1);
+  ok('채팅을 열 수 없으면 클립보드에 복사하고 알림');
+
+  vs = fakeVscode({ target: 'chat', typed: '쓰이지 않음' });
+  assert.deepStrictEqual(await askRequestText(vs, task, { title: 't', value: '보류한 파일 2개' }), { text: '보류한 파일 2개', chat: true });
+  assert.deepStrictEqual(await askRequestText(vs, task, { title: 't' }), { text: '', chat: true });
+  assert.deepStrictEqual(vs.boxes, []);
+  ok('채팅으로 갈 때는 svnwt 가 입력 상자를 띄우지 않음 (할 말은 채팅에 적음)');
+
+  vs = fakeVscode({ target: 'background', typed: '  테스트 추가  ' });
+  assert.deepStrictEqual(await askRequestText(vs, task, { title: 't', placeHolder: 'p', value: 'v' }), { text: '테스트 추가', chat: false });
+  assert.strictEqual(vs.boxes.length, 1);
+  assert(/백그라운드 에이전트에 보냅니다/.test(vs.boxes[0].prompt) && vs.boxes[0].value === 'v' && vs.boxes[0].placeHolder === 'p');
+  assert.strictEqual(await askRequestText(fakeVscode({ target: 'background', typed: undefined }), task, {}), null);
+  assert.strictEqual(await askRequestText(fakeVscode({ target: 'background', typed: '   ' }), task, {}), null);
+  ok('백그라운드 에이전트로 갈 때는 입력 상자에서 받고, 취소·빈 값이면 보내지 않음');
+
+  vs = fakeVscode({ target: 'chat' });
+  await sendTaskRequest(vs, task, '리뷰 지적을 고쳐줘', { files: [file] });
+  assert.deepStrictEqual(vs.ran, [[CHAT_CMD, { query: taskRequestText(task, '리뷰 지적을 고쳐줘'), isPartialQuery: true, attachFiles: [file] }]]);
+  vs = fakeVscode({ target: 'background' });
+  await sendTaskRequest(vs, task, '리뷰 지적을 고쳐줘');
+  assert.deepStrictEqual(vs.ran, [['svnwt.agent.instruct', task.id, '리뷰 지적을 고쳐줘'], ['svnwt.openReview', task.id]]);
+  ok('작업 요청: 채팅이면 작업을 밝힌 문구를 입력란에, 백그라운드면 에이전트에게 지시하고 리뷰 화면');
+
+  console.log(`\nchat-attach: ${n} checks passed`);
+})().catch((e) => { console.error(e); process.exit(1); });

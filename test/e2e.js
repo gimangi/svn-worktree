@@ -986,6 +986,24 @@ async function main() {
     ok('커밋 완료 취소: task back to 진행 중 (git untouched), not re-marked, 로컬 반영 again');
   }
 
+  // what the task view's "사용 요약" shows: counted from the task and review files of everything above
+  {
+    const all = s.listScopes().flatMap((sc) => s._listTaskFiles(sc));
+    const u = s.usageSummary();
+    assert.strictEqual(u.tasks, all.length);
+    assert.strictEqual(u.committed, all.filter((x) => x.committedAt).length);
+    assert(u.committed >= 1 && u.committedLast7Days === u.committed, JSON.stringify(u));
+    assert.strictEqual(u.active, all.filter((x) => x.status === 'active' || x.status === 'landed').length);
+    assert(u.maxParallel >= 2 && u.maxParallel <= all.length, JSON.stringify(u));
+    assert.strictEqual(u.reviews, all.reduce((n, x) => n + s.listReviews(x.id).length, 0));
+    assert(u.reviews >= 1 && u.reviewFindings >= 1, JSON.stringify(u));
+    assert.strictEqual(u.since, all.map((x) => x.createdAt).sort()[0]);
+    // a year later: nothing in the last 7 days, the totals stay
+    const later = s.usageSummary({ now: Date.now() + 365 * 24 * 3600 * 1000 });
+    assert(later.committedLast7Days === 0 && later.committed === u.committed, JSON.stringify(later));
+    ok(`usage summary: ${u.committed} committed of ${u.tasks} tasks, ${u.maxParallel} side by side, ${u.reviewFindings} review findings`);
+  }
+
   console.log(`\n# all ${step} checks passed`);
   if (process.env.SVNWT_KEEP) console.log(`KEEP_ROOT=${ROOT}\nKEEP_WC=${wc}`);
   else {

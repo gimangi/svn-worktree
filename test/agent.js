@@ -64,15 +64,20 @@ async function main() {
   fs.writeFileSync(path.join(wc, 'app', 'main.cpp'), 'int main() {\r\n  return 0;\r\n}\r\n');
   fs.writeFileSync(path.join(wc, 'app', 'msg.txt'), enc.encodeCp949('안녕하세요\r\n'));
   fs.writeFileSync(path.join(wc, 'secret.txt'), 'outside scope\n');
-  svn('add', '-q', path.join(wc, 'app'), path.join(wc, 'secret.txt'));
+  fs.mkdirSync(path.join(wc, 'common'));
+  fs.writeFileSync(path.join(wc, 'common', 'util.h'), 'int util();\n');
+  svn('add', '-q', path.join(wc, 'app'), path.join(wc, 'secret.txt'), path.join(wc, 'common'));
   svn('commit', '-q', '-m', 'init', wc);
   svn('update', '-q', wc);
 
   const s = new Service();
   const { scope } = await s.initScope(path.join(wc, 'app'), { name: 'app', linkOutside: true });
   const task = await s.createTask(scope.id, { title: 'agent test', description: 'main 이 1 을 반환' });
-  // a junction to the WC root's sibling lives next to the worktree (linkOutside): must not be reachable
+  // next to the scope folder in the working copy (linkOutside puts a copy / junction beside the worktree):
+  // readable, as the code refers to such files, but never writable
   const outsideViaJunction = path.relative(task.workPath, path.join(task.worktree, 'secret.txt'));
+  assert(fs.existsSync(path.join(task.worktree, 'common', 'util.h')), 'linkOutside: junction to ../common');
+  fs.writeFileSync(path.join(ROOT, 'beyond.txt'), 'not in the working copy\n');
 
   const approvals = [];
   const runner = new AgentRunner(vs, s, { gitExe: t.git.path, approveCommand: async (_t, cmd) => { approvals.push(cmd); return !/deny-me/.test(cmd); } });
@@ -101,9 +106,33 @@ async function main() {
   ok('edit_file keeps CRLF and CP949 bytes');
 
   assert(/^ERROR: 작업 worktree 밖/.test(R[4]), R[4]);
-  assert(/^ERROR: 작업 worktree 밖/.test(R[5]), 'junction escape: ' + R[5]);
+  assert(/outside scope/.test(R[5]) && !/^ERROR/.test(R[5]), 'a file next to the scope folder is read from the working copy: ' + R[5]);
   assert(/^ERROR: \.git/.test(R[6]), R[6]);
-  ok('paths outside the worktree, through junctions and into .git are rejected');
+  ok('paths beyond the working copy and into .git are rejected');
+
+  // outside the scope folder: reading reaches the SVN working copy (what the code includes), writing never does
+  {
+    const { runTool } = require('../src/agent/tools');
+    const ctx = { service: s, scope: s.resolveScope(scope.id), task, changed: new Set(), realWork: fs.realpathSync.native(task.workPath), gitExe: t.git.path, newFileEol: '\r\n' };
+    const fails = async (name, input, re) => { try { const r = await runTool(ctx, name, input); assert.fail(`${name} ${JSON.stringify(input)} went through: ${r}`); } catch (e) { assert(re.test(e.message), `${name} ${JSON.stringify(input)}: ${e.message}`); } };
+    const h = await runTool(ctx, 'read_file', { path: '../common/util.h' });
+    assert(/int util\(\);/.test(h) && h.startsWith(path.join(fs.realpathSync.native(wc), 'common', 'util.h')), h);
+    const up = await runTool(ctx, 'list_dir', { path: '..' });
+    assert(/^common\/$/m.test(up) && /^secret\.txt$/m.test(up) && !/\.svn/.test(up), up);
+    await fails('write_file', { path: '../common/util.h', content: 'x' }, /^작업 worktree 밖/);
+    await fails('edit_file', { path: outsideViaJunction, old_string: 'outside', new_string: 'x' }, /^작업 worktree 밖/);
+    await fails('write_file', { path: path.join(wc, 'common', 'new.h'), content: 'x' }, /^작업 worktree 밖/);
+    assert.strictEqual(fs.readFileSync(path.join(wc, 'common', 'util.h'), 'utf8'), 'int util();\n');
+    assert.strictEqual(fs.readFileSync(path.join(wc, 'secret.txt'), 'utf8'), 'outside scope\n');
+    assert(!fs.existsSync(path.join(wc, 'common', 'new.h')));
+    // the scope's own files: the worktree has the task's version, the working copy an older one
+    assert(/return 1;/.test(await runTool(ctx, 'read_file', { path: '../app/main.cpp' })), 'linked scope: ../<scope folder> is the worktree itself');
+    await fails('read_file', { path: path.join(wc, 'app', 'main.cpp') }, /^scope 안의 파일은 worktree 에서/);
+    await fails('read_file', { path: '../.svn/wc.db' }, /^\.svn 내부/);
+    await fails('read_file', { path: path.join(ROOT, 'beyond.txt') }, /^작업 worktree 밖/);
+    await fails('list_dir', { path: path.join(ROOT) }, /^작업 worktree 밖/);
+    ok('files next to the scope folder: read from the SVN working copy, never written; .svn and the scope\'s own files stay out');
+  }
 
   assert(/^ERROR: svn 의 쓰기 명령/.test(R[7]), R[7]);
   assert(/거부/.test(R[8]) && /built ok/.test(R[9]) && approvals.length === 2, JSON.stringify({ r8: R[8], r9: R[9], approvals }));

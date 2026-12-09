@@ -13,7 +13,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { stateLabel, taskRow, scopeWcState, archiveCandidates } = require('../src/ext/taskRow');
-const { isAgentsWindow, newSession, toShownSession, requestInShownSession, taskListRows, sessionTarget, sessionContext, NEW_SESSION_CMD, SHOWN_SESSION_CMD } = require('../src/ext/agentsWindow');
+const { isAgentsWindow, taskListRows, sessionTarget, sessionContext } = require('../src/ext/agentsWindow');
 const { withProposedApi, listedInArgv, allowInArgv } = require('../src/ext/proposedApi');
 
 let step = 0;
@@ -53,31 +53,6 @@ async function main() {
   assert.strictEqual(isAgentsWindow(fakeVscode({ workspaceFile: fileUri('C:\\work\\my.code-workspace') })), false);
   assert.strictEqual(isAgentsWindow(fakeVscode({ workspaceFile: { scheme: 'untitled', path: 'Untitled-1' } })), false);
   ok('Agents 창은 작업 영역 파일 이름으로 구분 (편집기 창의 폴더·.code-workspace·Untitled 는 아님)');
-
-  // ---- a session there
-  const agentsFile = fileUri('C:\\u\\User\\agent-sessions.code-workspace');
-  let vs = fakeVscode({ workspaceFile: fileUri('C:\\work\\my.code-workspace'), commands: [NEW_SESSION_CMD] });
-  assert.strictEqual(await newSession(vs, 'q'), false);
-  assert.deepStrictEqual(vs.ran, []);
-  vs = fakeVscode({ workspaceFile: agentsFile, commands: [] });
-  assert.strictEqual(await newSession(vs, 'q'), false);
-  assert.deepStrictEqual(vs.ran, []);
-  vs = fakeVscode({ workspaceFile: agentsFile, commands: [NEW_SESSION_CMD] });
-  assert.strictEqual(await newSession(vs, '리뷰해줘'), true);
-  assert.strictEqual(await newSession(vs, '작업 #3 요청:\n\n', { prefill: true }), true);
-  assert.deepStrictEqual(vs.ran, [[NEW_SESSION_CMD, { prompt: '리뷰해줘' }], [NEW_SESSION_CMD, { prompt: '작업 #3 요청:\n\n', prefillPrompt: true }]]);
-  ok('Agents 창에서만 새 세션 명령으로 요청을 보냄 (이어가기는 입력란에 채워 두기만)');
-
-  vs = fakeVscode({ workspaceFile: fileUri('C:\\work\\my.code-workspace'), commands: [SHOWN_SESSION_CMD] });
-  assert.strictEqual(await toShownSession(vs, 'q'), false);
-  vs = fakeVscode({ workspaceFile: agentsFile, commands: [NEW_SESSION_CMD] });
-  assert.strictEqual(await toShownSession(vs, 'q'), false);
-  assert.deepStrictEqual(vs.ran, []);
-  vs = fakeVscode({ workspaceFile: agentsFile, commands: [SHOWN_SESSION_CMD] });
-  assert.strictEqual(await toShownSession(vs, '이 조건이 왜 필요해?'), true);
-  assert.strictEqual(await toShownSession(vs, '작업 #3 요청:\n\n', { prefill: true }), true);
-  assert.deepStrictEqual(vs.ran, [[SHOWN_SESSION_CMD, { query: '이 조건이 왜 필요해?' }], [SHOWN_SESSION_CMD, { query: '작업 #3 요청:\n\n', isPartialQuery: true }]]);
-  ok('보이는 세션에 보내기: Agents 창에서만, mode 없이 (이어가기는 입력란에 채워 두기만)');
 
   // ---- one row
   const scope = { id: 'demo', revision: 7 };
@@ -146,6 +121,28 @@ async function main() {
   let rows = taskListRows(fakeService());
   assert.deepStrictEqual(rows.map((x) => [x.kind, x.command]), [['action', 'svnwt.initScope'], ['action', 'svnwt.checkEnvironment']]);
   ok('scope 가 없으면 등록·환경 점검만');
+
+  // ---- 사용 요약: nothing before the first SVN commit, then only the rows that have a number
+  {
+    const { usageRows } = require('../src/ext/taskRow');
+    const zero = { tasks: 2, committed: 0, committedLast7Days: 0, active: 2, maxParallel: 2, reviews: 1, reviewFindings: 3, rules: 1, examples: 0, since: '2026-12-01T00:00:00.000Z' };
+    assert.deepStrictEqual(usageRows(zero), []);
+    assert.deepStrictEqual(usageRows(null), []);
+    const one = usageRows({ ...zero, committed: 1, committedLast7Days: 1, maxParallel: 1, reviewFindings: 0, rules: 0 });
+    assert.deepStrictEqual(one.map((x) => x.label), ['SVN에 커밋한 작업 1개']);
+    assert(/^최근 7일 1개 · .+부터$/.test(one[0].description), one[0].description);
+    const all = usageRows({ ...zero, committed: 5, committedLast7Days: 2, maxParallel: 3, active: 1, reviews: 4, reviewFindings: 7, rules: 6, examples: 2 });
+    assert.deepStrictEqual(all.map((x) => `${x.label} | ${x.description}`).slice(1), [
+      '동시에 진행한 작업 최대 3개 | 지금 1개 진행 중',
+      '커밋 전에 리뷰에서 찾은 문제 7건 | 리뷰 4회',
+      '다음 작업에 적용되는 규칙 6개 | 리뷰 예시 2개',
+    ]);
+    assert(all.every((x) => x.icon && x.tooltip));
+    const done = fakeService({ scopes: [scope], tasks: [task(2, 'committed', { committedAt: '2026-12-02T00:00:00.000Z' }), task(3, 'active')], archived: [task(1, 'archived', { committedAt: '2026-12-01T00:00:00.000Z' }), task(0, 'archived')] });
+    const u = taskListRows(done).find((x) => x.command === 'svnwt.showUsage');
+    assert.deepStrictEqual([u.label, u.description], ['사용 요약', 'SVN 커밋 2개']);
+    ok('사용 요약: 첫 SVN 커밋 전에는 없음, 값이 있는 줄만, Agents 창 목록에도');
+  }
 
   const svc = fakeService({
     scopes: [scope],
@@ -235,16 +232,6 @@ async function main() {
   const broken = Object.assign(withPaths(fakeService({ tasks: [act] }), [sc]), { findByPath: () => { throw new Error('unreadable'); } });
   assert.strictEqual(sessionTarget(broken, [wc]).kind, 'none');
   ok('scope 와 무관한 폴더·폴더 없는 세션이면 버튼 없음');
-
-  // ---- where a request about a task goes
-  const same = { kind: 'task', scope: sc, task: act };
-  assert.strictEqual(requestInShownSession(same, act), true);
-  assert.strictEqual(requestInShownSession(same, land), false);
-  assert.strictEqual(requestInShownSession({ kind: 'tasks', tasks: [act, land] }, land), true);
-  assert.strictEqual(requestInShownSession({ kind: 'scope' }, done), true);
-  assert.strictEqual(requestInShownSession({ kind: 'none' }, act), false);
-  assert.strictEqual(requestInShownSession(undefined, act), false);
-  ok('작업에 대한 요청: 보이는 세션이 그 작업·그 scope 의 것이면 그 세션, 다른 작업의 세션이나 무관한 폴더면 새 세션');
 
   // ---- argv.json (proposed API for the buttons)
   const ID = 'svnwt.svn-worktree';

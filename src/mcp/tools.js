@@ -37,6 +37,22 @@ const TASK = str('Task id (e.g. "7-fix-login" or just the number "7"), changelis
 
 const MUST_FOLLOW = 'Follow ALL of `rules` (the user\'s lasting rules) and `projectInstructions` (the project\'s .github/copilot-instructions.md, .github/instructions/*.md, AGENTS.md) in this task. Copilot does not apply those files by itself to worktree files, so read them here (text=null: open the file). appliesTo globs are relative to globsRelativeTo. If an instruction conflicts with the svnwt workflow (where to edit, no svn commands), the svnwt workflow wins; otherwise the instructions win over your own habits.';
 
+/**
+ * Where the files outside the scope folder are. A worktree holds the scope folder alone, so an agent that meets
+ * `#include "../common/x.h"` searches around the worktree first (a real Copilot review spent 8 tool calls on it,
+ * 2026-12) or stops to ask. Nothing when the scope is the whole working copy.
+ */
+function outsideFiles(svc, scopeRef) {
+  let s;
+  try { s = svc.resolveScope(scopeRef); } catch (_) { return {}; }
+  if (!s || !s.relPath) return {};
+  return {
+    outsideFiles: s.linkOutside
+      ? 'The folders next to the scope folder are linked into the worktree at their relative paths (e.g. ..\\common). They are the live SVN working copy: read only, never edit there.'
+      : `The worktree holds only the scope folder. Files outside it that the code refers to (e.g. ..\\common\\x.h) are NOT next to the worktree: read them in the SVN working copy, where "..\\" of the worktree root is ${path.dirname(s.svnPath)}. Read only: never edit there, and read the scope's own files in the worktree (the working copy's lack this task's changes).`,
+  };
+}
+
 /** Project instruction files for a scope; never fails the tool. */
 function safeInstructions(svc, scope, files = null) {
   try { return svc.projectInstructions(scope, { files }); } catch (_) { return []; }
@@ -183,6 +199,7 @@ const TOOLS = [
         rules: svc.listRules().map((r) => r.text),
         projectInstructions: safeInstructions(svc, t.scopeId),
         ...(await examplesField(svc, { scope: t.scopeId, files: [] })),
+        ...outsideFiles(svc, t.scopeId),
         mustFollow: MUST_FOLLOW,
         ...vsWorkflow(ctx, false),
         next: ctx && ctx.client === vsTools.CLIENT
@@ -207,7 +224,7 @@ const TOOLS = [
       const out = info.worktree ? Object.assign({}, info, { worktree: Object.assign({}, info.worktree, summarizeDirty(info.worktree.dirty)) }) : info;
       // nothing is edited in a committed / archived task
       if (!info.task || info.task.status === 'committed' || info.task.status === 'archived') return out;
-      return { mustFollow: MUST_FOLLOW, rules: svc.listRules().map((r) => r.text), projectInstructions: safeInstructions(svc, info.task.scopeId), ...vsWorkflow(ctx, false), ...out };
+      return { mustFollow: MUST_FOLLOW, rules: svc.listRules().map((r) => r.text), projectInstructions: safeInstructions(svc, info.task.scopeId), ...outsideFiles(svc, info.task.scopeId), ...vsWorkflow(ctx, false), ...out };
     },
   },
   {
@@ -308,6 +325,7 @@ const TOOLS = [
       const reviews = svc.listReviews(a.task);
       return {
         task: { id: info.task.id, title: info.task.title, description: info.task.description, workPath: info.task.workPath, status: info.task.status },
+        ...outsideFiles(svc, info.task.scopeId),
         svnBase: info.scope, baseIsLatest: info.baseIsLatest, commits: info.commits, files: info.files,
         uncommitted: unc.dirty, uncommittedCount: unc.dirtyCount, ...(unc.dirtyMore ? { uncommittedMore: unc.dirtyMore } : {}),
         // the last 3 in full: every review round adds one, and each result stays in the chat
@@ -436,7 +454,7 @@ const TOOLS = [
   },
   {
     name: 'svnwt_local_build_run',
-    description: 'Build the SVN working copy of a scope with its saved (or detected) build command and return ok, exit code, the last output lines and the log file. Does not change source files.',
+    description: 'Only when the user asks to build the SVN working copy. Builds the working copy of a scope (NOT a task worktree: it says nothing about a task\'s uncommitted or unapplied changes, so it is no check of your edits) with its saved (or detected) build command and returns ok, exit code, the last output lines and the log file. Can take minutes on the user\'s PC. Does not change source files.',
     inputSchema: { type: 'object', required: ['scope'], properties: { scope: str('Scope id or path.') } },
     handler: (svc, a) => svc.runLocalBuild(a.scope),
   },

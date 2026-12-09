@@ -174,6 +174,8 @@ async function main() {
     const ti = await tool('svnwt_task_info', { task: T.id });
     assert(ti.rules.includes(rule.text) && /ALL/.test(ti.mustFollow) && ti.projectInstructions.length === 3 && ti.task.id === T.id, JSON.stringify(ti).slice(0, 600));
     assert.strictEqual(Object.keys(ti)[0], 'mustFollow', 'the rules come first in the result');
+    // the scope is a folder of the working copy: where the files outside it are (not next to the worktree)
+    assert(/NOT next to the worktree/.test(ti.outsideFiles) && ti.outsideFiles.includes(path.dirname(scope.svnPath)) && /Read only/.test(ti.outsideFiles), String(ti.outsideFiles));
     const idx = path.join(T.workPath, 'Web', 'Views', 'Home', 'Index.cshtml');
     W(idx, R(idx) + '<!-- follow-up -->\r\n');
     const tc = await tool('svnwt_task_commit', { task: T.id, message: 'follow-up' });

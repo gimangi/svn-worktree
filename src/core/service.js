@@ -1440,6 +1440,47 @@ class Service {
     return res.sort((a, b) => String(b.archivedAt || b.updatedAt || '').localeCompare(String(a.archivedAt || a.updatedAt || '')) || (b.no || 0) - (a.no || 0));
   }
 
+  /**
+   * What the tool has done for the user so far, in numbers they can check (the "사용 요약" rows of the task view):
+   * tasks committed to SVN, how many ran side by side on the one working copy, what reviews found before a commit.
+   * Reads the task files and the (cached) review files only: no git, no svn.
+   */
+  usageSummary({ now: at = Date.now() } = {}) {
+    const WEEK = 7 * 24 * 3600 * 1000;
+    const out = { tasks: 0, committed: 0, committedLast7Days: 0, active: 0, maxParallel: 0, reviews: 0, reviewFindings: 0, rules: 0, examples: 0, since: null };
+    const spans = [];
+    for (const s of this.listScopes()) {
+      for (const t of this._listTaskFiles(s)) {
+        out.tasks += 1;
+        const start = Date.parse(t.createdAt);
+        if (!Number.isNaN(start) && (!out.since || t.createdAt < out.since)) out.since = t.createdAt;
+        const done = Date.parse(t.committedAt);
+        if (!Number.isNaN(done)) {
+          out.committed += 1;
+          if (at - done < WEEK) out.committedLast7Days += 1;
+        }
+        if (t.status === 'active' || t.status === 'landed') out.active += 1;
+        // the time the task was open: until its SVN commit, else until it was put away, else still open
+        const end = !Number.isNaN(done) ? done : t.status === 'archived' ? Date.parse(t.archivedAt || t.updatedAt) : at;
+        if (!Number.isNaN(start) && !Number.isNaN(end) && end >= start) spans.push([start, end]);
+        let reviews = [];
+        try { reviews = store.readJsonCached(this._reviewFile(s, t.id), []) || []; } catch (_) { /* unreadable: not counted */ }
+        out.reviews += reviews.length;
+        for (const r of reviews) {
+          const comments = (r.comments || []).length;
+          out.reviewFindings += comments || (r.checks || []).filter((c) => c.result === 'violation').length;
+        }
+      }
+    }
+    // most tasks open at one moment
+    const marks = spans.flatMap(([a, b]) => [[a, 1], [b, -1]]).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+    let open = 0;
+    for (const [, d] of marks) { open += d; if (open > out.maxParallel) out.maxParallel = open; }
+    try { out.rules = this.listRules().length; } catch (_) { /* none */ }
+    try { out.examples = this.listExamples().length; } catch (_) { /* none */ }
+    return out;
+  }
+
   /** Delete an archived task for good: its kept commits, reviews, agent session, attachments. */
   async purgeTask(ref) {
     const { scope, task } = this.resolveTask(ref);

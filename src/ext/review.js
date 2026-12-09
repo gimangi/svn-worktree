@@ -347,8 +347,7 @@ class ReviewPanel {
         if (!agentBusy) buttons = [['delegate', '에이전트에게 맡기기…', 'primary'], ['worktree', 'worktree 열기…']];
       } else {
         text = '로컬에 반영하면 working copy에 이 작업만 남겨 빌드합니다. 다른 로컬 변경은 빼 두었다가 되돌립니다.';
-        buttons = [['applyLocal', '로컬에 반영', 'primary'], ['commitSvn', '커밋 준비'], ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];
-      }
+        buttons = [['applyLocal', '로컬에 반영', 'primary'], ['commitSvn', '커밋 준비'], ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];      }
       const waitFor = info.waitFor || [];
       if (files.length && waitFor.length && !info.waitReady) {
         const pending = waitFor.filter((w) => !w.ready);
@@ -433,10 +432,17 @@ class ReviewPanel {
       const more = a && a.text.trim() !== first;
       const when = a && a.at ? ` <span class="muted">${esc(new Date(a.at).toLocaleString())}</span>` : '';
       const err = ag === 'error' ? `<div class="minus">에이전트 오류: ${esc(t.agent.lastError || (activity.note || ''))}</div>` : '';
+      // The agent answered and changed nothing: it asked something or could not go on. Its answer is what the user
+      // has to read (open, not folded to one line) and answering it is the next step, not handing the task over anew.
+      const asked = !!a && t.status === 'active' && !files.length && !dirty.length;
       const said = !a ? '' : more
-        ? `<details class="answer"><summary><b>에이전트 답변</b>${when} · ${esc(first)}</summary><div class="body">${esc(a.text)}</div></details>`
+        ? `<details class="answer"${asked ? ' open' : ''}><summary><b>에이전트 답변</b>${when} · ${esc(first)}</summary><div class="body">${esc(a.text)}</div></details>`
         : `<div><b>에이전트 답변</b>${when} · ${esc(first)}</div>`;
-      agentHtml = `<div class="note note-info agent">${err}${said}<div class="sub"><a href="#" data-cmd="instruct">이어서 지시…</a></div></div>`;
+      if (asked) {
+        text = '에이전트가 변경 없이 답했습니다. 답변을 읽고 이어서 지시하세요.';
+        buttons = [['instruct', '이어서 지시…', 'primary'], ['worktree', 'worktree 열기…']];
+      }
+      agentHtml = `<div class="note note-info agent">${err}${said}${asked ? '' : '<div class="sub"><a href="#" data-cmd="instruct">이어서 지시…</a></div>'}</div>`;
     }
     if (info.worktree && (info.worktree.rebasing || info.worktree.merging) && !agentBusy) buttons = [['agentRebase', '에이전트에게 맡기기', 'primary'], ...buttons.map(([c, l]) => [c, l])];
     const sub = links.length ? `<div class="sub">${links.map(([c, l, k]) => `<a href="#" data-cmd="${c}"${k ? ` class="${k}"` : ''}>${esc(l)}</a>`).join(' · ')}</div>` : '';

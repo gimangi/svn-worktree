@@ -128,12 +128,17 @@ async function setupAgent(ctx, d) {
       if (a) vscode.commands.executeCommand('svnwt.initScope');
       return;
     }
+    // svnwt.reviewAskTarget, as for a request about an existing task: the background agent runs it, or the new task
+    // goes into the input of the chat on screen for the user to send. The input box says which.
+    const background = !d.asksBackground || d.asksBackground();
     const prompt = await vscode.window.showInputBox({
-      title: `새 작업 (${scope.id}): 에이전트에게 맡기기`, prompt: '에이전트가 할 일',
+      title: `새 작업 (${scope.id}): 에이전트에게 맡기기`,
+      prompt: `${background ? '백그라운드 에이전트에 보냅니다' : '작업을 만들고 채팅 입력란에 넣습니다'} (svnwt.reviewAskTarget 설정)`,
       placeHolder: '예: 로그인 실패 시 3번까지 재시도하도록 수정하고 테스트 추가', ignoreFocusOut: true,
     });
     if (!prompt) return;
     const t = await service.createTask(scope.id, { title: titleFrom(prompt), description: prompt });
+    if (!background) { await d.startTaskInChat(t, prompt); return; }
     await afterCreate(t, { kind: 'agent', prompt });
     d.openReview(t.id);
     await runBackground(t.id, prompt);
@@ -176,13 +181,7 @@ async function setupAgent(ctx, d) {
 
   reg('svnwt.agent.openChat', async (arg) => {
     const t = await d.pickTask(arg);
-    try {
-      if (d.continueInChat && await d.continueInChat(t)) return;
-      await vscode.commands.executeCommand('workbench.action.chat.open', { query: `@svnwt /continue ${t.no} `, isPartialQuery: true });
-    } catch (_) {
-      await vscode.env.clipboard.writeText(`@svnwt /continue ${t.no} `);
-      vscode.window.showInformationMessage('클립보드에 복사했습니다. 채팅 입력란에 붙여 넣으세요.');
-    }
+    await d.continueInChat(t);
   });
 
   // stage 2: chat participant

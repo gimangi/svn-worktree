@@ -66,6 +66,11 @@
     ],
     "commands": [
       {
+        "command": "svnwt.showUsage",
+        "title": "사용 요약",
+        "category": "SVN Worktree"
+      },
+      {
         "command": "svnwt.refresh",
         "title": "새로 고침",
         "category": "SVN Worktree",
@@ -336,7 +341,7 @@
       },
       {
         "command": "svnwt.agent.openChat",
-        "title": "채팅에서 이어가기 (@svnwt)",
+        "title": "채팅에서 이어가기",
         "category": "SVN Worktree",
         "icon": "$(comment)"
       },
@@ -353,11 +358,6 @@
       {
         "command": "svnwt.locks",
         "title": "잠금 상태 확인/해제",
-        "category": "SVN Worktree"
-      },
-      {
-        "command": "svnwt.toggleChatSessionType",
-        "title": "채팅 세션 종류 바꾸기 (Copilot ↔ Local)",
         "category": "SVN Worktree"
       },
       {
@@ -1300,31 +1300,14 @@
           "type": "string",
           "enum": [
             "chat",
-            "copilot",
             "background"
           ],
           "enumDescriptions": [
-            "@svnwt 채팅으로 보냄. 그 작업의 에이전트 세션에서 이어서 진행합니다. @svnwt는 Local 세션에서만 동작하므로, 채팅 세션 종류(svnwt.chatSessionType)가 Copilot이면 \"copilot\"처럼 보냅니다.",
-            "Copilot 새 채팅으로 보냄. 세션 종류는 svnwt.chatSessionType을 따릅니다.",
+            "지금 열려 있는 채팅의 입력란에 작업·파일·리뷰 내용을 넣음. 보내는 것은 사용자가 합니다. svnwt는 세션을 새로 열거나 고르지 않습니다.",
             "백그라운드 에이전트에게 보냄. 진행 상황과 답변은 리뷰 화면에 나옵니다."
           ],
           "default": "chat",
-          "description": "\"이 부분 질문/수정 지시\"와 \"리뷰 지적 반영 요청\"을 보낼 곳."
-        },
-        "svnwt.chatSessionType": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "copilot",
-            "local"
-          ],
-          "enumDescriptions": [
-            "VS Code의 새 채팅 기본값을 따름 (Copilot 세션이 있고 chat.defaultToCopilotHarness가 켜져 있으면 Copilot, 아니면 Local)",
-            "Copilot 세션 (VS Code 1.140 이상, 없으면 Local)",
-            "Local 세션"
-          ],
-          "default": "auto",
-          "description": "svnwt가 Copilot Chat에 요청을 보낼 때 여는 채팅 세션의 종류. 상태 표시줄의 \"svnwt: Copilot\" / \"svnwt: Local\"을 눌러도 바뀝니다. Agents 창에서는 이 설정과 관계없이 그 창의 세션으로 보냅니다."
+          "description": "\"에이전트에게 새 작업 맡기기\", \"이 부분 질문/수정 지시\", \"리뷰 지적 반영 요청\"이 가는 곳. 이전 값 \"copilot\"은 \"chat\"과 같습니다."
         },
         "svnwt.memoryWarnMB": {
           "type": "number",

@@ -8,7 +8,7 @@ require('../hide-windows');
  *    opens without "The editor could not be opened".
  * 2. A window with a single folder open: adding the first worktree folder turns it into a workspace and VS Code
  *    restarts the extension host. After "새 작업 만들기" the review of the new task is open and the notification
- *    with "Copilot으로 진행" is there; the tree never shows "폴더를 scope로 등록" on the way.
+ *    with "채팅에 첨부" is there; the tree never shows "폴더를 scope로 등록" on the way.
  * 3. The same with "에이전트에게 새 작업 맡기기" (VS Code started again on the single folder): the agent runs.
  * 4. Without any scope the tree still shows "폴더를 scope로 등록".
  */
@@ -41,6 +41,8 @@ function setup() {
     'extensions.autoCheckUpdates': false, 'window.restoreWindows': 'none', 'svnwt.svnWatch': false, 'extensions.ignoreRecommendations': true,
     'git.openRepositoryInParentFolders': 'never', 'chat.commandCenter.enabled': false, 'window.dialogStyle': 'custom', 'files.hotExit': 'off',
     'workbench.secondarySideBar.defaultVisibility': 'hidden',
+    // "에이전트에게 새 작업 맡기기" (3.) is about the background agent; the default sends a new task to the chat
+    'svnwt.reviewAskTarget': 'background',
   }, null, 2));
   // the agent of step 3: one answer, no commands
   fs.writeFileSync(path.join(ROOT, 'fake-lm.json'), JSON.stringify([{ text: '확인했습니다. 할 일이 없습니다.', delayMs: 300 }]));
@@ -172,12 +174,12 @@ async function main() {
     await d.type('단일 폴더 창에서 만든 작업');
     await shot(d, '2-description');
     await d.key('Enter');
-    let w = await watch(d, 60000, (s) => s.workspace && s.rows > 1 && s.toasts.some((t) => /Copilot으로 진행/.test(t)));
+    let w = await watch(d, 60000, (s) => s.workspace && s.rows > 1 && s.toasts.some((t) => /채팅에 첨부/.test(t)));
     await shot(d, '2-after');
     const created = svc.listTasks().find((t) => t.title === '첫 작업');
     check('새 작업 만들기: the task was created and the window became a workspace', !!created && w.last.workspace, JSON.stringify({ rows: w.last.rows, ms: w.ms }));
     check('새 작업 만들기: the tree never showed "폴더를 scope로 등록"', !w.welcome);
-    check('새 작업 만들기: the notification with "Copilot으로 진행" is there after the restart', w.last.toasts.some((t) => /Copilot으로 진행/.test(t)), w.last.toasts.join(' / '));
+    check('새 작업 만들기: the notification with "채팅에 첨부" is there after the restart', w.last.toasts.some((t) => /채팅에 첨부/.test(t)), w.last.toasts.join(' / '));
     let review = '';
     try { review = await d.webview(`(doc) => (doc.querySelector('h1') || {}).innerText || ''`, 20000, created.id); } catch (e) { review = `(${e.message})`; }
     check('새 작업 만들기: the review of the new task is open', review.includes('첫 작업'), review);

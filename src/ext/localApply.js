@@ -9,7 +9,7 @@
  */
 const path = require('path');
 
-function createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch, explainBlocked, openChat, saveUnsavedFor, unlessStale, taskState }) {
+function createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch, explainBlocked, attachToChat, saveUnsavedFor, unlessStale, taskState }) {
   let item = null;
   let timer = null;
   let busy = false;
@@ -97,9 +97,9 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
   function agentBuild(t, b) {
     const scope = service.resolveScope(t.scopeId);
     const why = b && b.missing ? b.missing : b ? `빌드 실패 (exit ${b.code}), 로그: ${b.logFile}` : '';
-    return openChat(`svnwt scope ${scope.id} 의 SVN working copy (${scope.svnPath}) 를 빌드하는 방법을 찾아줘. 지금 상태: ${why}. ` +
+    return attachToChat(`svnwt scope ${scope.id} 의 SVN working copy (${scope.svnPath}) 를 빌드하는 방법을 찾아줘. 지금 상태: ${why}. ` +
       'Visual Studio MSBuild 위치(vswhere)와 빌드할 .sln 을 찾고, svnwt_local_build_set 으로 명령을 저장한 뒤 svnwt_local_build_run 으로 빌드해서 결과를 알려줘. ' +
-      '빌드 오류가 코드 문제면 working copy 를 고치지 말고 어떤 작업(worktree)에서 고쳐야 하는지 알려줘.', true);
+      '빌드 오류가 코드 문제면 working copy 를 고치지 말고 어떤 작업(worktree)에서 고쳐야 하는지 알려줘.');
   }
 
   const WHAT = { modified: '수정', merged: '수정', added: '추가', deleted: '삭제', replaced: '교체', conflicted: '충돌', missing: '없음' };

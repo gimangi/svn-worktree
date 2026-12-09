@@ -1,7 +1,8 @@
 'use strict';
 /**
- * Tools of the svnwt agent. Every file path is confined to the task worktree (real path check, so
- * junctions that point into the SVN working copy are rejected as well).
+ * Tools of the svnwt agent. Every path that is written is confined to the task worktree (real path check, so
+ * junctions that point into the SVN working copy are rejected as well). Reading also reaches the working copy
+ * outside the scope folder (resolveReadPath).
  */
 const fs = require('fs');
 const path = require('path');
@@ -40,14 +41,42 @@ function resolvePath(ctx, p) {
   const abs = path.resolve(ctx.task.workPath, p || '.');
   const real = realOrNearest(abs);
   if (!inside(real, ctx.realWork)) {
-    throw new Error(`작업 worktree 밖의 경로라 사용할 수 없습니다: ${p}\n이 작업의 파일은 ${ctx.task.workPath} 아래에 있습니다 (SVN working copy 원본·연결 폴더는 읽기/수정 불가).`);
+    throw new Error(`작업 worktree 밖의 경로라 사용할 수 없습니다: ${p}\n이 작업의 파일은 ${ctx.task.workPath} 아래에 있고, 수정은 그 안에서만 할 수 있습니다. worktree 밖에서는 SVN working copy 의 scope 밖 파일(예: ../common)만 read_file · list_dir 로 읽을 수 있습니다.`);
   }
   const rel = path.relative(ctx.task.workPath, abs);
   if (rel.split(/[\\/]/)[0] === '.git') throw new Error('.git 내부는 다룰 수 없습니다.');
   return abs;
 }
 
-const relOf = (ctx, abs) => path.relative(ctx.task.workPath, abs).split(path.sep).join('/') || '.';
+/**
+ * Path for the tools that only read. The worktree holds the scope folder alone, but its code refers to files next to
+ * it (#include "../common/x.h", a shared project): those are read from the SVN working copy, never written.
+ * A relative path that leaves the worktree is taken from the SVN folder (same layout); the junctions of a linked
+ * scope lead there as well. Files of the scope itself are read in the worktree only (the working copy's are older).
+ */
+function resolveReadPath(ctx, p) {
+  const abs = path.resolve(ctx.task.workPath, p || '.');
+  const real = realOrNearest(abs);
+  if (inside(real, ctx.realWork)) return resolvePath(ctx, p);
+  const scope = ctx.scope || {};
+  let wcRoot; let svnPath;
+  try { wcRoot = fs.realpathSync.native(scope.wcRoot); svnPath = fs.realpathSync.native(scope.svnPath); } catch (_) { return resolvePath(ctx, p); }
+  const mapped = path.isAbsolute(String(p || '')) ? null : realOrNearest(path.resolve(scope.svnPath, p || '.'));
+  const found = [real, mapped].find((c) => c && inside(c, wcRoot));
+  if (!found) return resolvePath(ctx, p); // throws: neither the worktree nor the working copy
+  if (path.relative(wcRoot, found).split(/[\\/]/).includes('.svn')) throw new Error('.svn 내부는 다룰 수 없습니다.');
+  if (inside(found, svnPath)) {
+    const rel = path.relative(svnPath, found).split(path.sep).join('/') || '.';
+    throw new Error(`scope 안의 파일은 worktree 에서 읽으세요 (SVN working copy 쪽은 이 작업의 변경이 없는 이전 내용입니다): ${rel}`);
+  }
+  return found;
+}
+
+/** Path as shown to the model: relative to the worktree, absolute for a file read from outside it. */
+const relOf = (ctx, abs) => {
+  const rel = path.relative(ctx.task.workPath, abs);
+  return rel.startsWith('..') || path.isAbsolute(rel) ? abs : rel.split(path.sep).join('/') || '.';
+};
 
 function runProcess(cmd, args, { cwd, timeoutMs, input }) {
   return new Promise((resolve) => {
@@ -70,10 +99,10 @@ const S = (description) => ({ type: 'string', description });
 const TOOLS = [
   {
     name: 'read_file',
-    description: 'Read a text file in the task worktree. Returns numbered lines. Use offset/limit for big files.',
-    inputSchema: { type: 'object', required: ['path'], properties: { path: S('Path relative to the worktree root.'), offset: { type: 'number', description: '1-based first line' }, limit: { type: 'number', description: 'number of lines (max 2000)' } } },
+    description: 'Read a text file in the task worktree. Returns numbered lines. Use offset/limit for big files. A file the code refers to outside the scope folder (e.g. "../common/x.h" from the worktree root) is read from the SVN working copy: read only.',
+    inputSchema: { type: 'object', required: ['path'], properties: { path: S('Path relative to the worktree root ("../…" = next to the scope folder in the SVN working copy).'), offset: { type: 'number', description: '1-based first line' }, limit: { type: 'number', description: 'number of lines (max 2000)' } } },
     async run(ctx, a) {
-      const abs = resolvePath(ctx, a.path);
+      const abs = resolveReadPath(ctx, a.path);
       if (!fs.existsSync(abs)) throw new Error(`파일이 없습니다: ${a.path}`);
       if (fs.statSync(abs).isDirectory()) throw new Error(`폴더입니다. list_dir 를 쓰세요: ${a.path}`);
       const f = enc.readText(abs);
@@ -88,11 +117,12 @@ const TOOLS = [
   },
   {
     name: 'list_dir',
-    description: 'List files and folders of a directory in the task worktree.',
+    description: 'List files and folders of a directory in the task worktree. "../…" lists the SVN working copy next to the scope folder (read only).',
     inputSchema: { type: 'object', properties: { path: S('Directory relative to the worktree root (default ".").') } },
     async run(ctx, a) {
-      const abs = resolvePath(ctx, a.path || '.');
-      const ents = fs.readdirSync(abs, { withFileTypes: true }).filter((e) => e.name !== '.git');
+      const abs = resolveReadPath(ctx, a.path || '.');
+      if (!fs.existsSync(abs)) throw new Error(`폴더가 없습니다: ${a.path}`);
+      const ents = fs.readdirSync(abs, { withFileTypes: true }).filter((e) => e.name !== '.git' && e.name !== '.svn');
       return ents.map((e) => (e.isDirectory() ? e.name + '/' : e.name)).sort().join('\n') || '(비어 있음)';
     },
   },
@@ -262,4 +292,4 @@ async function runTool(ctx, name, input) {
   return t.run(ctx, input || {});
 }
 
-module.exports = { TOOLS, runTool, describe, resolvePath, realOrNearest };
+module.exports = { TOOLS, runTool, describe, resolvePath, resolveReadPath, realOrNearest };
