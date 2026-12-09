@@ -1,6 +1,6 @@
 # 변경 이력
 
-## 0.5.14
+## 0.5.15
 - **여러 작업 보관**: 작업 보기 제목 줄의 *여러 작업 보관* 버튼을 누르면 작업 행마다 체크박스가 생기고, 체크한 작업을 *선택한 작업 보관* 으로 한 번 확인한 뒤 보관함. 커밋 완료 작업은 미리 체크돼 있고, 몇 개를 골랐는지 목록 위에 표시. *선택 취소* 나 트리에서 Esc로 끝냄. 로컬에 반영됐거나 커밋 준비됨 상태, 에이전트가 실행 중인 작업은 체크박스가 없음. 커밋 대기 작업의 changelist와 커밋에서 빠진 변경은 working copy에 그대로 둠. 작업 보기가 없는 Agents 창(작업 목록 *여러 작업 보관…*)과 명령 팔레트에서는 체크박스 목록으로 고름
 - **문구 정리**: 알림·버튼·명령 제목·설정 설명·리뷰 화면의 문구를 짧게 고침. 동작은 그대로
   - 알림은 일어난 일과 할 일만 한두 문장으로. 버튼이 이미 말하는 내용, 내부 동작 설명, 화면마다 반복되던 "다른 로컬 변경은 잠시 빼 두었다가 되돌립니다" 를 뺌
@@ -35,10 +35,6 @@
   - svn 이 없거나 URL 에 접근할 수 없으면 창마다 한 번 *업데이트 실패* 알림만 띄움. 명령 *SVN Worktree: 업데이트 확인* 은 결과를 매번 보여 줌
   - 창이 여러 개면 한 창만 설치하고, 나머지 창은 설치된 것을 보고 *다시 로드* 만 물음
   - `svnwt.config.json` 이 없는 빌드(공개 배포본)는 업데이트를 확인하지 않음
-- **채팅 요청을 Copilot / Local 중 어느 세션으로 열지 상태 표시줄에서 바꿈**: 0.5.13 부터 svnwt 요청이 모두 Copilot 세션으로 가서, Local 로 보내려면 설정을 찾아 바꿔야 했음
-  - 상태 표시줄에 지금 쓰는 세션 종류(*svnwt: Copilot* / *svnwt: Local*)가 보이고, 누르면 다른 쪽으로 바뀜. 이후 *Copilot으로 진행*, *질문/수정 지시*, 리뷰·충돌 해결 요청이 그 종류의 새 세션으로 열림. 명령 *SVN Worktree: 채팅 세션 종류 바꾸기* 도 같음
-  - 바꾼 값은 설정 `svnwt.chatSessionType` 에 저장됨 (작업 영역에 값이 있으면 그곳, 아니면 사용자 설정)
-  - Copilot 세션이 없는 VS Code, scope 가 없는 창, Agents 창에서는 표시하지 않음
 - **Agents 창 제목 표시줄에 그 세션 작업의 버튼 (실험)**: Agents 창에서는 작업 목록(`Ctrl+Alt+W`)에서 작업을 골라 리뷰 화면을 열어야 로컬 반영·커밋 준비를 할 수 있었음
   - 세션의 폴더가 작업 worktree 이면 그 작업, scope 의 working copy(그 안의 폴더, 그것을 포함하는 폴더)이면 그 scope 의 열린 작업(진행 중 / 커밋 대기)이 하나일 때 창 제목 표시줄에 *리뷰 열기* 버튼을 표시. 옆의 화살표에 트리의 그 작업 줄에 있는 명령(*로컬에 반영* / *커밋 준비* / *로컬 반영 되돌리기* / *커밋 준비 취소*)과 *작업 목록*. 열린 작업이 없거나 여러 개면 *작업 목록* 버튼만 표시
   - VS Code 는 이 자리에 맨 앞 항목 하나만 버튼으로 그리고 나머지는 그 버튼의 드롭다운에 넣으므로, 메뉴 `agents/changes/actions/primary` 에 등록함 (`agents/changes/actions` 에 여러 개를 등록하면 첫 번째만 보임)
@@ -54,7 +50,6 @@
   - 입력 상자에 *Agents 창의 세션에 보냅니다* 라고 표시하고, 오른쪽 위 ⇄ 버튼으로 이 창의 채팅과 바꿈. 고른 쪽은 다른 쪽을 다시 쓸 때까지 유지됨
   - Agents 창이 몇 초 안에 받지 않으면(닫힘, 그새 다른 세션) 이전처럼 편집기 창의 채팅으로 보냄. Agents 창이 없거나 다른 작업의 세션을 보이고 있으면 동작은 이전과 같음
   - 창마다 확장 호스트가 달라 svnwt 홈의 `windows` 폴더에 파일로 주고받음 (`src/core/windows.js`, `src/ext/windowRelay.js`). `svnwt.reviewAskTarget` 이 `background` 면 지금처럼 백그라운드 에이전트로 보냄
-
 - **scope 데이터(git 저장소, worktree)를 `%LOCALAPPDATA%\svnwt\scopes\<scope>` 에 둠**: working copy 옆 `<working copy>.svnwt` 에 두었는데, scope 의 working copy 가 다른 working copy 안에 있으면(svn:externals 폴더, working copy 안에 따로 체크아웃한 폴더) 그 자리가 바깥 working copy 안이라 `svn status` 와 TortoiseSVN 커밋 창에 미버전 항목으로 나왔음
   - 새 scope 는 저장 폴더 아래에 만듦. worktree 는 scope 폴더 전체를 작업마다 체크아웃하므로, C: 용량이 부족하거나 빌드가 경로 길이(260자) 제한에 걸리면 새 설정 `svnwt.storageFolder` 로 다른 폴더(예: `D:\svnwt`)를 지정. working copy 안의 폴더는 거부
   - 이전 버전이 만든 scope 는 시작 15초 뒤 옮길지 한 번 물음 (다른 working copy 안에 있으면 그 사실을 알림). 명령 *SVN Worktree: scope 저장 위치 옮기기* 로 나중에 할 수 있음
@@ -82,6 +77,12 @@
   - 작업에 만든 프로그램을 기록함 (`client`). Visual Studio 에서 만든 작업의 worktree 는 열려 있는 VS Code 창의 작업 영역에 자동으로 추가하지 않음
   - 작업 우클릭 / *worktree 열기…* 에 *Visual Studio 에서 열기* (Visual Studio 가 있을 때만)
   - 실제 Visual Studio 에서는 검증하지 않음 (가짜 devenv 로 테스트: `test\visual-studio.js`)
+
+## 0.5.14
+- **채팅 요청을 Copilot / Local 중 어느 세션으로 열지 상태 표시줄에서 바꿈**: 0.5.13 부터 svnwt 요청이 모두 Copilot 세션으로 가서, Local 로 보내려면 설정을 찾아 바꿔야 했음
+  - 상태 표시줄에 지금 쓰는 세션 종류(*svnwt: Copilot* / *svnwt: Local*)가 보이고, 누르면 다른 쪽으로 바뀜. 이후 *Copilot으로 진행*, *질문/수정 지시*, 리뷰·충돌 해결 요청이 그 종류의 새 세션으로 열림. 명령 *SVN Worktree: 채팅 세션 종류 바꾸기* 도 같음
+  - 바꾼 값은 설정 `svnwt.chatSessionType` 에 저장됨 (작업 영역에 값이 있으면 그곳, 아니면 사용자 설정)
+  - Copilot 세션이 없는 VS Code, scope 가 없는 창, Agents 창에서는 표시하지 않음
 
 ## 0.5.13
 - **로컬에 반영할 때 빼 둘 로컬 변경을 목록으로 보여 주고, 그대로 둘 파일을 고를 수 있음**: 반영하면 working copy 의 다른 로컬 변경을 모두 빼 두기 때문에 로컬 사이트를 돌리려고 고쳐 둔 설정 파일까지 원래대로 돌아갔음
