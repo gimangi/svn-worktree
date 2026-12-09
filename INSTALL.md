@@ -38,7 +38,7 @@ code --install-extension svn-worktree-0.5.16.vsix
    ```json
    { "updateUrl": "https://svn.example.com/repos/tools/svnwt" }
    ```
-2. `scriptsuild-vsix.cmd` (또는 `build-release.cmd`) 로 빌드하면 이 파일이 VSIX 안에 들어갑니다. 빌드 출력에 포함된 URL이 표시됩니다. 넣지 않으려면 `--public` 을 붙입니다.
+2. `scripts\build-vsix.cmd` (또는 `build-release.cmd`) 로 빌드하면 이 파일이 VSIX 안에 들어갑니다. 빌드 출력에 포함된 URL이 표시됩니다. 넣지 않으려면 `--public` 을 붙입니다.
 3. 만든 `svn-worktree-<버전>.vsix` 를 그 SVN 폴더에 커밋합니다. 폴더에서 가장 높은 버전이 업데이트 대상입니다.
 
 팀원은 이 기능이 들어간 VSIX 를 처음 한 번만 직접 설치합니다. 그 뒤로는 VS Code 를 시작하고 30초 뒤, 그리고 4시간마다 확장이 그 폴더를 확인해 새 버전을 설치하고 *다시 로드* 를 묻습니다.
