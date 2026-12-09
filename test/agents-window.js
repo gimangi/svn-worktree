@@ -12,7 +12,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { stateLabel, taskRow, scopeWcState } = require('../src/ext/taskRow');
+const { stateLabel, taskRow, scopeWcState, archiveCandidates } = require('../src/ext/taskRow');
 const { isAgentsWindow, newSession, toShownSession, requestInShownSession, taskListRows, sessionTarget, sessionContext, NEW_SESSION_CMD, SHOWN_SESSION_CMD } = require('../src/ext/agentsWindow');
 const { withProposedApi, listedInArgv, allowInArgv } = require('../src/ext/proposedApi');
 
@@ -122,6 +122,26 @@ async function main() {
   assert.strictEqual(stateLabel(task(9, 'archived')), '보관됨');
   ok('에이전트 실행 중 / 명령 승인 대기 / 오류');
 
+  // ---- 여러 작업 보관: which tasks get a checkbox
+  {
+    const svcA = fakeService({
+      scopes: [scope, { id: 'other', revision: 3 }],
+      tasks: [task(1, 'committed', { leftovers: ['x'] }), task(2, 'landed', { landed: { files: ['a'] } }), task(3, 'active'),
+        task(4, 'active', { agent: { state: 'running' } }), task(5, 'landed', { agent: { state: 'waiting' } }), task(6, 'active'),
+        task(7, 'active', { scopeId: 'other' })],
+      local: { demo: { task: '6-t', ready: true } },
+    });
+    const c = archiveCandidates(svcA);
+    assert.deepStrictEqual(c.map((x) => `${x.scope.id} #${x.task.no} ${x.block || 'ok'}`), [
+      'demo #6 로컬에 반영돼 있습니다', 'demo #5 에이전트가 실행 중입니다', 'demo #4 에이전트가 실행 중입니다',
+      'demo #3 ok', 'demo #2 ok', 'demo #1 ok', 'other #7 ok',
+    ]);
+    const prep = archiveCandidates(fakeService({ scopes: [scope], tasks: [task(2, 'landed'), task(3, 'active')], commit: { demo: { task: '2-t' } } }));
+    assert.deepStrictEqual(prep.map((x) => x.block), [null, '커밋 준비됨 상태입니다']);
+    assert.deepStrictEqual(archiveCandidates(fakeService()), []);
+    ok('여러 작업 보관: 로컬 반영·커밋 준비됨·에이전트 실행 중인 작업은 체크할 수 없음, scope 별 최신 작업부터');
+  }
+
   // ---- the list
   let rows = taskListRows(fakeService());
   assert.deepStrictEqual(rows.map((x) => [x.kind, x.command]), [['action', 'svnwt.initScope'], ['action', 'svnwt.checkEnvironment']]);
@@ -145,6 +165,7 @@ async function main() {
     'svnwt.agent.newTask',
     'svnwt.createTask',
     'svnwt.checkSvn | 서버 새 커밋 · 기준 갱신 · 커밋 완료',
+    'svnwt.archiveTasks',
     'svnwt.showArchived | 1개',
     'svnwt.openRulesFile | 규칙 2개',
   ]);
@@ -158,6 +179,8 @@ async function main() {
   assert.deepStrictEqual([emptyHint.command, emptyHint.args[0].scope.id], ['svnwt.agent.newTask', 'other']);
   assert.deepStrictEqual(rows.find((x) => x.command === 'svnwt.createTask').args, []);
   assert.ok(!rows.some((x) => x.command === 'svnwt.showArchived'));
+  assert.ok(rows.some((x) => x.command === 'svnwt.archiveTasks'));
+  assert.ok(!taskListRows(fakeService({ scopes: [scope] })).some((x) => x.command === 'svnwt.archiveTasks'));
   ok('scope 여러 개: scope 별로 묶고, 새 작업은 어느 scope 인지 물음');
 
   assert.ok(!rows.some((x) => x.command === 'svnwt.agent.enableAgentsButtons'));

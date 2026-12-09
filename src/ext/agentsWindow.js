@@ -60,9 +60,11 @@ function taskListRows(service, { offerButtons = false } = {}) {
     ];
   }
   let archived = 0;
+  let live = 0;
   for (const s of scopes) {
     rows.push({ kind: 'separator', label: `${s.id} · SVN r${s.revision}` });
     const tasks = service.listTasks({ scope: s.id });
+    live += tasks.length;
     const wc = scopeWcState(service, s.id);
     for (const t of tasks.slice().reverse()) {
       const r = taskRow(service, s, t, tasks, wc);
@@ -77,6 +79,7 @@ function taskListRows(service, { offerButtons = false } = {}) {
   rows.push({ kind: 'action', command: 'svnwt.agent.newTask', args: only, label: '에이전트에게 새 작업 맡기기', icon: ['sparkle'] });
   rows.push({ kind: 'action', command: 'svnwt.createTask', args: only, label: '새 작업 만들기', icon: ['add'] });
   rows.push({ kind: 'action', command: 'svnwt.checkSvn', label: 'SVN 지금 확인', description: '서버 새 커밋 · 기준 갱신 · 커밋 완료', icon: ['cloud-download'] });
+  if (live) rows.push({ kind: 'action', command: 'svnwt.archiveTasks', label: '여러 작업 보관…', icon: ['checklist'] });
   if (archived) rows.push({ kind: 'action', command: 'svnwt.showArchived', label: '보관된 작업 검색…', description: `${archived}개`, icon: ['history'] });
   let rules = 0;
   try { rules = service.listRules().length; } catch (_) { /* none */ }

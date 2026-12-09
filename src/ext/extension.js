@@ -20,6 +20,7 @@ const unsaved = require('./unsaved');
 const { createNotify, createTaskStates } = require('./notify');
 const { shortStep, shortCommand } = require('./steps');
 const agentsWindow = require('./agentsWindow');
+const { archiveCandidates } = require('./taskRow');
 const windowRelay = require('./windowRelay');
 const proposedApi = require('./proposedApi');
 const { createSelfUpdate } = require('./selfUpdate');
@@ -1494,7 +1495,7 @@ function registerCommands(ctx) {
     const t = await pickTask(arg, (x) => x.status !== 'archived');
     if (t.status === 'archived') return;
     let force = false;
-    const keep = '커밋 기록, 리뷰, 에이전트 대화는 "보관된 작업"에 남습니다. worktree에 커밋되지 않은 변경이 있으면 커밋해서 같이 보관합니다.';
+    const keep = ARCHIVE_KEEP;
     if (t.status === 'landed') {
       const a = await vscode.window.showWarningMessage(`#${t.no} changelist가 아직 SVN에 커밋되지 않았습니다. working copy의 변경은 두고 보관할까요?`, { modal: true, detail: keep }, '보관');
       if (a !== '보관') return;
@@ -1517,6 +1518,27 @@ function registerCommands(ctx) {
     }
     await archiveAndTell(t, { force });
   });
+  // 여러 작업 보관: checkboxes on the task rows when the tree is on screen; elsewhere (Agents window, palette with the
+  // tree hidden) a quick pick with checkboxes. Committed tasks start checked: they are what is usually cleaned up.
+  reg('svnwt.archiveTasks', async () => {
+    const list = archiveCandidates(service).filter((c) => !c.block);
+    if (!list.length) { vscode.window.showInformationMessage('보관할 수 있는 작업이 없습니다.'); return; }
+    if (taskView && taskView.visible && !agentsWindow.isAgentsWindow(vscode)) { startSelect(list); return; }
+    const several = new Set(list.map((c) => c.scope.id)).size > 1;
+    const icon = ([id, color]) => new vscode.ThemeIcon(id, color ? new vscode.ThemeColor(color) : undefined);
+    const picks = await vscode.window.showQuickPick(list.map((c) => ({
+      label: `#${c.task.no} ${c.task.title}`, description: several ? `${c.scope.id} · ${c.row.description}` : c.row.description,
+      iconPath: icon(c.row.icon), picked: c.task.status === 'committed', c,
+    })), { canPickMany: true, title: '여러 작업 보관', placeHolder: '보관할 작업 선택', matchOnDescription: true });
+    if (picks && picks.length) await archiveMany(picks.map((p) => p.c.task));
+  });
+  reg('svnwt.archiveChecked', async () => {
+    const ids = tree.select || new Set();
+    const tasks = archiveCandidates(service).filter((c) => !c.block && ids.has(c.task.id)).map((c) => c.task);
+    if (!tasks.length) { vscode.window.showInformationMessage('체크한 작업이 없습니다.'); return; }
+    if (await archiveMany(tasks)) endSelect();
+  });
+  reg('svnwt.endSelect', () => endSelect());
   reg('svnwt.relocateScopes', () => housekeeping.offerRelocate(ctx, { always: true }));
 
   // F2 in the tree: the selected task (keybindings pass no argument)
@@ -2063,6 +2085,65 @@ async function archiveAndTell(t, { force = false } = {}) {
   if (real.length) vscode.window.showWarningMessage(real.join('\n'));
   else vscode.window.setStatusBarMessage(`#${t.no} 보관했습니다.${r.worktreeLeft ? ' worktree 폴더는 쓰는 프로그램이 끝나면 지웁니다.' : ''}`, 6000);
   return r;
+}
+
+const ARCHIVE_KEEP = '커밋 기록, 리뷰, 에이전트 대화는 "보관된 작업"에 남습니다. worktree에 커밋되지 않은 변경이 있으면 커밋해서 같이 보관합니다.';
+
+/**
+ * Archive several tasks after one question (여러 작업 보관). What the single 작업 보관 asks per state is decided here
+ * the safe way: a landed changelist and changes left out of a commit stay in the working copy.
+ * @returns {Promise<boolean>} false: the user said no
+ */
+async function archiveMany(tasks) {
+  const MAX = 15;
+  const lines = tasks.slice(0, MAX).map((t) => `#${t.no} ${t.title} · ${stateLabel(t)}`);
+  if (tasks.length > MAX) lines.push(`… 외 ${tasks.length - MAX}개`);
+  const notes = [];
+  if (tasks.some((t) => t.status === 'landed')) notes.push('커밋 대기 작업의 changelist 변경은 working copy에 그대로 둡니다.');
+  if (tasks.some((t) => t.status === 'committed' && (t.leftovers || []).length)) notes.push('커밋에서 빠진 변경은 working copy에 그대로 둡니다.');
+  notes.push(ARCHIVE_KEEP);
+  const a = await vscode.window.showWarningMessage(`작업 ${tasks.length}개를 보관할까요? worktree 폴더와 브랜치를 지웁니다.`,
+    { modal: true, detail: `${lines.join('\n')}\n\n${notes.join('\n')}` }, '보관');
+  if (a !== '보관') return false;
+  const done = [];
+  const problems = [];
+  let left = 0;
+  await withProgress(`작업 ${tasks.length}개 보관하는 중…`, async (progress) => {
+    for (const x of tasks) {
+      progress.report({ message: `#${x.no}`, increment: 100 / tasks.length });
+      try {
+        const t = service.resolveTask(x.id).task;
+        if (t.status === 'archived') continue;
+        const r = await housekeeping.archive(t, { force: t.status !== 'committed' });
+        done.push(t);
+        if (r.worktreeLeft) left++;
+        problems.push(...r.warnings.filter((w) => !(r.worktreeLeft && w.includes(r.worktreeLeft))).map((w) => `#${t.no}: ${w}`));
+      } catch (e) { problems.push(`#${x.no} 보관 실패: ${e.message}`); }
+    }
+  });
+  refreshAll();
+  if (problems.length) vscode.window.showWarningMessage(problems.join('\n'));
+  if (done.length) vscode.window.setStatusBarMessage(`$(archive) ${done.map((t) => `#${t.no}`).join(', ')} 보관했습니다.${left ? ' worktree 폴더는 쓰는 프로그램이 끝나면 지웁니다.' : ''}`, 6000);
+  return true;
+}
+
+/** The task rows get checkboxes; the view's title bar swaps to 선택한 작업 보관 / 선택 취소. Esc in the tree ends it. */
+function startSelect(list) {
+  tree.select = new Set(list.filter((c) => c.task.status === 'committed').map((c) => c.task.id));
+  vscode.commands.executeCommand('setContext', 'svnwt.selecting', true);
+  syncSelectCount();
+  tree.refresh();
+}
+function endSelect() {
+  if (!tree || !tree.select) return;
+  tree.select = null;
+  vscode.commands.executeCommand('setContext', 'svnwt.selecting', false);
+  syncSelectCount();
+  tree.refresh();
+}
+// the line above the rows: the view's own header (description) is not drawn while it is the only view of the bar
+function syncSelectCount() {
+  if (taskView) taskView.message = tree && tree.select ? `보관할 작업 ${tree.select.size}개 선택` : undefined;
 }
 
 async function afterCommit(t, res, output) {
@@ -2640,8 +2721,18 @@ async function activate(ctx) {
   };
   syncRules(ctx);
   setTimeout(() => syncCopilotInstructions(ctx).catch((e) => log(`지침 위치: ${e.message}`)), 3000); // finds the folder once per scope
-  taskView =vscode.window.createTreeView('svnwt.tasks', { treeDataProvider: tree, showCollapseAll: true });
+  // checkboxes only while "여러 작업 보관" is on: a checked task row must not check its file rows
+  taskView = vscode.window.createTreeView('svnwt.tasks', { treeDataProvider: tree, showCollapseAll: true, manageCheckboxStateManually: true });
   ctx.subscriptions.push(taskView);
+  ctx.subscriptions.push(taskView.onDidChangeCheckboxState((e) => {
+    if (!tree.select) return;
+    for (const [node, state] of e.items) {
+      if (!node || node.kind !== 'task') continue;
+      if (state === vscode.TreeItemCheckboxState.Checked) tree.select.add(node.task.id);
+      else tree.select.delete(node.task.id);
+    }
+    syncSelectCount();
+  }));
   ctx.subscriptions.push(taskView.onDidChangeSelection((e) => { if (e.selection.length) treeTaskId = taskIdOf(e.selection[0]); }));
   ctx.subscriptions.push(vscode.workspace.registerFileSystemProvider(SCHEME, new GitFs(service), { isReadonly: true, isCaseSensitive: true }));
   visualStudio = createVisualStudio({ vscode, service, log, pickTask, entry: () => setup.visualStudioEntry(ctx) });

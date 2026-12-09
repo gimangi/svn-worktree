@@ -257,6 +257,24 @@
         "icon": "$(archive)"
       },
       {
+        "command": "svnwt.archiveTasks",
+        "title": "여러 작업 보관",
+        "category": "SVN Worktree",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "svnwt.archiveChecked",
+        "title": "선택한 작업 보관",
+        "category": "SVN Worktree",
+        "icon": "$(archive)"
+      },
+      {
+        "command": "svnwt.endSelect",
+        "title": "선택 취소",
+        "category": "SVN Worktree",
+        "icon": "$(close)"
+      },
+      {
         "command": "svnwt.checkEnvironment",
         "title": "환경 점검 (Git / SVN)",
         "category": "SVN Worktree"
@@ -489,18 +507,33 @@
       "view/title": [
         {
           "command": "svnwt.agent.newTask",
-          "when": "view == svnwt.tasks",
+          "when": "view == svnwt.tasks && !svnwt.selecting",
           "group": "navigation@0"
         },
         {
           "command": "svnwt.createTask",
-          "when": "view == svnwt.tasks",
+          "when": "view == svnwt.tasks && !svnwt.selecting",
           "group": "navigation@1"
         },
         {
           "command": "svnwt.refresh",
-          "when": "view == svnwt.tasks",
+          "when": "view == svnwt.tasks && !svnwt.selecting",
           "group": "navigation@2"
+        },
+        {
+          "command": "svnwt.archiveTasks",
+          "when": "view == svnwt.tasks && svnwt.hasScope && !svnwt.selecting",
+          "group": "navigation@3"
+        },
+        {
+          "command": "svnwt.archiveChecked",
+          "when": "view == svnwt.tasks && svnwt.selecting",
+          "group": "navigation@0"
+        },
+        {
+          "command": "svnwt.endSelect",
+          "when": "view == svnwt.tasks && svnwt.selecting",
+          "group": "navigation@1"
         },
         {
           "command": "svnwt.initScope",
@@ -795,6 +828,14 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "svnwt.archiveChecked",
+          "when": "svnwt.selecting"
+        },
+        {
+          "command": "svnwt.endSelect",
+          "when": "svnwt.selecting"
+        },
         {
           "command": "svnwt.renameTask",
           "when": "false"
@@ -1245,6 +1286,11 @@
       }
     ],
     "keybindings": [
+      {
+        "command": "svnwt.endSelect",
+        "key": "escape",
+        "when": "focusedView == svnwt.tasks && svnwt.selecting && !inputFocus"
+      },
       {
         "command": "svnwt.showTasks",
         "key": "ctrl+alt+w",

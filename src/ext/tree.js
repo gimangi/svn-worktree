@@ -4,7 +4,7 @@ const path = require('path');
 const fs = require('fs');
 
 // the state name, description and icon of a task row: shared with the task list quick pick
-const { STATUS_LABEL, stateLabel, scopeWcState, taskRow } = require('./taskRow');
+const { STATUS_LABEL, stateLabel, scopeWcState, taskRow, archiveBlock } = require('./taskRow');
 // longer wording for tooltips / review header
 const STATUS_TEXT = {
   active: 'worktree에서 작업 중',
@@ -29,6 +29,8 @@ class TaskTree {
     this._emitter = new vscode.EventEmitter();
     this.onDidChangeTreeData = this._emitter.event;
     this.error = null;
+    // "여러 작업 보관": the ids of the checked tasks while the task rows show checkboxes, null otherwise
+    this.select = null;
   }
 
   refresh() { this._emitter.fire(); }
@@ -196,6 +198,11 @@ class TaskTree {
           it.tooltip = new vscode.MarkdownString(`**#${t.no} ${t.title}**\n\n${t.description || ''}\n\n- 상태: ${label}\n- 브랜치: \`${t.branch}\`\n- worktree: \`${t.workPath}\`\n- changelist: \`${t.changelist}\`\n- 생성: ${localTime(t.createdAt)}`);
           it.command = { command: 'svnwt.openReview', title: '리뷰', arguments: [{ kind: 'task', task: t }, { preserveFocus: true }] };
           it.id = 'task:' + t.id + ':' + state;
+          if (this.select) {
+            const why = archiveBlock({ state, contextValue });
+            if (why) it.tooltip.appendMarkdown(`\n\n보관할 수 없음: ${why}`);
+            else it.checkboxState = this.select.has(t.id) ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
+          }
           return { kind: 'task', task: t, item: it };
         }), ...tail];
       }

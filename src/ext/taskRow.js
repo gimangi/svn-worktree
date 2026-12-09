@@ -91,4 +91,33 @@ function taskRow(service, scope, t, tasks, { local, commit }) {
   return { state, label, description, icon, contextValue };
 }
 
-module.exports = { STATUS_LABEL, stateLabel, scopeWcState, taskRow };
+/**
+ * Why a task cannot be archived from the "여러 작업 보관" list (null: it can). Applied or prepared on the working
+ * copy, or an agent still working in its worktree: archiving would pull the files from under them.
+ * @param {{state:string, contextValue:string}} row taskRow
+ */
+function archiveBlock({ state, contextValue }) {
+  if (state === 'local') return '로컬에 반영돼 있습니다';
+  if (state === 'prepared') return '커밋 준비됨 상태입니다';
+  if (/\.running/.test(contextValue)) return '에이전트가 실행 중입니다';
+  return null;
+}
+
+/**
+ * Every task not archived yet, as in the tree (per scope, newest first), with its row and archiveBlock.
+ * @returns {Array<{scope:object, task:object, row:object, block:string|null}>}
+ */
+function archiveCandidates(service) {
+  const out = [];
+  for (const s of service.listScopes()) {
+    const tasks = service.listTasks({ scope: s.id });
+    const wc = scopeWcState(service, s.id);
+    for (const t of tasks.slice().reverse()) {
+      const row = taskRow(service, s, t, tasks, wc);
+      out.push({ scope: s, task: t, row, block: archiveBlock(row) });
+    }
+  }
+  return out;
+}
+
+module.exports = { STATUS_LABEL, stateLabel, scopeWcState, taskRow, archiveBlock, archiveCandidates };
