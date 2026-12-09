@@ -34,16 +34,20 @@ const task = { id: 'app/3-fix', no: 3, title: '로그인 재시도', workPath: '
 
   let vs = fakeVscode();
   assert.strictEqual(await attachToChat(vs, '리뷰해줘'), true);
-  const file = { uri: { fsPath: 'C:\\wt\\3-fix\\a.c' }, range: { start: 9, end: 19 } };
+  const file = { uri: { fsPath: 'C:\\wt\\3-fix\\a.c' }, range: { start: { line: 9, character: 0 }, end: { line: 19, character: 12 } } };
+  // what the chat command takes: its own range, counted from 1 (a vscode.Range gives a chip without lines)
+  const sent = { uri: file.uri, range: { startLineNumber: 10, startColumn: 1, endLineNumber: 20, endColumn: 13 } };
   await attachToChat(vs, '파일 `a.c` 10-20행: ', { files: [file] });
   await attachToChat(vs, 'x', { files: [] });
+  await attachToChat(vs, '파일 전체', { files: [file.uri] });
   assert.deepStrictEqual(vs.ran, [
     [CHAT_CMD, { query: '리뷰해줘', isPartialQuery: true }],
-    [CHAT_CMD, { query: '파일 `a.c` 10-20행: ', isPartialQuery: true, attachFiles: [file] }],
+    [CHAT_CMD, { query: '파일 `a.c` 10-20행: ', isPartialQuery: true, attachFiles: [sent] }],
     [CHAT_CMD, { query: 'x', isPartialQuery: true }],
+    [CHAT_CMD, { query: '파일 전체', isPartialQuery: true, attachFiles: [file.uri] }],
   ]);
   assert(vs.ran.every((r) => r[0] === CHAT_CMD && !('mode' in r[1])), 'one command, no mode');
-  ok('채팅에 넣기: 보이는 채팅의 입력란에만 (보내지 않음, 새 세션·세션 종류·mode 없음), 파일은 첨부로');
+  ok('채팅에 넣기: 보이는 채팅의 입력란에만 (보내지 않음, 새 세션·세션 종류·mode 없음), 파일은 첨부로 (줄 범위는 1부터 세는 형식으로 바꿔서)');
 
   vs = fakeVscode({ fail: true });
   const logged = [];
@@ -69,7 +73,7 @@ const task = { id: 'app/3-fix', no: 3, title: '로그인 재시도', workPath: '
 
   vs = fakeVscode({ target: 'chat' });
   await sendTaskRequest(vs, task, '리뷰 지적을 고쳐줘', { files: [file] });
-  assert.deepStrictEqual(vs.ran, [[CHAT_CMD, { query: taskRequestText(task, '리뷰 지적을 고쳐줘'), isPartialQuery: true, attachFiles: [file] }]]);
+  assert.deepStrictEqual(vs.ran, [[CHAT_CMD, { query: taskRequestText(task, '리뷰 지적을 고쳐줘'), isPartialQuery: true, attachFiles: [sent] }]]);
   vs = fakeVscode({ target: 'background' });
   await sendTaskRequest(vs, task, '리뷰 지적을 고쳐줘');
   assert.deepStrictEqual(vs.ran, [['svnwt.agent.instruct', task.id, '리뷰 지적을 고쳐줘'], ['svnwt.openReview', task.id]]);

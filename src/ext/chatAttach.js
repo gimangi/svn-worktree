@@ -36,14 +36,26 @@ function taskRequestText(task, prompt) {
 }
 
 /**
- * `text` into the input of the chat on screen. `files`: attached there as context, `Uri` or `{ uri, range }`
- * (VS Code leaves out files that do not exist). The input is replaced by `text`: VS Code offers no way to add to
- * what is typed there. No chat at all: the clipboard.
+ * A file for the chat command's `attachFiles`. The command wants the lines as the workbench's own range
+ * ({ startLineNumber, startColumn, endLineNumber, endColumn }, counted from 1). A `vscode.Range` (also inside a
+ * `vscode.Location`) is not converted on the way: the file is attached, but as a chip without lines that the chat
+ * does not treat as a file (seen in VS Code 1.148).
+ */
+function chatFile(f) {
+  const r = f && f.range;
+  if (!r || !r.start || typeof r.start.line !== 'number') return f;
+  return { uri: f.uri, range: { startLineNumber: r.start.line + 1, startColumn: r.start.character + 1, endLineNumber: r.end.line + 1, endColumn: r.end.character + 1 } };
+}
+
+/**
+ * `text` into the input of the chat on screen. `files`: attached there as context, `Uri` or `{ uri, range }` with
+ * a `vscode.Range` (VS Code leaves out files that do not exist). The input is replaced by `text`: VS Code offers no
+ * way to add to what is typed there. No chat at all: the clipboard.
  * @returns {Promise<boolean>} false: it went to the clipboard
  */
 async function attachToChat(vscode, text, { files, log } = {}) {
   try {
-    await vscode.commands.executeCommand(CHAT_CMD, Object.assign({ query: text, isPartialQuery: true }, files && files.length ? { attachFiles: files } : {}));
+    await vscode.commands.executeCommand(CHAT_CMD, Object.assign({ query: text, isPartialQuery: true }, files && files.length ? { attachFiles: files.map(chatFile) } : {}));
     return true;
   } catch (e) {
     if (log) log(`채팅: 입력란에 넣지 못해 클립보드에 복사했습니다 (${e.message})`);
