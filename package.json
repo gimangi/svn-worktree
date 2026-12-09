@@ -440,7 +440,7 @@
       {
         "category": "SVN Worktree",
         "command": "svnwt.viewedSince",
-        "title": "확인한 뒤 바뀐 부분"
+        "title": "확인 후 바뀐 부분"
       },
       {
         "category": "SVN Worktree",
@@ -450,13 +450,13 @@
       {
         "category": "SVN Worktree",
         "command": "svnwt.viewedOpenLeft",
-        "title": "남은 파일 diff 보기",
+        "title": "남은 파일 diff",
         "icon": "$(diff-multiple)"
       },
       {
         "category": "SVN Worktree",
         "command": "svnwt.viewedAskHolds",
-        "title": "보류한 파일 질문"
+        "title": "보류 질문"
       },
       {
         "category": "SVN Worktree",
@@ -1330,7 +1330,7 @@
           "type": "array",
           "items": { "type": "string" },
           "default": ["**/*.designer.cs","**/*.designer.vb","**/*.g.cs","**/*.g.i.cs","**/*.resx","**/*.edmx","**/*.edmx.diagram","**/Service References/**/Reference.cs","**/*.min.js","**/*.min.css","**/*.map","**/package-lock.json","**/yarn.lock","**/pnpm-lock.yaml"],
-          "markdownDescription": "리뷰 화면에서 *볼 필요가 적은 파일* 로 아래에 모아 접어 둘 파일 (glob, 대소문자 무시). 공백만 바뀐 파일도 함께 모입니다. diff의 `Alt+Enter` 는 이 파일들을 마지막에 엽니다."
+          "markdownDescription": "리뷰 화면 맨 아래 *볼 필요가 적은 파일*에 접어 둘 파일 (glob, 대소문자 무시). 공백만 바뀐 파일도 여기에 들어갑니다. diff의 `Alt+Enter`는 이 파일들을 마지막에 엽니다."
         },
         "svnwt.diffPlacement": {
           "type": "string",

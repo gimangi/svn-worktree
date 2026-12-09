@@ -209,7 +209,7 @@ async function main() {
     r = await untilRows((x) => stateOf(x, f0) === 'changed', '확인 후 바뀜', 20000);
     check('a commit to a marked file: 확인 후 바뀜 with "바뀐 부분"', /확인 후 바뀜/.test(r.find((x) => x.path === f0).text) && /바뀐 부분/.test(r.find((x) => x.path === f0).text) && /바뀜 1/.test(await head()), r.find((x) => x.path === f0).text);
     await d.webview(`(doc) => { [...doc.querySelectorAll('tr.file')].find((x) => JSON.parse(x.dataset.file).path === ${JSON.stringify(f0)}).querySelector('a.since').click(); return true; }`, 8000, P);
-    const t2 = await waitTab(/확인한 뒤 ↔/, 'since diff');
+    const t2 = await waitTab(/확인한 때 ↔/, 'since diff');
     await sleep(800);
     const lines = await d.eval(`(() => { const e = [...document.querySelectorAll('.monaco-diff-editor .editor.original .view-lines')].find((x) => x.getBoundingClientRect().width > 0); return e ? e.innerText : ''; })()`);
     check('바뀐 부분: the file as marked ↔ now', !/after the check/.test(lines) && /mul|add|main/.test(lines), `${t2} · left: ${lines.slice(0, 60).replace(/\s+/g, ' ')}`);

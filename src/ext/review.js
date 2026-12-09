@@ -20,7 +20,7 @@ const PV_TIP = '미리보기 탭이라 다른 작업을 열면 이 탭이 바뀝
 const taskNo = (id) => { const m = /^(\d+)-/.exec(String(id || '')); return m ? '#' + m[1] : String(id || ''); };
 const FILE_ROWS_MAX = 300; // changed files listed in the review until "모두 표시"
 // tooltip of the mark at the start of a file row (확인 / 보류, src/core/viewed.js)
-const VIEW_TIP = { todo: '확인 표시 (Space)', ok: '확인함 · 누르면 취소', changed: '확인한 뒤 바뀜 · 누르면 다시 확인', hold: '보류 · 누르면 확인' };
+const VIEW_TIP = { todo: '확인 표시 (Space)', ok: '확인함 · 누르면 취소', changed: '확인 후 바뀜 · 누르면 다시 확인', hold: '보류 · 누르면 확인' };
 
 /**
  * PR-like review panel for one task.
@@ -506,7 +506,7 @@ class ReviewPanel {
       <tr class="file nav${vs ? ` v-${v.state}` : ''}${vs && vs.last === f.path ? ' last' : ''}${inGroup !== null ? ' in' : ''}" tabindex="0" data-file='${esc(JSON.stringify(f))}'${inGroup !== null ? ` data-in="${esc(inGroup)}"` : ''}${vs && vs.last === f.path ? ' title="마지막으로 본 파일"' : ''}>
         ${vs ? `<td class="vck" title="${esc(VIEW_TIP[v.state])}"><span class="vm"></span></td>` : ''}<td><span class="st st-${esc(f.status)}">${esc(f.status)}</span></td>
         <td class="path">${label}${t.landed && t.landed.shared && t.landed.shared[f.path] ? ` <span class="badge info" title="같이 고친 작업: ${esc(t.landed.shared[f.path])}">공유</span>` : ''}${low}${mark}${cm}${blk}</td>
-        <td class="num">${vs ? `<a href="#" class="vhold" title="${v.state === 'hold' ? '보류 풀기' : '나중에 다시 볼 파일로 표시'} (H)">${v.state === 'hold' ? '보류 풀기' : '보류'}</a> ` : ''}<span class="plus">+${f.add || 0}</span> <span class="minus">-${f.del || 0}</span>${f.binary ? ' <span class="muted">binary</span>' : ''}</td>
+        <td class="num">${vs ? `<a href="#" class="vhold" title="${v.state === 'hold' ? '보류 풀기' : '보류'} (H)">${v.state === 'hold' ? '보류 풀기' : '보류'}</a> ` : ''}<span class="plus">+${f.add || 0}</span> <span class="minus">-${f.del || 0}</span>${f.binary ? ' <span class="muted">binary</span>' : ''}</td>
       </tr>`;
     };
     /** A folder / the files rarely read: one row with a mark for all of them; its rows fold under it (the page remembers). */
@@ -541,7 +541,7 @@ class ReviewPanel {
       fileRows = [...byDir].map(([d, fl]) => groupRow(d, d === '.' ? '(루트)' : d + '/', fl) + fl.map((f) => row(f, { inGroup: d, name: path.posix.basename(f.path) })).join('')).join('');
     } else fileRows = shown.map((f) => row(f)).join('');
     if (lowShown.length) {
-      fileRows += groupRow(':low', '볼 필요가 적은 파일', lowShown, { fold: true, tip: '생성 파일(설정 svnwt.reviewLowFiles)과 공백만 바뀐 파일. Enter 접기·펼치기 · Space 모두 확인' })
+      fileRows += groupRow(':low', '볼 필요가 적은 파일', lowShown, { fold: true, tip: '생성 파일(svnwt.reviewLowFiles)과 공백만 바뀐 파일\nEnter 접기·펼치기 · Space 모두 확인' })
         + lowShown.map((f) => row(f, { inGroup: ':low' })).join('');
     }
     fileRows += moreRow;
@@ -555,7 +555,7 @@ class ReviewPanel {
       const stale = r.commit && r.commit !== info.tip ? '<span class="muted">(이전 커밋 기준)</span>' : '';
       const cm = (r.comments || []).map((c) => `
         <li class="sev-${esc(c.severity)}"><a href="#" class="loc" data-file="${esc(c.file)}" data-line="${esc(c.line || '')}">${esc(c.file)}${c.line ? ':' + esc(c.line) : ''}</a>
-        <span class="badge ${(SEVERITY[c.severity] || [])[1] || 'muted'}">${esc((SEVERITY[c.severity] || [c.severity])[0])}</span>${info.viewed && info.viewed.by[c.file] && info.viewed.by[c.file].state === 'ok' ? ' <span class="badge muted" title="이 파일을 확인함으로 표시했습니다">파일 확인함</span>' : ''}
+        <span class="badge ${(SEVERITY[c.severity] || [])[1] || 'muted'}">${esc((SEVERITY[c.severity] || [c.severity])[0])}</span>${info.viewed && info.viewed.by[c.file] && info.viewed.by[c.file].state === 'ok' ? ' <span class="badge muted">파일 확인함</span>' : ''}
         <div class="body">${esc(c.body)}</div></li>`).join('');
       const checks = r.checks || [];
       const checkLi = (c) => {
@@ -600,13 +600,13 @@ class ReviewPanel {
     if (!vs || !vs.n.total) return '';
     const n = vs.n;
     const all = n.ok === n.total;
-    const tip = '파일 앞 동그라미나 Space로 확인 표시, H로 보류. diff에서는 Alt+Enter로 확인하고 다음 파일로 갑니다.';
+    const tip = 'Space 확인 · H 보류 · diff에서 Alt+Enter 확인하고 다음 파일';
     const counts = `<span class="vprog${all ? ' done' : ''}" title="${esc(tip)}">${all ? '모두 확인함' : `확인 ${n.ok}/${n.total}`}${n.hold ? ` · 보류 ${n.hold}` : ''}${n.changed ? ` · 바뀜 ${n.changed}` : ''}</span>`;
     const filter = this.onlyLeft ? ' · <a href="#" data-cmd="onlyLeft" class="vfilter">모두 보기</a>'
       : n.ok && !all ? ` · <a href="#" data-cmd="onlyLeft" class="vfilter">남은 ${n.left}개만</a>` : '';
     // once marks are in use: what is left as one multi-file diff, the held files as a question to the agent
-    const more = (n.ok || n.hold) && !all ? ' · <a href="#" data-cmd="openLeft" class="vfilter" title="확인 안 한 파일을 한 번에 diff로 (확인 후 바뀐 파일은 확인한 때와 비교)">남은 파일 diff</a>' : '';
-    const ask = n.hold ? ' · <a href="#" data-cmd="askHolds" class="vfilter" title="보류한 파일과 메모를 에이전트에게 보냅니다">보류 질문</a>' : '';
+    const more = (n.ok || n.hold) && !all ? ' · <a href="#" data-cmd="openLeft" class="vfilter" title="확인 안 한 파일을 diff 하나로 엽니다. 확인 후 바뀐 파일은 확인한 때와 비교합니다.">남은 파일 diff</a>' : '';
+    const ask = n.hold ? ' · <a href="#" data-cmd="askHolds" class="vfilter" title="보류한 파일과 메모를 채팅 입력란에 넣습니다">보류 질문</a>' : '';
     return ` ${counts}${filter}${more}${ask}`;
   }
 

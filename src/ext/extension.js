@@ -649,7 +649,7 @@ async function openFileDiff(taskId, f, opts = {}) {
   else { where = await showOptions(task.id); detach = diffPlacement() === 'window'; }
   if (opts.at) where.selection = new vscode.Range(opts.at, opts.at);
   const label = diffLabel(scope, task, f, idx, files.length, right);
-  await vscode.commands.executeCommand('vscode.diff', left, right, opts.since ? label.replace(`(r${scope.revision} ↔`, '(확인한 뒤 ↔') : label, where);
+  await vscode.commands.executeCommand('vscode.diff', left, right, opts.since ? label.replace(`(r${scope.revision} ↔`, '(확인한 때 ↔') : label, where);
   if (right.scheme === 'file') unsaved.warnStale({ uri: right }, { force: true });
   if (detach) await moveDiffToNewWindow();
   updateDiffNavContext();

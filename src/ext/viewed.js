@@ -153,7 +153,7 @@ function showBar() {
   const st = sum.by[c.f.path].state;
   const b = blocks && blocks.right === c.nav.right && blocks.hunks.length > 1 ? ` · 블록 ${blocks.seen.size}/${blocks.hunks.length}` : '';
   bar.text = `$(checklist) ${n.ok === n.total ? '모두 확인함' : `확인 ${n.ok}/${n.total}`}${st === 'hold' ? ' · 보류' : st === 'changed' ? ' · 확인 후 바뀜' : ''}${b}`;
-  bar.tooltip = `#${c.task.no} ${n.hold ? `보류 ${n.hold}개 · ` : ''}남은 파일 보기\nAlt+Enter 확인하고 다음 파일 · Alt+Shift+Enter 보류${b ? '\n블록: 화면에 다 보인 변경 블록 (스크롤바의 표시는 아직 안 본 블록)' : ''}`;
+  bar.tooltip = `#${c.task.no} 남은 파일${n.hold ? ` · 보류 ${n.hold}` : ''}\nAlt+Enter 확인하고 다음 파일 · Alt+Shift+Enter 보류${b ? '\n블록: 화면에 다 보인 변경 블록. 안 본 블록은 스크롤바에 표시' : ''}`;
   bar.show();
 }
 
@@ -233,7 +233,7 @@ async function toggleMany(taskId, rels) {
 async function toggleInDiff(hold) {
   const c = await current();
   if (!c) return;
-  if (c.task.status === 'archived') { vscode.window.showInformationMessage('보관된 작업에는 확인 표시를 하지 않습니다.'); return; }
+  if (c.task.status === 'archived') { vscode.window.showInformationMessage('보관한 작업에는 확인 표시를 할 수 없습니다.'); return; }
   const st = sumOf(c.task.id, c.files).by[c.f.path].state;
   const next = hold ? (st === 'hold' ? null : 'hold') : (st === 'ok' ? null : 'ok');
   let note = null;
@@ -244,7 +244,7 @@ async function toggleInDiff(hold) {
   const sum = sumOf(c.task.id, c.files);
   const i = viewed.nextOpen(c.files, sum, c.files.indexOf(c.f));
   if (i < 0) {
-    vscode.window.setStatusBarMessage(sum.n.hold ? `모두 확인했습니다. 보류 ${sum.n.hold}개가 남았습니다.` : '모두 확인했습니다.', 5000);
+    vscode.window.setStatusBarMessage(sum.n.hold ? `모두 확인했습니다. 보류 ${sum.n.hold}개` : '모두 확인했습니다.', 5000);
     await vscode.commands.executeCommand('svnwt.backToReview');
     return;
   }
@@ -266,7 +266,7 @@ async function sinceDiff(taskId, rel) {
   const since = sumOf(taskId, r.files).by[f.path].since;
   const git = since ? await api.service.git(r.scope) : null;
   if (!git || !(await git.blob(since, f.path))) {
-    vscode.window.showInformationMessage(`${path.posix.basename(f.path)}: 확인한 때의 내용이 없어 전체 diff를 엽니다.`);
+    vscode.window.showInformationMessage(`${path.posix.basename(f.path)}: 확인한 때의 파일이 없어 전체 diff를 엽니다.`);
     await api.openDiff(taskId, f, {});
     return;
   }
@@ -295,7 +295,7 @@ async function remaining() {
   const rank = (f) => { const s = sum.by[f.path]; return (s.state === 'hold' ? 2 : 0) + (s.low ? 1 : 0); };
   const left = c.files.filter((f) => sum.by[f.path].state !== 'ok').sort((a, b) => rank(a) - rank(b));
   if (!left.length) { vscode.window.showInformationMessage(`#${c.task.no}: 모두 확인했습니다.`); return; }
-  const items = [{ label: '$(diff-multiple) 남은 파일 모두 한 번에 보기', all: true }, ...left.map((f) => {
+  const items = [{ label: '$(diff-multiple) 남은 파일 diff', all: true }, ...left.map((f) => {
     const s = sum.by[f.path];
     const dir = path.posix.dirname(f.path) === '.' ? '' : path.posix.dirname(f.path);
     return { label: `${ICON[s.state]} ${path.posix.basename(f.path)}`, description: [DESC[s.state], s.note, s.low ? '볼 필요 적음' : '', dir].filter(Boolean).join(' · '), f };
@@ -312,8 +312,8 @@ async function askHolds(taskId) {
   const held = r.files.filter((f) => sum.by[f.path].state === 'hold');
   if (!held.length) { vscode.window.showInformationMessage(`#${r.task.no}: 보류한 파일이 없습니다.`); return; }
   const lines = held.map((f) => `- ${f.path}${sum.by[f.path].note ? `: ${sum.by[f.path].note}` : ''}`).join('\n');
-  const value = `리뷰하다가 다시 보려고 보류한 파일입니다. 파일마다 메모에 답하고, 고쳐야 하면 worktree(${r.task.workPath})에서 고친 뒤 git 커밋해 주세요.\n${lines}`;
-  const asked = await api.askRequestText(r.task, { title: `#${r.task.no} 보류한 파일 ${held.length}개 질문`, placeHolder: '요청', value });
+  const value = `리뷰 중에 보류한 파일입니다. 메모에 답하고, 고칠 것이 있으면 고친 뒤 커밋해 주세요.\n${lines}`;
+  const asked = await api.askRequestText(r.task, { title: `#${r.task.no} 보류 질문 (${held.length})`, placeHolder: '요청', value });
   if (!asked) return;
   await api.sendTaskRequest(r.task, asked.text, { here: asked.here });
 }
@@ -343,7 +343,7 @@ async function confirmLeft(t) {
 function register(ctx, reg, lend) {
   api = lend;
   bar = vscode.window.createStatusBarItem('svnwt.viewed', vscode.StatusBarAlignment.Right, 90);
-  bar.name = 'SVN Worktree: 확인한 파일';
+  bar.name = 'SVN Worktree: 확인 진행';
   bar.command = 'svnwt.viewedRemaining';
   ctx.subscriptions.push(bar, unseenDeco, commentDeco);
   ctx.subscriptions.push(vscode.window.onDidChangeTextEditorVisibleRanges(onScroll));
