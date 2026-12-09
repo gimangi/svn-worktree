@@ -2268,13 +2268,25 @@ function syncRules(ctx) {
     const added = list.filter((x) => !knownRules.has(x.id) && x.by !== 'user');
     for (const x of added) {
       log(`새 규칙 (${x.by}${x.taskNo ? `, #${x.taskNo}` : ''}): ${x.text}`);
-      vscode.window.showInformationMessage(`새 규칙 저장됨${x.taskNo ? ` (#${x.taskNo})` : ''}: ${x.text}`, '규칙 보기').then((a) => {
-        if (a) vscode.commands.executeCommand('svnwt.tasks.focus');
-      });
+      unlessStale(vscode.window.showInformationMessage(`새 규칙 저장됨${x.taskNo ? ` (#${x.taskNo})` : ''}: ${x.text}`, '규칙 보기', '저장 취소'),
+        (a) => (a === '저장 취소' ? ruleGone(x) : null)).then((a) => {
+        if (a === '규칙 보기') vscode.commands.executeCommand('svnwt.tasks.focus');
+        if (a !== '저장 취소') return;
+        service.removeRule(x.id);
+        log(`규칙 저장 취소: ${x.text}`);
+        syncRules(ctx);
+      }).catch((e) => log(`규칙 저장 취소 실패: ${e.message}`));
     }
   }
   knownRules = ids;
   if (tree) tree.refresh();
+}
+
+/** Why "저장 취소" on a new-rule toast no longer applies: the rule was removed or edited since (null: it still does). */
+function ruleGone(x) {
+  const cur = service.listRules().find((r) => r.id === x.id);
+  if (!cur) return '이미 삭제한 규칙입니다.';
+  return cur.text === x.text ? null : '그 뒤에 수정한 규칙입니다.';
 }
 
 // ------------------------------------------------------------------ project instructions (.github/instructions)
