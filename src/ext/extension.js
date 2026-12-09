@@ -1113,15 +1113,12 @@ function registerCommands(ctx) {
 
   reg('svnwt.svnUpdateScope', async (arg) => {
     const s = await pickScope(arg);
-    const ok = await vscode.window.showWarningMessage(`"${s.svnPath}"에서 svn update를 실행할까요?`, { modal: true }, '실행');
+    const ok = await vscode.window.showWarningMessage(`"${s.svnPath}"에서 svn update를 실행할까요?`, { modal: true, detail: '진행 중인 작업은 update 후 새 기준으로 rebase합니다.' }, '실행');
     if (ok !== '실행') return;
-    const from = s.revision;
-    const r = await withProgress(`svn update: ${s.id}`, () => service.refreshScope(s.id, { svnUpdate: true }));
-    log(r.svnUpdate || '');
-    refreshAll();
-    vscode.window.setStatusBarMessage(`${s.id}: svn update 완료 (r${r.revision})`, 5000);
-    if (svnWatch) await svnWatch.offerRebase(service.resolveScope(s.id), from, { always: true });
+    await svnWatch.updateScopes([s.id]);
   });
+  // the status bar item "SVN n" and the task list row: the server's new commits, scopes to update ticked
+  reg('svnwt.svnUpdatePending', () => svnWatch && svnWatch.updatePending());
 
   reg('svnwt.removeScope', async (arg) => {
     const s = await pickScope(arg);
@@ -1158,7 +1155,8 @@ function registerCommands(ctx) {
   reg('svnwt.showTasks', async () => {
     const icon = ([id, color]) => new vscode.ThemeIcon(id, color ? new vscode.ThemeColor(color) : undefined);
     const offerButtons = agentsWindow.isAgentsWindow(vscode) && !agentsButtonsOn(ctx);
-    const items = agentsWindow.taskListRows(service, { offerButtons }).map((r) => (r.kind === 'separator'
+    const svnPending = svnWatch ? svnWatch.pendingList() : [];
+    const items = agentsWindow.taskListRows(service, { offerButtons, svnPending }).map((r) => (r.kind === 'separator'
       ? { label: r.label, kind: vscode.QuickPickItemKind.Separator }
       : { label: r.label, description: r.description, iconPath: icon(r.icon), row: r }));
     const pick = await vscode.window.showQuickPick(items, { title: 'SVN Worktree 작업', placeHolder: '작업을 고르면 리뷰 화면이 열립니다', matchOnDescription: true });

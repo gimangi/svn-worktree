@@ -35,9 +35,15 @@ function isAgentsWindow(vscode) {
  *   | {kind:'task', task:object, label:string, description:string, icon:string[]}
  *   | {kind:'action', command:string, args?:any[], label:string, description?:string, icon:string[]}>}
  */
-function taskListRows(service, { offerButtons = false } = {}) {
+function taskListRows(service, { offerButtons = false, svnPending = [] } = {}) {
   const rows = [];
   const scopes = service.listScopes();
+  // the server's new commits (the status bar item of an editor window; the Agents window has no status bar)
+  const n = svnPending.reduce((a, x) => a + x.pending.length, 0);
+  if (n && scopes.length) {
+    const by = svnPending.length > 1 ? ` · ${svnPending.map((x) => `${x.scope.name || x.scope.id} ${x.pending.length}`).join(', ')}` : '';
+    rows.push({ kind: 'action', command: 'svnwt.svnUpdatePending', label: 'svn update', description: `SVN 서버에 새 커밋 ${n}개${by}`, icon: ['cloud-download'] });
+  }
   if (!scopes.length) {
     return [
       { kind: 'action', command: 'svnwt.initScope', label: '폴더를 scope로 등록', description: '등록한 폴더는 작업마다 worktree를 따로 만들어 고칩니다', icon: ['root-folder'] },

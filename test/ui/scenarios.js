@@ -955,8 +955,8 @@ async function scenarios(d, ctx) {
     assert(fsx.existsSync(path.join(scope0.svnPath, 'NOTES.txt')), 'svn update did not run: ' + JSON.stringify({ msg, toasts: await d.notifications(), marker: ctx.svc.pendingCommits().map((m) => m.task), svn: scope0.svnPath }));
     return { note: msg };
   });
-  await step({ scenario: S12, action: '이어서 뜨는 알림 "새 기준으로 rebase할까요?" → rebase', expect: '진행 중인 작업이 새 SVN 기준으로 옮겨짐 (worktree 에 NOTES.txt), 충돌 없으면 조용히 끝남' }, async () => {
-    const msg = await toastButton('/rebase할까요/', 'rebase');
+  await step({ scenario: S12, action: '(묻지 않음) svn update 뒤 바로 rebase', expect: '진행 중인 작업이 새 SVN 기준으로 옮겨짐 (worktree 에 NOTES.txt), rebase 질문 없음, 충돌 없으면 조용히 끝남' }, async () => {
+    const msg = '';
     // a clean task is rebased; one that changed the same lines as newer SVN commits is left as it was and reported
     let left = [];
     let conflictMsg = '';
@@ -968,6 +968,7 @@ async function scenarios(d, ctx) {
     }
     assert(!left.some((t) => t.id === ctx.fresh.id) && fsx.existsSync(path.join(ctx.fresh.workPath, 'NOTES.txt')), 'clean task not rebased: ' + JSON.stringify(left));
     for (const t of left) assert(conflictMsg.includes('#' + t.no), `#${t.no} neither rebased nor reported: ${conflictMsg}`);
+    assert(!(await d.notifications()).some((x) => /rebase할까요/.test(x)), 'asked about the rebase after an approved svn update');
     const active = ctx.svc.listTasks({ scope: scope0.id }).filter((t) => t.status === 'active');
     const moved = active.filter((t) => fsx.existsSync(path.join(t.workPath, 'NOTES.txt')));
     return { note: `${msg.slice(0, 160)} · 옮겨진 작업: ${moved.map((t) => '#' + t.no).join(', ')}${conflictMsg ? ` · 충돌 알림: ${conflictMsg.slice(0, 140)}` : ''}` };

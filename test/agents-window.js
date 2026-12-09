@@ -180,6 +180,15 @@ async function main() {
   assert.ok(!taskListRows(fakeService({ scopes: [scope] })).some((x) => x.command === 'svnwt.archiveTasks'));
   ok('scope 여러 개: scope 별로 묶고, 새 작업은 어느 scope 인지 물음');
 
+  // the server's new commits: first row (no status bar in the Agents window)
+  const pend = (id, n) => ({ scope: { id }, pending: Array.from({ length: n }, (_, i) => ({ revision: i + 10 })) });
+  assert.deepStrictEqual(taskListRows(two, { svnPending: [] })[0].kind, 'separator');
+  let top = taskListRows(two, { svnPending: [pend('demo', 2)] })[0];
+  assert.deepStrictEqual([top.command, top.label, top.description], ['svnwt.svnUpdatePending', 'svn update', 'SVN 서버에 새 커밋 2개']);
+  top = taskListRows(two, { svnPending: [pend('demo', 2), pend('other', 1)] })[0];
+  assert.strictEqual(top.description, 'SVN 서버에 새 커밋 3개 · demo 2, other 1');
+  ok('SVN 서버에 새 커밋이 있으면 목록 맨 위에 svn update');
+
   assert.ok(!rows.some((x) => x.command === 'svnwt.agent.enableAgentsButtons'));
   rows = taskListRows(two, { offerButtons: true });
   assert.strictEqual(rows[rows.length - 1].command, 'svnwt.agent.enableAgentsButtons');
