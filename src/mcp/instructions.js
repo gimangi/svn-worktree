@@ -67,7 +67,10 @@ the same way an agent works on a git branch/worktree and opens a pull request.
    One rule per point, one sentence: "<언제> 는 <어떻게> 한다 (<이유>)". The condition says when it applies
    (file kind, layer, situation; the project / DB / module when it is specific to one), e.g. "주문 DB 에 테이블을 추가할
    때는 FK 를 걸지 않는다 (기존 스키마가 FK 없이 앱에서 정합성을 맞춤)". Leave the condition out only when it applies
-   everywhere. Then tell the user in one line what you saved. New requests, questions and approvals are not
+   everywhere. Before saving, compare it with \`rules\`: when one already covers the same situation and subject
+   (even in other words, or one half of it), do not add another: rewrite that one with \`replaces\` = its text, as one
+   sentence that keeps what still holds. Several old rules on one point: pass them all, they become one.
+   Then tell the user in one line what you saved or changed. New requests, questions and approvals are not
    feedback. Do not write instruction files (.github/*.md, AGENTS.md, *.instructions.md) inside a worktree for this:
    they would be committed to SVN with the task.
 11a. \`svnwt_status\` (with the path you work on), \`svnwt_task_create\` and \`svnwt_task_review_get\` may return

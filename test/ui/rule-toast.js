@@ -8,6 +8,8 @@ require('../hide-windows');
  * 2. 저장 취소 → the rule is gone from the rule list, the instructions file no longer has it.
  * 3. A rule removed in the sidebar before the button is pressed → nothing runs, one line says why, no error.
  * 4. A rule the user adds raises no toast.
+ * 5. An agent merges two rules into one → toast "규칙 2개 합침: …" with 규칙 보기 / 수정 취소; 수정 취소 brings both back
+ *    without a "새 규칙" toast for the one that was removed.
  */
 const fs = require('fs');
 const os = require('os');
@@ -135,6 +137,26 @@ async function main() {
     svc.addRule(C, { by: 'user' });
     const t3 = await waitToast(/사용자가 직접 넣은 규칙 C/, 6000);
     check('user rule → no toast', !t3 && has(C), JSON.stringify(t3));
+    await clearToasts();
+
+    // ---------------------------------------------------------------- 5. agent merges two rules → 수정 취소
+    const D = '주석은 한국어로 쓴다 (규칙 D)';
+    const E = '주석은 짧게 쓴다 (규칙 E)';
+    svc.addRule(D, { by: 'user' });
+    svc.addRule(E, { by: 'user' });
+    await sleep(1500);
+    const M = '주석은 한국어로 짧게 쓴다 (합친 규칙)';
+    const m = svc.addRule(M, { by: 'copilot', replaces: [D, E] });
+    const t5 = await waitToast(/규칙 2개 합침: .*합친 규칙/);
+    await shot('5-merged');
+    check('agent merge → toast "규칙 2개 합침" with 규칙 보기 / 수정 취소', !!m.updated && !!t5 && t5.buttons.join('|') === '규칙 보기|수정 취소' && !has(E), JSON.stringify(t5));
+    await press(/합친 규칙/, '수정 취소');
+    let back = false;
+    for (let i = 0; i < 40 && !back; i++) { await sleep(250); back = has(D) && has(E) && !has(M); }
+    await sleep(2000);
+    const after5 = await toasts();
+    check('수정 취소 → both rules back, no "새 규칙" toast, no error', back && !after5.some((x) => /새 규칙 저장됨|실패|오류|Error|찾을 수 없/.test(x.text)),
+      `rules: ${svc.listRules().map((r) => r.text).join(' / ')} · toasts: ${after5.map((x) => x.text).join(' | ')}`);
   } catch (e) {
     await shot('error');
     check('ran to the end', false, e.message.split('\n')[0]);

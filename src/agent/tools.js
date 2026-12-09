@@ -257,13 +257,23 @@ const TOOLS = [
   },
   {
     name: 'rule',
-    description: 'Save a lasting rule for every later task from the user\'s feedback (shown in the SVN Worktree sidebar, where the user deletes what they do not want). Every point that is not spec (what this task must do) is a rule: implementation direction, code writing, linting, conventions, testing, how you work. No asking; one point per call.',
-    inputSchema: { type: 'object', required: ['text'], properties: { text: S('The rule, one sentence in the language of the user: "<언제> 는 <어떻게> 한다 (<이유>)"'), why: S('The feedback it comes from') } },
+    description: 'Save a lasting rule for every later task from the user\'s feedback (shown in the SVN Worktree sidebar, where the user deletes what they do not want). Every point that is not spec (what this task must do) is a rule: implementation direction, code writing, linting, conventions, testing, how you work. No asking; one point per call. One rule per point: when an existing rule covers the same situation and subject, pass it in `replaces` and send the one sentence it becomes. When a rule looks close, nothing is saved and the close rules come back: call again with `replaces` (same point) or `distinct`=true.',
+    inputSchema: {
+      type: 'object', required: ['text'], properties: {
+        text: S('The rule, one sentence in the language of the user: "<언제> 는 <어떻게> 한다 (<이유>)"'), why: S('The feedback it comes from'),
+        replaces: { type: 'array', items: { type: 'string' }, description: 'Existing rules (text or id) on the same point: the first gets `text`, the others are removed' },
+        distinct: { type: 'boolean', description: 'true = a different point from the close rules of the last call' },
+      },
+    },
     async run(ctx, a) {
       const text = String(a.text || '').trim();
       if (!text) throw new Error('규칙 내용이 비어 있습니다.');
-      if (ctx.service.listRules().some((r) => r.text.toLowerCase() === text.toLowerCase())) return '이미 있는 규칙입니다.';
-      ctx.service.addRule(text, { why: a.why, task: ctx.task.id, by: 'agent' });
+      const r = ctx.service.addRule(text, { why: a.why, task: ctx.task.id, by: 'agent', replaces: a.replaces, distinct: !!a.distinct });
+      if (r.similar) {
+        return `저장하지 않았습니다. 비슷한 규칙:\n${r.similar.map((x) => `- ${x.text}`).join('\n')}\n같은 내용이면 replaces 에 그 규칙을 넣고 한 문장으로 다시 호출하고, 다른 내용이면 distinct=true 로 다시 호출하세요.`;
+      }
+      if (r.updated) return `규칙을 고쳤습니다${r.merged.length ? ` (${r.merged.length + 1}개를 하나로)` : ''}: ${r.rule.text}. 요약에 "규칙 수정: …" 로 한 줄 적으세요.`;
+      if (!r.added) return '이미 있는 규칙입니다.';
       return `규칙에 추가했습니다: ${text}. 요약에 "규칙 추가: …" 로 한 줄 적으세요.`;
     },
   },
@@ -281,7 +291,7 @@ function describe(name, a) {
     case 'run_command': return `실행 ${a.command}`;
     case 'git_commit': return `커밋 "${String(a.message || '').split('\n')[0]}"`;
     case 'svn_changelist': return a.dry_run ? 'SVN 반영 미리보기' : 'SVN changelist 만들기';
-    case 'rule': return `규칙 추가 "${a.text}"`;
+    case 'rule': return `${a.replaces && a.replaces.length ? '규칙 수정' : '규칙 추가'} "${a.text}"`;
     default: return name;
   }
 }

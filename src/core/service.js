@@ -2687,14 +2687,19 @@ class Service {
     return Object.assign({ scope: scope.id }, this.instructionsDir(scope.id));
   }
 
-  addRule(text, { why, task, by } = {}) {
+  /** `replaces`: ids or texts of the rules this one rewrites (merged into one); `distinct`: added even when one looks similar. */
+  addRule(text, { why, task, by, replaces, distinct } = {}) {
     let t = null;
     let scope = null;
     if (task) { try { ({ task: t, scope } = this.resolveTask(task)); } catch (_) { /* rule without a task */ } }
-    return rules.add({ text, why, by, scope: scope && scope.id, task: t && t.id, taskNo: t && t.no, taskTitle: t && t.title });
+    return rules.add({ text, why, by, replaces, distinct, scope: scope && scope.id, task: t && t.id, taskNo: t && t.no, taskTitle: t && t.title });
   }
 
   updateRule(id, text) { return rules.update(id, text); }
+
+  undoRule(id) { return rules.undo(id); }
+
+  similarRules(text) { return rules.similar(text); }
 
   removeRule(id) { return rules.remove(id); }
 

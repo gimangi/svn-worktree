@@ -1605,9 +1605,20 @@ function registerCommands(ctx) {
   reg('svnwt.addRule', async () => {
     const text = await vscode.window.showInputBox({ title: '규칙 추가', prompt: '모든 작업에서 Copilot이 지킬 규칙 (한 문장)', ignoreFocusOut: true });
     if (!text || !text.trim()) return;
-    const r = service.addRule(text, { by: 'user' });
+    const t = text.replace(/\s+/g, ' ').trim();
+    const close = service.similarRules(t).filter((x) => x.text.toLowerCase() !== t.toLowerCase());
+    let replaces;
+    if (close.length) {
+      const pick = await vscode.window.showQuickPick([
+        { label: '$(add) 새 규칙으로 추가', id: null },
+        ...close.map((x) => ({ label: `$(edit) ${x.text}`, description: '이 규칙을 고침', id: x.id })),
+      ], { title: '비슷한 규칙이 있습니다', placeHolder: t, ignoreFocusOut: true });
+      if (!pick) return;
+      if (pick.id) replaces = [pick.id];
+    }
+    const r = service.addRule(t, { by: 'user', replaces });
     syncRules(ctx);
-    if (!r.added) vscode.window.showInformationMessage('같은 규칙이 이미 있습니다.');
+    if (!r.added && !r.updated) vscode.window.showInformationMessage('같은 규칙이 이미 있습니다.');
   });
   reg('svnwt.editRule', async (el) => {
     const r = el && el.rule;
@@ -2292,9 +2303,25 @@ function syncRules(ctx) {
   const c = r.copilot || {};
   if (c.changed) log(c.removed ? `Copilot 홈 지침 파일 삭제 (svnwt 규칙 구간만 있었음): ${c.file}` : `Copilot 홈 지침 파일의 규칙 구간 갱신 (${list.length}개): ${c.file}`);
   if (c.error) log(`Copilot 홈 지침 파일 쓰기 실패: ${c.error}`);
-  const ids = new Set(list.map((x) => x.id));
+  const ver = (x) => `${x.text}\n${x.updatedAt || ''}`;
+  const ids = new Map(list.map((x) => [x.id, ver(x)]));
   if (knownRules) {
-    const added = list.filter((x) => !knownRules.has(x.id) && x.by !== 'user');
+    // an agent rewrote a rule instead of adding a similar one (several merged into one: the others are gone)
+    const changed = list.filter((x) => knownRules.has(x.id) && knownRules.get(x.id) !== ver(x) && x.updatedBy && x.updatedBy !== 'user' && Array.isArray(x.prev) && x.prev.length);
+    for (const x of changed) {
+      const n = x.prev.length;
+      log(`규칙 수정 (${x.updatedBy}${n > 1 ? `, ${n}개 합침` : ''}): ${x.prev.map((p) => p.text).join(' / ')} → ${x.text}`);
+      unlessStale(vscode.window.showInformationMessage(`${n > 1 ? `규칙 ${n}개 합침` : '규칙 수정됨'}: ${x.text}`, '규칙 보기', '수정 취소'),
+        (a) => (a === '수정 취소' ? ruleGone(x) : null)).then((a) => {
+        if (a === '규칙 보기') vscode.commands.executeCommand('svnwt.tasks.focus');
+        if (a !== '수정 취소') return;
+        const u = service.undoRule(x.id);
+        if (knownRules) for (const p of u.restored) knownRules.set(p.id, ver(p)); // back, not new: no "새 규칙" toast
+        log(`규칙 수정 취소: ${x.text}`);
+        syncRules(ctx);
+      }).catch((e) => log(`규칙 수정 취소 실패: ${e.message}`));
+    }
+    const added = list.filter((x) => !knownRules.has(x.id) && x.by !== 'user' && !x.restoredAt);
     for (const x of added) {
       log(`새 규칙 (${x.by}${x.taskNo ? `, #${x.taskNo}` : ''}): ${x.text}`);
       unlessStale(vscode.window.showInformationMessage(`새 규칙 저장됨${x.taskNo ? ` (#${x.taskNo})` : ''}: ${x.text}`, '규칙 보기', '저장 취소'),

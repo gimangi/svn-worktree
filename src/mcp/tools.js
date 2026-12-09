@@ -270,14 +270,22 @@ const TOOLS = [
   },
   {
     name: 'svnwt_rule_add',
-    description: 'Save a lasting rule from the user\'s feedback on your work or a review, on any task, without asking first. Every point that is not spec (spec = what this task must do: features, screens, fields, texts, values) is a rule: implementation direction (FK or not, transactions, layers, libraries), code writing, linting / formatting, conventions, testing, how you work. When unsure, save it. One point per call, as "<언제> 는 <어떻게> 한다 (<이유>)" (condition = file kind / layer / situation / project; omit only when it applies everywhere). Then tell the user what you saved. Rules apply to every later task; the user deletes unwanted ones in the SVN Worktree sidebar. Use this instead of writing instruction files (.github/*.md, AGENTS.md) inside a worktree: those would be committed to SVN with the task.',
+    description: 'Save a lasting rule from the user\'s feedback on your work or a review, on any task, without asking first. Every point that is not spec (spec = what this task must do: features, screens, fields, texts, values) is a rule: implementation direction (FK or not, transactions, layers, libraries), code writing, linting / formatting, conventions, testing, how you work. When unsure, save it. One point per call, as "<언제> 는 <어떻게> 한다 (<이유>)" (condition = file kind / layer / situation / project; omit only when it applies everywhere). One rule per point: when an existing rule (`rules` of svnwt_status / svnwt_task_info) covers the same situation and subject, even in other words, pass it in `replaces` and send the one sentence it becomes; several old rules on the point all go in `replaces` and become one. When a rule looks close, the call saves nothing and returns `similar`: call again with `replaces` (same point) or `distinct`=true (a different point). Then tell the user what you saved or changed. Rules apply to every later task; the user deletes unwanted ones in the SVN Worktree sidebar. Use this instead of writing instruction files (.github/*.md, AGENTS.md) inside a worktree: those would be committed to SVN with the task.',
     inputSchema: {
       type: 'object', required: ['text'], properties: {
         text: str('The rule, one sentence in the user\'s language: "<언제> 는 <어떻게> 한다 (<이유>)".'), why: str('Optional: what the user said that led to it.'),
         task: str('Task the feedback was given on (id or number).'),
+        replaces: { type: 'array', items: { type: 'string' }, description: 'Existing rules (their text as listed, or id) on the same point: the first gets `text`, the others are removed.' },
+        distinct: bool('true = a different point from every rule in `similar` of the last call: save it as a new rule.'),
       },
     },
-    handler: (svc, a) => svc.addRule(a.text, { why: a.why, task: a.task, by: 'copilot' }),
+    handler: (svc, a) => {
+      const r = svc.addRule(a.text, { why: a.why, task: a.task, by: 'copilot', replaces: a.replaces, distinct: !!a.distinct });
+      if (r.similar) {
+        return { ...r, saved: false, next: 'NOT saved yet: these rules look close. Same situation and subject → call svnwt_rule_add again with replaces = [their text] and one sentence that keeps what still holds. Different point → call again with distinct=true.' };
+      }
+      return r;
+    },
   },
   {
     name: 'svnwt_rule_list',
