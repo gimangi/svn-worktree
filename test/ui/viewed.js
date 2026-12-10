@@ -324,8 +324,12 @@ async function main() {
     check('a commit to a marked file: 확인 후 바뀜 with "바뀐 부분"', /확인 후 바뀜/.test(textOf(r, LONG)) && /바뀐 부분/.test(textOf(r, LONG)) && /바뀜 1/.test(await head()), textOf(r, LONG));
     await clickRow(LONG, 'a.since');
     const t2 = await waitTab(/확인한 때 ↔/, 'since diff');
-    await sleep(800);
-    const lines = (await d.eval(`(() => { const e = [...document.querySelectorAll('.monaco-diff-editor .editor.original .view-lines')].find((x) => x.getBoundingClientRect().width > 0); return e ? e.innerText : ''; })()`)).replace(/\u00a0/g, ' ');
+    // the two sides are filled a moment after the tab is there
+    let lines = '';
+    for (let i = 0; i < 40 && !/line\d/.test(lines); i++) {
+      await sleep(250);
+      lines = (await d.eval(`(() => { const e = [...document.querySelectorAll('.monaco-diff-editor .editor.original .view-lines')].find((x) => x.getBoundingClientRect().width > 0); return e ? e.innerText : ''; })()`)).replace(/\u00a0/g, ' ');
+    }
     check('바뀐 부분: the file as marked ↔ now', !/after the check/.test(lines) && /75 \* 2/.test(lines), `${t2} · left: ${lines.slice(0, 60).replace(/\s+/g, ' ')}`);
     await shot('3-since');
     // the two blocks that did not change are still read: reading the changed one marks the file again
