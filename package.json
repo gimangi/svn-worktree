@@ -1245,7 +1245,7 @@
         "svnwt.rulesInCopilotHome": {
           "type": "boolean",
           "default": true,
-          "description": "사이드바 \"규칙\"을 Copilot 홈의 copilot-instructions.md(%USERPROFILE%\\.copilot 또는 COPILOT_HOME)에도 씁니다. Copilot 세션과 Copilot CLI는 VS Code 사용자 지침 파일 대신 이 파일을 읽습니다. 파일의 svnwt:rules 구간만 고치고, 끄면 그 구간을 지웁니다."
+          "description": "svnwt 작업 방식과 사이드바 \"규칙\"을 Copilot 홈의 copilot-instructions.md(%USERPROFILE%\\.copilot 또는 COPILOT_HOME)에도 씁니다. Copilot 세션과 Copilot CLI는 VS Code 사용자 지침 파일 대신 이 파일을 읽습니다. 파일의 svnwt:rules 구간만 고치고, 끄면 그 구간을 지웁니다."
         },
         "svnwt.commitTool": {
           "type": "string",

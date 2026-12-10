@@ -1,13 +1,16 @@
 'use strict';
 /**
- * The user's lasting rules inside <Copilot home>/copilot-instructions.md. The Copilot CLI runtime puts that file into
- * every conversation, and a VS Code "Copilot" chat session runs on that runtime (it does not get the user-level
- * *.instructions.md files of VS Code). svnwt owns only the block between its two markers; the rest is the user's.
+ * The svnwt workflow (its short core) and the user's lasting rules inside <Copilot home>/copilot-instructions.md. The
+ * Copilot CLI runtime puts that file into every conversation, and a VS Code "Copilot" chat session runs on that
+ * runtime: it gets neither the user-level *.instructions.md files of VS Code nor the MCP server `instructions`, so
+ * without this block the workflow reaches it only through tool descriptions and results (see WORKFLOW_CORE).
+ * svnwt owns only the block between its two markers; the rest is the user's.
  */
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const rules = require('./rules');
+const { WORKFLOW_CORE, WORKFLOW_START } = require('../mcp/instructions');
 
 const FILE = 'copilot-instructions.md';
 const START = '<!-- svnwt:rules:start (SVN Worktree 확장이 관리하는 구간입니다. 직접 고치지 말고 VS Code 사이드바의 "규칙" 에서 관리하세요.) -->';
@@ -32,33 +35,41 @@ function file() {
 function block(list, eol = '\n') {
   return [
     START,
-    '# 사용자가 정한 작업 규칙',
+    '# SVN Worktree (svnwt) 작업 방식',
     '',
-    '모든 작업에서 반드시 지킨다. 프로젝트의 지침 파일(.github/copilot-instructions.md, .github/instructions, AGENTS.md)과 함께 지킨다.',
+    ...WORKFLOW_START.split('\n'),
     '',
-    ...rules.lines(list),
+    ...WORKFLOW_CORE.split('\n'),
+    ...(list.length ? [
+      '',
+      '# 사용자가 정한 작업 규칙',
+      '',
+      '모든 작업에서 반드시 지킨다. 프로젝트의 지침 파일(.github/copilot-instructions.md, .github/instructions, AGENTS.md)과 함께 지킨다.',
+      '',
+      ...rules.lines(list),
+    ] : []),
     END,
     '',
   ].join(eol);
 }
 
-/** The file with svnwt's block replaced by the current rules (no rules: without the block). */
-function merge(existing, list) {
-  if (!list.length && existing.search(BLOCK) < 0) return existing;
+/** The file with svnwt's block as it is now: the workflow, and the rules when there are any. `on` false: without the block. */
+function merge(existing, list, on = true) {
+  if (!on && existing.search(BLOCK) < 0) return existing;
   const eol = /\r\n/.test(existing) ? '\r\n' : '\n';
   const rest = existing.replace(BLOCK, '').replace(/\s+$/, '');
-  if (!list.length) return rest.replace(/^﻿/, '') ? rest + eol : '';
+  if (!on) return rest.replace(/^﻿/, '') ? rest + eol : '';
   return (rest.replace(/^﻿/, '') ? rest + eol + eol : rest) + block(list, eol);
 }
 
-/** Write the block (enabled and there are rules) or take it out. Never touches text outside the block. */
+/** Write the block (enabled) or take it out. Never touches text outside the block. */
 function sync({ list = rules.list(), enabled = true } = {}) {
   const f = file();
   if (!f) return { file: null, changed: false, skipped: true };
   try {
     let existing = null;
     try { existing = fs.readFileSync(f, 'utf8'); } catch (_) { /* no file yet */ }
-    const next = merge(existing || '', enabled ? list : []);
+    const next = merge(existing || '', list, enabled);
     if (next === (existing || '')) return { file: f, changed: false };
     if (!next) {
       fs.unlinkSync(f); // the block was all there was

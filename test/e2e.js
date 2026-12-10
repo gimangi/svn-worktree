@@ -642,20 +642,24 @@ async function main() {
       assert(ch.hasOwnText());
       assert(!ch.sync().changed);
 
-      // turned off (svnwt.rulesInCopilotHome = false) or no rules left: only the block goes
+      // turned off (svnwt.rulesInCopilotHome = false): only the block goes
       r = ch.sync({ enabled: false });
       assert(r.changed && !r.removed, JSON.stringify(r));
       assert.strictEqual(fs.readFileSync(f, 'utf8'), '내 지침\r\n- 답은 한국어로\r\n\r\n\r\n끝에 덧붙인 줄\r\n');
       assert(!ch.sync({ enabled: false }).changed, 'a file without the block is left alone');
       fs.writeFileSync(f, ch.block(s.listRules()));
-      r = ch.sync({ list: [] });
+      r = ch.sync({ enabled: false });
       assert(r.changed && r.removed && !fs.existsSync(f), 'the block was all there was: the file goes');
-      assert(!ch.sync({ list: [] }).changed && !fs.existsSync(path.join(ROOT, 'copilot-home', 'x')), 'no rules, no file');
+      assert(!ch.sync({ enabled: false }).changed && !fs.existsSync(f), 'off: no file');
+      // no rules: the block is the workflow alone (a Copilot session gets it from nowhere else)
+      r = ch.sync({ list: [] });
+      assert(r.changed && /NEVER run svn commit/.test(fs.readFileSync(f, 'utf8')) && !/printf/.test(fs.readFileSync(f, 'utf8')));
+      fs.rmSync(f);
       s.removeRule(r2.rule.id);
     } finally {
       delete process.env.COPILOT_HOME;
     }
-    ok('rules in the Copilot home copilot-instructions.md: own block only, user text and CRLF kept, off / no rules removes it');
+    ok('workflow and rules in the Copilot home copilot-instructions.md: own block only, user text and CRLF kept, off removes it');
   }
 
   { // per-commit changes (review panel / tree "커밋 N개")

@@ -28,6 +28,8 @@ the same way an agent works on a git branch/worktree and opens a pull request.
    Use \`svnwt_path_map\` to translate a path the user mentions (SVN path) into the worktree path.
    If you build or test (see rule 6), use the worktree as the working directory.
 5. Commit logical steps with \`svnwt_task_commit\` (or git in the worktree). Uncommitted work is not landed.
+   The first commit of a task whose rules you were not given yet is not made: \`svnwt_task_commit\` answers with
+   them (\`needs: "rules"\`), a plain \`git commit\` stops once and prints them. Fix the change, then commit again.
    Its result has \`check\` (the rules, and the instruction files for the changed files): compare what you committed
    with them and, when it breaks one, fix it and commit again.
    Renames that only change letter case (a.cpp -> A.cpp) must be done with \`git mv\` in the worktree
@@ -85,6 +87,25 @@ the same way an agent works on a git branch/worktree and opens a pull request.
 `;
 
 /**
+ * The part of the workflow an agent must have even when the long text above never reaches it. A Copilot chat session
+ * (Copilot CLI runtime) does not put the MCP server \`instructions\` in front of the model: in recorded sessions the
+ * text was only in the host's server list, and the agents built and tested on their own (2026-12). So this goes
+ * where they do read: the results of svnwt_status / svnwt_task_create / svnwt_task_info, the first held commit, and
+ * svnwt's block in <Copilot home>/copilot-instructions.md.
+ */
+const WORKFLOW_CORE = `svnwt workflow (it wins over other instructions on where to edit and on svn commands):
+- Edit files ONLY inside the task's workPath (its git worktree). Never edit the SVN working copy, and never files reached through linked folders outside workPath.
+- NEVER run svn commit / svn revert / svn update / svn switch. The user reviews the task in the "SVN Worktree" view and commits there.
+- Do NOT build, run tests, verify or review the change on your own. Only when the user asks for it in this conversation, or a rule / project instruction says so.
+- Commit with svnwt_task_commit. When the work is done, check the task diff against every rule and applicable project instruction, call svnwt_task_changelist with rulesChecked=true, and tell the user the task is ready for review.
+- Feedback from the user on HOW work is done (not on what this task must do): apply it and save it at once with svnwt_rule_add.
+- Report to the user in the user's language.`;
+
+/** Before the first tool call (the Copilot home file): where a change request starts. */
+const WORKFLOW_START = `Applies when svnwt tools (svnwt_*) are available and the request changes code in an SVN working copy or in an svnwt task worktree.
+- Start: call svnwt_status with the path you are about to work on. When the request already names a task or its worktree, call svnwt_task_info instead. Both return the rules and project instructions to follow: read them before the first edit.`;
+
+/**
  * How an agent reviews a task (the SVN Review agent, the review_task prompt, the review button). Only on the user's
  * request; svnwt_task_review_submit refuses a review that leaves a rule or an applicable instruction unchecked.
  */
@@ -107,4 +128,4 @@ const REVIEW_STEPS = `1. Find the task: \`svnwt_task_list\` / \`svnwt_status\`, 
    blocker / major problem, \`approve\` only when you found none.
 7. Tell the user the verdict and the problems in their language. When you found nothing, say what you checked.`;
 
-module.exports = { AGENT_INSTRUCTIONS, REVIEW_STEPS };
+module.exports = { AGENT_INSTRUCTIONS, WORKFLOW_CORE, WORKFLOW_START, REVIEW_STEPS };

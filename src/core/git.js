@@ -30,7 +30,8 @@ class Git {
     if (this.gitDir && (!opts.cwd || opts.workTree)) full.push('--git-dir=' + this.gitDir);
     if (opts.workTree) full.push('--work-tree=' + opts.workTree);
     full.push(...args);
-    const env = Object.assign({ GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', GIT_PAGER: 'cat', LC_ALL: 'C' }, opts.env || {});
+    // SVNWT_GIT: the scope's pre-commit hook (commitHook.js) stops only commits svnwt did not make itself
+    const env = Object.assign({ GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', GIT_PAGER: 'cat', LC_ALL: 'C', SVNWT_GIT: '1' }, opts.env || {});
     return run(this.exe, full, { cwd: opts.cwd, env, input: opts.input });
   }
 

@@ -15,6 +15,7 @@ const path = require('path');
 const proc = require('./proc');
 const rules = require('./rules');
 const examples = require('./examples');
+const commitHook = require('./commitHook');
 const projectInstructions = require('./instructions');
 const { decode } = proc;
 const { Git } = require('./git');
@@ -918,6 +919,7 @@ class Service {
     // own agent's worktrees to its workspace; a task made from Visual Studio is edited there.
     if (client) task.client = client;
     this._saveTask(scope, task);
+    this.syncCommitRules(scope.id); // the first commit in the new worktree shows the rules as they are now
     return task;
   }
 
@@ -2591,6 +2593,42 @@ class Service {
   // ---------------------------------------------------------------- rules ("앞으로 항상 …" the user told an agent)
   listRules() { return rules.list(); }
 
+  /**
+   * The pre-commit hook of each scope's repository and what it prints (commitHook.js): the user's rules and the
+   * project instructions as they are now. Called when a task is made, when the rules change, and by whoever starts
+   * (the extension a moment after activation, the MCP tools an agent starts with), so a scope made by an older
+   * version gets the hook without a step by hand. Files only, no process; never throws.
+   */
+  syncCommitRules(scopeRef = null) {
+    const out = [];
+    let list = [];
+    try { list = this.listRules().map((r) => r.text); } catch (_) { /* no rules file */ }
+    let scopes = [];
+    try { scopes = scopeRef ? [this.resolveScope(scopeRef)] : this.listScopes().map((s) => this.resolveScope(s.id)); } catch (_) { return out; }
+    for (const scope of scopes) {
+      try {
+        let instructions = [];
+        const missed = !!(this._noInstructions && this._noInstructions.has(scope.id));
+        try { instructions = this.projectInstructions(scope.id, { budget: 12000 }); } catch (_) { /* working copy not readable now */ }
+        // no .github/instructions folder found just now: not remembered on this call's account, so a folder made a
+        // moment later is found by whoever asks next (remembered misses are not searched again for 10 minutes)
+        if (!missed && this._noInstructions) this._noInstructions.delete(scope.id);
+        out.push({ scope: scope.id, ...commitHook.sync(scope.gitDir, { rules: list, instructions }) });
+      } catch (_) { /* read-only storage: the commit just is not stopped */ }
+    }
+    return out;
+  }
+
+  /** Did the task's agent get the rules (an MCP tool returned them for this task, or a stopped first commit printed them)? */
+  rulesShown(ref) {
+    const { task } = this.resolveTask(ref);
+    return commitHook.shown(this._wtGitDir(task.workPath));
+  }
+
+  markRulesShown(ref) {
+    try { const { task } = this.resolveTask(ref); return commitHook.mark(this._wtGitDir(task.workPath)); } catch (_) { return false; }
+  }
+
   // ---------------------------------------------------------------- review examples (see examples.js)
   /** The first time a task is marked ready for review: keep its diff (what the user reviews first). */
   async _snapshotExamples(task) {
@@ -2692,16 +2730,18 @@ class Service {
     let t = null;
     let scope = null;
     if (task) { try { ({ task: t, scope } = this.resolveTask(task)); } catch (_) { /* rule without a task */ } }
-    return rules.add({ text, why, by, replaces, distinct, scope: scope && scope.id, task: t && t.id, taskNo: t && t.no, taskTitle: t && t.title });
+    const r = rules.add({ text, why, by, replaces, distinct, scope: scope && scope.id, task: t && t.id, taskNo: t && t.no, taskTitle: t && t.title });
+    this.syncCommitRules();
+    return r;
   }
 
-  updateRule(id, text) { return rules.update(id, text); }
+  updateRule(id, text) { const r = rules.update(id, text); this.syncCommitRules(); return r; }
 
-  undoRule(id) { return rules.undo(id); }
+  undoRule(id) { const r = rules.undo(id); this.syncCommitRules(); return r; }
 
   similarRules(text) { return rules.similar(text); }
 
-  removeRule(id) { return rules.remove(id); }
+  removeRule(id) { const r = rules.remove(id); this.syncCommitRules(); return r; }
 
   /** Progress line for the extension's output channel (no-op without one). */
   _step(msg) {

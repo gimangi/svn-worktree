@@ -7,6 +7,13 @@
   - 작업·scope·`svnwt.*` 설정·단축키는 그대로. 한 번만 묻는 질문 몇 가지는 다시 나올 수 있음
 - **자동 업데이트 실패를 알리지 않음**: 업데이트 폴더가 없거나 svn 이 없거나 접근할 수 없으면 출력 창에만 남김 (이전에는 창마다 한 번 알림). 명령 *SVN Worktree: 업데이트 확인* 은 결과를 그대로 보여 줌
   - 업데이트 폴더에 `gimangi.svn-worktree-<버전>.vsix` 이름으로 올려도 인식함
+- **svnwt 도구를 안 쓰는 에이전트도 첫 커밋 전에 규칙을 받음**: 에이전트가 worktree에서 `git commit` 을 직접 실행하면 그 작업의 첫 커밋이 한 번 멈추고 규칙과 프로젝트 지침이 출력됨. 고친 뒤 다시 커밋하면 통과
+  - scope의 git 저장소에 pre-commit hook으로 들어감. 이전 버전에서 만든 scope에도 자동으로 설치
+  - svnwt가 직접 만드는 커밋은 멈추지 않음. 규칙과 프로젝트 지침이 하나도 없을 때도 멈추지 않음
+  - `svnwt_task_commit` 도 규칙을 받은 적 없는 작업이면 첫 호출에서 커밋하지 않고 규칙을 돌려줌. `svnwt_task_create` / `svnwt_task_info` 로 규칙을 받은 작업은 바로 커밋
+  - 작업마다 한 번. `git commit --no-verify` 는 건너뜀
+- **Copilot 세션에 svnwt 작업 방식이 전달되지 않던 문제**: Copilot 세션은 MCP 서버 지침을 모델에 넣지 않아서, worktree 밖 수정 금지·svn 명령 금지·요청 없는 빌드 금지가 도구 설명으로만 전달됐음. 이제 `svnwt_status` / `svnwt_task_create` / `svnwt_task_info` 결과와 Copilot 홈 `copilot-instructions.md` 의 svnwt 구간에 요약이 들어감
+  - 규칙이 없어도 svnwt 구간이 생김. `svnwt.rulesInCopilotHome` 을 끄면 지움
 
 ## 0.5.16
 - **비슷한 규칙이 여러 개 쌓이던 문제**: 에이전트가 규칙을 저장할 때 같은 상황·대상을 다루는 규칙이 이미 있으면 새로 추가하지 않고 그 규칙을 고침. 같은 내용의 규칙이 여럿이면 하나로 합침

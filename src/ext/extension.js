@@ -2293,6 +2293,18 @@ function registerMcp(ctx) {
 
 // ------------------------------------------------------------------ rules
 let knownRules = null;
+/**
+ * Each scope's pre-commit hook and the rules it prints (core/commitHook.js). Also what gives a scope made by an older
+ * version its hook: called a moment after activation. Files only; reads the project's instruction files.
+ */
+function syncCommitHooks() {
+  try {
+    for (const r of service.syncCommitRules()) {
+      if (r.hook) log(`${r.scope}: 첫 커밋 때 규칙을 보여 주는 git hook 설치`);
+      if (r.foreign) log(`${r.scope}: 다른 pre-commit hook이 있어 svnwt hook을 넣지 않음`);
+    }
+  } catch (e) { log(`commit hook: ${e.message}`); }
+}
 /** Rewrite the Copilot rules file and tell the user about rules an agent just added. */
 function syncRules(ctx) {
   let list = [];
@@ -2301,6 +2313,7 @@ function syncRules(ctx) {
   if (r.changed) log(`규칙 지침 파일 갱신 (${list.length}개): ${r.file}`);
   if (r.error) log(`규칙 지침 파일 쓰기 실패: ${r.error}`);
   const c = r.copilot || {};
+  if (r.changed || c.changed) setTimeout(syncCommitHooks, 500); // what a stopped first commit prints follows the rules
   if (c.changed) log(c.removed ? `Copilot 홈 지침 파일 삭제 (svnwt 규칙 구간만 있었음): ${c.file}` : `Copilot 홈 지침 파일의 규칙 구간 갱신 (${list.length}개): ${c.file}`);
   if (c.error) log(`Copilot 홈 지침 파일 쓰기 실패: ${c.error}`);
   const ver = (x) => `${x.text}\n${x.updatedAt || ''}`;
@@ -2613,7 +2626,7 @@ async function activate(ctx) {
     return setup.instructionFiles(ctx, { roots, worktrees });
   };
   syncRules(ctx);
-  setTimeout(() => syncCopilotInstructions(ctx).catch((e) => log(`지침 위치: ${e.message}`)), 3000); // finds the folder once per scope
+  setTimeout(() => syncCopilotInstructions(ctx).catch((e) => log(`지침 위치: ${e.message}`)).then(syncCommitHooks), 3000); // finds the folder once per scope
   // checkboxes only while "여러 작업 보관" is on: a checked task row must not check its file rows
   taskView = vscode.window.createTreeView('svnwt.tasks', { treeDataProvider: tree, showCollapseAll: true, manageCheckboxStateManually: true });
   ctx.subscriptions.push(taskView);

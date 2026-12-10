@@ -1,7 +1,7 @@
 'use strict';
 const path = require('path');
 const { summarizeDirty } = require('../core/service');
-const { REVIEW_STEPS, AGENT_INSTRUCTIONS } = require('./instructions');
+const { REVIEW_STEPS, AGENT_INSTRUCTIONS, WORKFLOW_CORE } = require('./instructions');
 const vsTools = require('./vsTools');
 const examples = require('../core/examples');
 const viewed = require('../core/viewed');
@@ -22,13 +22,40 @@ function userMarks(svc, task, files) {
 }
 
 /**
- * Visual Studio client only: the workflow inside the tool result. Whether its Copilot puts the MCP server
- * `instructions` in front of the model is not documented, and it has no svnwt instruction file; a tool result it
- * surely reads. `full`: the whole workflow (svnwt_status, where every request starts), else the Visual Studio part.
+ * The workflow inside the tool result: a tool result every agent reads, the MCP server `instructions` not (a Copilot
+ * chat session never shows them to the model, see WORKFLOW_CORE; for Visual Studio's Copilot it is not documented).
+ * Visual Studio client, which has no svnwt instruction file either: `full` = the whole workflow (svnwt_status, where
+ * every request starts), else its own part. Every other client: the short core.
  */
-function vsWorkflow(ctx, full) {
-  if (!ctx || ctx.client !== vsTools.CLIENT) return {};
-  return { workflow: full ? AGENT_INSTRUCTIONS + vsTools.VS_WORKFLOW : vsTools.VS_WORKFLOW.trim() };
+function workflowField(ctx, full) {
+  if (!ctx || ctx.client !== vsTools.CLIENT) return { workflow: WORKFLOW_CORE };
+  return { workflow: full ? AGENT_INSTRUCTIONS + vsTools.VS_WORKFLOW : `${WORKFLOW_CORE}\n${vsTools.VS_WORKFLOW.trim()}` };
+}
+
+/** The agent of this task has the rules now (a result carried them): its first commit is not held, by svnwt_task_commit or the hook. */
+function rulesGiven(svc, task) {
+  try { svc.syncCommitRules(task.scopeId); svc.markRulesShown(task.id); } catch (_) { /* never fails the tool */ }
+}
+
+/**
+ * svnwt_task_commit for a task whose agent was never given the rules (it was sent to an existing worktree and went
+ * straight to editing): the commit is not made, the answer is the rules. Once per task, the same mark as the
+ * pre-commit hook (core/commitHook.js). null: commit.
+ */
+function rulesBeforeFirstCommit(svc, ref, ctx) {
+  try {
+    const { scope, task } = svc.resolveTask(ref);
+    if (task.status !== 'active' || svc.rulesShown(task.id)) return null;
+    const rules = svc.listRules().map((r) => r.text);
+    const projectInstructions = safeInstructions(svc, scope.id);
+    if (!rules.length && !projectInstructions.length) return null;
+    if (!svc.markRulesShown(task.id)) return null; // cannot note it: do not hold every commit
+    return {
+      ok: false, committed: false, needs: 'rules',
+      message: 'NOT committed yet. This task has rules you were not given: read `rules` and `projectInstructions` below, fix the change (and the commit message) where it breaks one, then call svnwt_task_commit again. This happens once per task.',
+      mustFollow: MUST_FOLLOW, rules, projectInstructions, ...outsideFiles(svc, scope.id), ...workflowField(ctx, false),
+    };
+  } catch (_) { return null; }
 }
 
 const str = (description) => ({ type: 'string', description });
@@ -147,6 +174,11 @@ const TOOLS = [
       const locks = svc.locks().map((l) => ({ scope: l.scope, lock: l.name, op: l.op, pid: l.pid, runningSec: Math.round(l.since / 1000), holderAlive: l.alive, stale: l.stale }));
       const touched = [...new Set(locations.map((l) => l.scope || (l.task ? svc.resolveTask(l.task).scope.id : null)).filter(Boolean))];
       const instructionScopes = touched.length ? touched : scopes.length === 1 ? [scopes[0].id] : [];
+      const projectInstructions = instructionScopes.map((id) => ({ scope: id, files: safeInstructions(svc, id) })).filter((x) => x.files.length);
+      for (const id of instructionScopes) svc.syncCommitRules(id); // a scope of an older version gets its pre-commit hook here
+      // asked with a path inside a task worktree: that task's agent has the rules now (not for the workspace folders: a
+      // VS Code window holds every active worktree)
+      if (a.path) for (const l of locations) if (l.task) svc.markRulesShown(l.task);
       // examples for the path asked about: the task it is in, or the scope folder / file
       const at = a.path ? locations[0] : null;
       const ex = at && at.task ? await examplesField(svc, { task: at.task, files: at.rel ? [at.rel] : null })
@@ -154,10 +186,10 @@ const TOOLS = [
       return {
         ok: true, git: envInfo.git.version, svn: envInfo.svn.version, locations, scopes, tasks, locks,
         rules: svc.listRules().map((r) => r.text),
-        projectInstructions: instructionScopes.map((id) => ({ scope: id, files: safeInstructions(svc, id) })).filter((x) => x.files.length),
+        projectInstructions,
         ...ex,
         mustFollow: MUST_FOLLOW,
-        ...vsWorkflow(ctx, true),
+        ...workflowField(ctx, true),
         hint: scopes.length === 0
           ? 'No scope yet: ask the user which SVN folder to manage, then call svnwt_scope_init.'
           : 'Create a task with svnwt_task_create (or reuse an active one) and edit only inside its workPath.',
@@ -194,6 +226,7 @@ const TOOLS = [
     },
     async handler(svc, a, ctx) {
       const t = await svc.createTask(a.scope, { title: a.title, description: a.description, client: (ctx && ctx.client) || null });
+      rulesGiven(svc, t);
       return {
         ...t,
         rules: svc.listRules().map((r) => r.text),
@@ -201,7 +234,7 @@ const TOOLS = [
         ...(await examplesField(svc, { scope: t.scopeId, files: [] })),
         ...outsideFiles(svc, t.scopeId),
         mustFollow: MUST_FOLLOW,
-        ...vsWorkflow(ctx, false),
+        ...workflowField(ctx, false),
         next: ctx && ctx.client === vsTools.CLIENT
           ? `The task's files are under ${t.workPath}. Visual Studio edits only the open solution: unless that folder is what is open now, call svnwt_task_open and tell the user to continue in the new window (see workflow V1). There: edit following every rule and project instruction above, commit with svnwt_task_commit, when done svnwt_task_changelist. Build, test or review only when the user asks.`
           : `Edit files only under ${t.workPath}, following every rule and project instruction above. Commit with svnwt_task_commit. When done: svnwt_task_changelist. Build, test or review only when the user asks.`,
@@ -224,7 +257,8 @@ const TOOLS = [
       const out = info.worktree ? Object.assign({}, info, { worktree: Object.assign({}, info.worktree, summarizeDirty(info.worktree.dirty)) }) : info;
       // nothing is edited in a committed / archived task
       if (!info.task || info.task.status === 'committed' || info.task.status === 'archived') return out;
-      return { mustFollow: MUST_FOLLOW, rules: svc.listRules().map((r) => r.text), projectInstructions: safeInstructions(svc, info.task.scopeId), ...outsideFiles(svc, info.task.scopeId), ...vsWorkflow(ctx, false), ...out };
+      rulesGiven(svc, info.task);
+      return { mustFollow: MUST_FOLLOW, rules: svc.listRules().map((r) => r.text), projectInstructions: safeInstructions(svc, info.task.scopeId), ...outsideFiles(svc, info.task.scopeId), ...workflowField(ctx, false), ...out };
     },
   },
   {
@@ -235,9 +269,11 @@ const TOOLS = [
   },
   {
     name: 'svnwt_task_commit',
-    description: 'Stage all changes in the task worktree (git add -A) and commit them on the task branch. The result\'s `check` lists the user\'s rules and the project instruction files for the changed files: compare the commit with them and fix what breaks one.',
+    description: 'Stage all changes in the task worktree (git add -A) and commit them on the task branch. The result\'s `check` lists the user\'s rules and the project instruction files for the changed files: compare the commit with them and fix what breaks one. When you were not given the task\'s rules yet (no svnwt_task_create / svnwt_task_info for it), the first call does not commit: it returns them (needs="rules"); fix the change and call again.',
     inputSchema: { type: 'object', required: ['task', 'message'], properties: { task: TASK, message: str('Commit message (first line = summary).') } },
-    async handler(svc, a) {
+    async handler(svc, a, ctx) {
+      const first = rulesBeforeFirstCommit(svc, a.task, ctx);
+      if (first) return first;
       const r = await svc.commitTask(a.task, a.message);
       if (!r.committed) return r;
       const c = await toCheck(svc, a.task);

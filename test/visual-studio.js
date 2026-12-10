@@ -234,11 +234,11 @@ async function mcpTests() {
   assert(!/Visual Studio \(the program you run in\)/.test(init.instructions));
   assert(!(await names()).some((n) => n === 'svnwt_task_open' || n === 'svnwt_task_show_changes'), 'Visual Studio tools are not listed for VS Code');
   let st = await call('svnwt_status', { path: app });
-  assert.strictEqual(st.workflow, undefined);
+  assert(/Edit files ONLY inside the task's workPath/.test(st.workflow) && !/svnwt_task_open|Visual Studio \(the program/.test(st.workflow), 'the short workflow, without the Visual Studio part');
   const C = await call('svnwt_task_create', { scope: scope.id, title: 'from code', description: 'made in VS Code' });
   assert.strictEqual(s.resolveTask(C.id).task.client, 'vscode');
   assert(!/svnwt_task_open/.test(C.next), C.next);
-  ok('MCP, VS Code client: same tools and results as before, the task is marked client=vscode');
+  ok('MCP, VS Code client: same tools, the short workflow in the results, the task is marked client=vscode');
 
   // ---------------------------------------------------------------- Visual Studio client
   init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Visual Studio', version: '18.1' } });
