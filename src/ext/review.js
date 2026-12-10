@@ -1,7 +1,6 @@
 'use strict';
 const vscode = require('vscode');
 const { STATUS_TEXT, UI_WT_MAX_AGE_MS, stateLabel } = require('./tree');
-const path = require('path');
 const viewed = require('../core/viewed');
 const viewedUi = require('./viewed');
 
@@ -14,7 +13,7 @@ const SEVERITY = { blocker: ['차단', 'bad'], major: ['중요', 'bad'], minor: 
 const REVIEWER = { copilot: 'Copilot', agent: '에이전트' };
 const STATUS_CLASS = { active: 'info', landed: 'warn', committed: 'ok', archived: 'muted' };
 // shown as the tooltip of the small "단축키" link next to the file list
-const KEYS_TIP = '리뷰 화면: ↑↓ 이동 · Enter 열기 · Space 확인 · H 보류 (폴더 행: Enter 접기 · Space 모두 확인)\ndiff: Alt+↓ / Alt+↑ 다음·이전 변경 (파일 끝에서 다음 파일로)\nAlt+Shift+↓ / Alt+Shift+↑ 다음·이전 파일 · Alt+Enter 확인하고 다음 파일 · Alt+Shift+Enter 보류\nAlt+E 편집 모드 (편집 중 Alt+↑/↓는 줄 이동) · Esc 리뷰 화면\n누르면 단축키 보기·바꾸기';
+const KEYS_TIP = '리뷰 화면: ↑↓ 이동 · Enter 열기 · Space 확인 · H 보류\ndiff: Alt+↓ / Alt+↑ 다음·이전 변경 (파일 끝에서 다음 파일로)\nAlt+Shift+↓ / Alt+Shift+↑ 다음·이전 파일 · Alt+Enter 확인하고 다음 파일 · Alt+Shift+Enter 보류\nAlt+E 편집 모드 (편집 중 Alt+↑/↓는 줄 이동) · Esc 리뷰 화면\n누르면 단축키 보기·바꾸기';
 const PV_TIP = '미리보기 탭이라 다른 작업을 열면 이 탭이 바뀝니다. 누르면 이 탭을 유지합니다.';
 /** "#6" of a task id like "6-readme" (what the tree shows). */
 const taskNo = (id) => { const m = /^(\d+)-/.exec(String(id || '')); return m ? '#' + m[1] : String(id || ''); };
@@ -483,7 +482,7 @@ class ReviewPanel {
 
     // A task with thousands of changed files (build output committed by mistake …): each row is a dozen DOM nodes
     // and the table is rebuilt whenever one file changes. The first rows only, the rest on request.
-    // 확인 / 보류 marks (not for an archived task): the mark column, "남은 것만", folders, the files rarely read
+    // 확인 / 보류 marks (not for an archived task): the mark column, "남은 것만", the files rarely read
     const vs = info.viewed || null;
     const vOf = (f) => (vs && vs.by[f.path]) || { state: 'todo' };
     const cols = vs ? 4 : 3;
@@ -492,7 +491,7 @@ class ReviewPanel {
     const cmOf = new Map();
     for (const c of (latestRev && latestRev.comments) || []) { if (!cmOf.has(c.file)) cmOf.set(c.file, []); cmOf.get(c.file).push(c); }
     const cmStale = !!(latestRev && latestRev.commit && latestRev.commit !== info.tip);
-    const row = (f, { inGroup = null, name = null } = {}) => {
+    const row = (f, { inGroup = null } = {}) => {
       const v = vOf(f);
       const mark = !vs ? '' : v.state === 'hold' ? ` <span class="badge warn">보류</span>${v.note ? ` <span class="muted note">${esc(v.note)}</span>` : ''}`
         : v.state === 'changed' ? ` <span class="badge info">확인 후 바뀜</span>${v.since ? ' <a href="#" class="since" title="확인한 때와 지금 비교">바뀐 부분</a>' : ''}` : '';
@@ -500,8 +499,7 @@ class ReviewPanel {
       const cms = cmOf.get(f.path) || (f.from && cmOf.get(f.from)) || [];
       const cm = cms.length ? ` <span class="badge ${cmStale ? 'muted' : 'info'} cm" title="${esc(cms.map((c) => `${c.line ? c.line + ': ' : ''}${String(c.body).split('\n')[0]}`).join('\n'))}">코멘트 ${cms.length}</span>` : '';
       const blk = vs && v.blocks && v.state !== 'ok' && v.blocks.total > 1 && v.blocks.seen ? ` <span class="muted blk" title="diff에서 읽은 변경 블록. 다 읽으면 확인함이 됨">블록 ${v.blocks.seen}/${v.blocks.total}</span>` : '';
-      const label = name !== null ? `${f.from && path.posix.dirname(f.from) !== path.posix.dirname(f.path) ? `<span class="muted">${esc(f.from)} → </span>` : f.from ? `<span class="muted">${esc(path.posix.basename(f.from))} → </span>` : ''}${esc(name)}`
-        : `${f.from ? `<span class="muted">${esc(f.from)} → </span>` : ''}${esc(f.path)}`;
+      const label = `${f.from ? `<span class="muted">${esc(f.from)} → </span>` : ''}${esc(f.path)}`;
       return `
       <tr class="file nav${vs ? ` v-${v.state}` : ''}${vs && vs.last === f.path ? ' last' : ''}${inGroup !== null ? ' in' : ''}" tabindex="0" data-file='${esc(JSON.stringify(f))}'${inGroup !== null ? ` data-in="${esc(inGroup)}"` : ''}${vs && vs.last === f.path ? ' title="마지막으로 본 파일"' : ''}>
         ${vs ? `<td class="vck" title="${esc(VIEW_TIP[v.state])}"><span class="vm"></span></td>` : ''}<td><span class="st st-${esc(f.status)}">${esc(f.status)}</span></td>
@@ -509,7 +507,7 @@ class ReviewPanel {
         <td class="num">${vs ? `<a href="#" class="vhold" title="${v.state === 'hold' ? '보류 풀기' : '보류'} (H)">${v.state === 'hold' ? '보류 풀기' : '보류'}</a> ` : ''}<span class="plus">+${f.add || 0}</span> <span class="minus">-${f.del || 0}</span>${f.binary ? ' <span class="muted">binary</span>' : ''}</td>
       </tr>`;
     };
-    /** A folder / the files rarely read: one row with a mark for all of them; its rows fold under it (the page remembers). */
+    /** The files rarely read: one row with a mark for all of them; its rows fold under it (the page remembers). */
     const groupRow = (key, label, list, { fold = false, tip = '' } = {}) => {
       const ok = list.filter((f) => vOf(f).state === 'ok').length;
       const st = ok === list.length ? 'ok' : ok ? 'part' : 'todo';
@@ -531,15 +529,8 @@ class ReviewPanel {
     const moreRow = shown.length < list.length
       ? `<tr class="more"><td colspan="${cols}" class="muted">나머지 ${(list.length - shown.length).toLocaleString()}개는 표시하지 않았습니다 · <a href="#" data-cmd="showAllFiles">모두 표시</a> · <a href="#" data-cmd="openChanges">모든 변경 사항 보기</a></td></tr>`
       : !list.length && !lowShown.length && files.length ? `<tr class="more"><td colspan="${cols}" class="muted">모두 확인했습니다 · <a href="#" data-cmd="onlyLeft">모두 보기</a></td></tr>` : '';
-    // folders: when the list is long enough to need them and spans several
-    const dirOf = (f) => path.posix.dirname(f.path);
-    const dirs = [...new Set(shown.map(dirOf))];
-    let fileRows;
-    if (vs && shown.length >= 6 && dirs.length >= 2) {
-      const byDir = new Map(dirs.sort().map((d) => [d, []]));
-      for (const f of shown) byDir.get(dirOf(f)).push(f);
-      fileRows = [...byDir].map(([d, fl]) => groupRow(d, d === '.' ? '(루트)' : d + '/', fl) + fl.map((f) => row(f, { inGroup: d, name: path.posix.basename(f.path) })).join('')).join('');
-    } else fileRows = shown.map((f) => row(f)).join('');
+    // one flat list with full paths: rows grouped under folder rows read as too much (2026-12-10)
+    let fileRows = shown.map((f) => row(f)).join('');
     if (lowShown.length) {
       fileRows += groupRow(':low', '볼 필요가 적은 파일', lowShown, { fold: true, tip: '생성 파일(svnwt.reviewLowFiles)과 공백만 바뀐 파일\nEnter 접기·펼치기 · Space 모두 확인' })
         + lowShown.map((f) => row(f, { inGroup: ':low' })).join('');
@@ -752,7 +743,7 @@ class ReviewPanel {
     for (const d of el.querySelectorAll('details')) if (d.className && wasOpen.includes(d.className)) d.open = true;
     applyFold();
   }
-  // folded folders / group of the files rarely read: their rows are hidden; the page remembers it per group
+  // the folded group of the files rarely read: its rows are hidden; the page remembers it
   function applyFold() {
     const fold = state().fold || {};
     for (const h of document.querySelectorAll('tr.dir')) {
