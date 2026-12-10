@@ -2581,6 +2581,7 @@ async function activate(ctx) {
   extCtx = ctx;
   output = createCappedOutput(vscode, 'SVN Worktree');
   ctx.subscriptions.push(output);
+  require('./oldId').removeOldId({ vscode, ctx, log }).catch((e) => log(`이전 ID: ${e.message}`)); // before the commands are registered
   setup.applyToolEnv();
   migrateSettings().catch((e) => log(`migrate: ${e.message}`));
   migrateNavKeys();

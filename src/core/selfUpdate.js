@@ -5,7 +5,8 @@
  * The team build packs `svnwt.config.json` into the VSIX (scripts/build-vsix.js); the file is not in the public
  * repository. It names the SVN folder the team commits new VSIX files to:
  *   { "updateUrl": "https://svn.example.com/repos/tools/svnwt" }
- * The newest `<package name>-<x.y.z>.vsix` in that folder is the update. Nothing is checked out: `svn list` and
+ * The newest `<package name>-<x.y.z>.vsix` (build output name) or `<publisher>.<package name>-<x.y.z>.vsix`
+ * (extension id) in that folder is the update. Nothing is checked out: `svn list` and
  * `svn export` read the URL with the credentials svn already has cached, never asking for a password.
  */
 const fs = require('fs');
@@ -35,10 +36,10 @@ function cmpVersion(a, b) {
   return 0;
 }
 
-/** Newest `<pkgName>-x.y.z.vsix` among file names: { version, file } or null. */
-function newestIn(names, pkgName) {
-  const esc = pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`^${esc}-(\\d+(?:\\.\\d+)*)\\.vsix$`, 'i');
+/** Newest `<prefix>-x.y.z.vsix` among file names for any of the prefixes: { version, file } or null. */
+function newestIn(names, prefixes) {
+  const alt = [].concat(prefixes).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const re = new RegExp(`^(?:${alt})-(\\d+(?:\\.\\d+)*)\\.vsix$`, 'i');
   let best = null;
   for (const n of names) {
     const m = re.exec(n.trim());
@@ -59,7 +60,7 @@ async function svn(svnExe, args) {
 /** Newest VSIX in the update folder: { version, file } or null when there is none. Throws SvnUpdateError. */
 async function findNewest({ svnExe, url, pkgName }) {
   const out = await svn(svnExe, ['list', url]);
-  return newestIn(out.split(/\r?\n/), pkgName);
+  return newestIn(out.split(/\r?\n/), pkgName); // pkgName: one name or several
 }
 
 /** Copy `<url>/<file>` to dest. Throws SvnUpdateError. */

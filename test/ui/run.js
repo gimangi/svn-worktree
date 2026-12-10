@@ -285,7 +285,7 @@ async function launch(folder) {
   const env = { ...process.env, SVNWT_FAKE_LM: writeFakeModel() };
   delete env.ELECTRON_RUN_AS_NODE;
   const args = [`--user-data-dir=${path.join(ROOT, 'ud')}`, `--extensions-dir=${path.join(ROOT, 'ext')}`, `--remote-debugging-port=${PORT}`,
-    '--disable-workspace-trust', '--skip-welcome', '--skip-release-notes', '--enable-proposed-api', 'svnwt.svn-worktree', '--new-window', folder];
+    '--disable-workspace-trust', '--skip-welcome', '--skip-release-notes', '--enable-proposed-api', 'gimangi.svn-worktree', '--new-window', folder];
   if (process.env.SVNWT_UI_VISIBLE) return spawn(CODE, args, { env, detached: false, stdio: 'ignore' });
   // default: on a separate desktop, so the test window never pops up or takes the user's focus
   const { pid, holder } = await require("./hidden-desktop").startHidden(CODE, args, env, ROOT_NAME + '-test');

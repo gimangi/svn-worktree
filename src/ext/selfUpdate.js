@@ -3,8 +3,8 @@
  * Background self-update (see src/core/selfUpdate.js): shortly after start and every few hours, look at the SVN
  * folder packed into this build; when it holds a newer VSIX, install it and ask once to reload the window.
  * - Public build (no svnwt.config.json), extension development / tests: nothing runs.
- * - SVN missing or the folder not reachable (a test PC may have no SVN): one toast per VS Code window, details in
- *   the output log. The palette command "업데이트 확인" always says what happened.
+ * - No folder, SVN missing or the folder not reachable (a test PC may have no SVN): fails quietly, only the output
+ *   log says why. The palette command "업데이트 확인" always says what happened.
  * - Several windows: a cross-process lock lets one install; the others see it in extensions.json and only ask to
  *   reload.
  */
@@ -24,18 +24,15 @@ function createSelfUpdate({ vscode, ctx, log }) {
   const id = ext.id || `${pkg.publisher}.${pkg.name}`;
   const current = pkg.version || '0.0.0';
   const label = 'SVN Worktree';
-  let failToastShown = false;
   let installed = null; // version installed (or found installed) in this window, waiting for a reload
   let running = null;
 
   const config = () => core.readConfig(ctx.extensionPath);
 
+  /** Background checks fail quietly (log only); the palette command shows it. */
   function fail(msg, detail, manual) {
     log(`업데이트 실패: ${detail}`);
-    if (manual || !failToastShown) {
-      failToastShown = true;
-      vscode.window.showWarningMessage(`${label} 업데이트 실패: ${msg}`);
-    }
+    if (manual) vscode.window.showWarningMessage(`${label} 업데이트 실패: ${msg}`);
   }
 
   function askReload(version) {
@@ -63,7 +60,7 @@ function createSelfUpdate({ vscode, ctx, log }) {
 
     return store.withLock(path.join(store.appHome(), 'update.lock'), async () => {
       let newest;
-      try { newest = await core.findNewest({ svnExe: tools.svn.path, url, pkgName: pkg.name }); } catch (e) { return svnFail(`svn list ${url}: ${e.message}`); }
+      try { newest = await core.findNewest({ svnExe: tools.svn.path, url, pkgName: [pkg.name, id] }); } catch (e) { return svnFail(`svn list ${url}: ${e.message}`); }
       if (!newest || core.cmpVersion(newest.version, current) <= 0) {
         log(`업데이트 확인: 최신 버전 (${current}${newest ? `, SVN ${newest.version}` : ', SVN 에 VSIX 없음'})`);
         if (manual) vscode.window.showInformationMessage(`최신 버전입니다 (${current}).`);

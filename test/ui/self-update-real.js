@@ -2,9 +2,10 @@
 require('../hide-windows');
 /**
  * Self-update in a real VS Code (isolated profile, separate desktop):
- *   1) a team build 0.0.1 (svnwt.config.json → file:// SVN folder) is installed, 0.0.2 is committed to that folder
- *   2) VS Code starts: ~30 s later the extension installs 0.0.2 by itself (extensions.json, output log)
- *   3) VS Code starts again: 0.0.2 activates
+ *   1) a team build 0.0.1 (svnwt.config.json → file:// SVN folder) is installed, 0.0.2 is committed to that folder;
+ *      a build under the old extension id svnwt.svn-worktree is installed too (installed by hand before the id change)
+ *   2) VS Code starts: the old-id extension is uninstalled, ~30 s later 0.0.1 installs 0.0.2 by itself
+ *   3) VS Code starts again: 0.0.2 activates, the old id is gone
  *   Code.exe(node) test/ui/self-update-real.js
  */
 const fs = require('fs');
@@ -32,12 +33,13 @@ function killIsolated() {
   spawnSync('powershell.exe', ['-NoProfile', '-Command',
     "Get-CimInstance Win32_Process -Filter \"Name='Code.exe'\" | Where-Object { $_.CommandLine -like '*svnwt-selfupdate-real*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"], { stdio: 'ignore' });
 }
-function installed() {
+function installed(id = 'gimangi.svn-worktree') {
   try {
     return JSON.parse(fs.readFileSync(path.join(ext, 'extensions.json'), 'utf8'))
-      .filter((e) => e.identifier.id === 'svnwt.svn-worktree').map((e) => e.version);
+      .filter((e) => e.identifier.id === id).map((e) => e.version);
   } catch (_) { return []; }
 }
+const OLD_ID = 'svnwt.svn-worktree';
 function log() {
   let out = '';
   const walk = (d) => {
@@ -83,10 +85,14 @@ async function main() {
   const newV = build({ configFile: cfg, outDir: path.join(ROOT, 'new'), version: '0.0.2' });
   sh(SVN, ['import', '--non-interactive', '-m', 'vsix', path.dirname(newV.out), url]);
 
-  const r = spawnSync('cmd.exe', ['/d', '/c', CLI, '--extensions-dir', ext, '--install-extension', oldV.out, '--force'], { encoding: 'utf8' });
-  assert(/successfully installed/i.test(r.stdout + r.stderr), r.stdout + r.stderr);
+  const oldId = build({ configFile: path.join(ROOT, 'none.json'), outDir: path.join(ROOT, 'oldid'), version: '0.5.16', publisher: 'svnwt' });
+  for (const v of [oldId.out, oldV.out]) {
+    const r = spawnSync('cmd.exe', ['/d', '/c', CLI, '--extensions-dir', ext, '--install-extension', v, '--force'], { encoding: 'utf8' });
+    assert(/successfully installed/i.test(r.stdout + r.stderr), r.stdout + r.stderr);
+  }
   assert.deepStrictEqual(installed(), ['0.0.1']);
-  ok('team build 0.0.1 installed; 0.0.2 committed to the SVN update folder');
+  assert.deepStrictEqual(installed(OLD_ID), ['0.5.16']);
+  ok('team build 0.0.1 and an old-id 0.5.16 installed; 0.0.2 committed to the SVN update folder');
 
   fs.mkdirSync(path.join(ud, 'User'), { recursive: true });
   fs.writeFileSync(path.join(ud, 'User', 'settings.json'), JSON.stringify({
@@ -95,8 +101,11 @@ async function main() {
   }));
   const folder = path.join(ROOT, 'folder');
   fs.mkdirSync(folder);
-  const hit = await runUntil(folder, () => installed().includes('0.0.2') && /업데이트: 0\.0\.1 → 0\.0\.2 설치함/.test(log()), 150000);
+  const hit = await runUntil(folder, () => installed().includes('0.0.2') && /업데이트: 0\.0\.1 → 0\.0\.2 설치함/.test(log()) && !installed(OLD_ID).length, 150000);
   const out = log();
+  assert.deepStrictEqual(installed(OLD_ID), [], `old id still installed\n${out.slice(-1500)}`);
+  assert(/이전 ID 의 확장 svnwt\.svn-worktree 를 제거함/.test(out), out.slice(-1500));
+  ok('the old-id extension was uninstalled on start');
   assert(hit, `not updated. installed: ${installed()}\n${out.split('\n').filter((l) => /업데이트|update/i.test(l)).join('\n') || out.slice(-1500)}`);
   ok(`0.0.1 installed 0.0.2 by itself: ${out.split('\n').find((l) => /업데이트: 0\.0\.1/.test(l)).trim()}`);
 
@@ -104,7 +113,8 @@ async function main() {
   await runUntil(folder, () => activated.test(log()), 60000);
   const l2 = log();
   assert(activated.test(l2), l2.slice(-1500));
-  ok('after restart 0.0.2 activates');
+  assert.deepStrictEqual(installed(OLD_ID), []);
+  ok('after restart 0.0.2 activates, the old id stays gone');
   console.log(`\n# all ${n} self-update checks passed`);
   rm(ROOT);
 }

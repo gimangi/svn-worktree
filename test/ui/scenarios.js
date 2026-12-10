@@ -304,7 +304,7 @@ async function scenarios(d, ctx) {
     await d.webview(`(doc) => { const a = doc.querySelector('a[data-cmd="shortcuts"]'); if (!a) return null; a.click(); return true; }`, 8000, P.sub);
     await d.waitFor(`(() => { const e = document.querySelector('.keybindings-editor'); return !!e && /다음 변경/.test(e.innerText) && /DownArrow/.test(e.innerText); })()`, 10000, 'keybindings editor');
     const txt = await d.eval(`document.querySelector('.keybindings-editor').innerText`);
-    assert(/@ext:svnwt\.svn-worktree/.test(txt) || !/파일 열기/.test(txt), 'not filtered to svnwt');
+    assert(/@ext:gimangi\.svn-worktree/.test(txt) || !/파일 열기/.test(txt), 'not filtered to svnwt');
     await d.key('w', { ctrl: true });
     for (let i = 0; i < 20 && await d.eval(`!!document.querySelector('.keybindings-editor')`); i++) await sleep(250);
     const rows = txt.split('\n').filter((l) => /Arrow|Escape|변경/.test(l)).slice(0, 12);

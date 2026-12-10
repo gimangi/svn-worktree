@@ -20,10 +20,10 @@ function walk(rel, out) {
 
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-const manifest = (ver) => `<?xml version="1.0" encoding="utf-8"?>
+const manifest = (ver, publisher = pkg.publisher) => `<?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Language="en-US" Id="${esc(pkg.name)}" Version="${esc(ver)}" Publisher="${esc(pkg.publisher)}" />
+    <Identity Language="en-US" Id="${esc(pkg.name)}" Version="${esc(ver)}" Publisher="${esc(publisher)}" />
     <DisplayName>${esc(pkg.displayName)}</DisplayName>
     <Description xml:space="preserve">${esc(pkg.description)}</Description>
     <Tags>${esc((pkg.keywords || []).join(','))}</Tags>
@@ -83,16 +83,18 @@ function contentTypesFor(names) {
 const { zip } = require('./zip');
 
 /**
- * @param {{publicBuild?:boolean, configFile?:string, outDir?:string, version?:string}} [opts] version: tests only
+ * @param {{publicBuild?:boolean, configFile?:string, outDir?:string, version?:string, publisher?:string}} [opts] version, publisher: tests only
  * @returns {{out:string, files:number, config:string|null}} config: the update URL packed, or null
  */
 function build(opts = {}) {
   const files = [];
   for (const i of INCLUDE) walk(i, files);
   const version = opts.version || pkg.version;
+  const publisher = opts.publisher || pkg.publisher;
   const entries = files.map((f) => {
     let data = fs.readFileSync(path.join(root, f));
     if (f === 'package.json' && version !== pkg.version) data = Buffer.from(data.toString('utf8').replace(/("version"\s*:\s*")[^"]+"/, `$1${version}"`));
+    if (f === 'package.json' && publisher !== pkg.publisher) data = Buffer.from(data.toString('utf8').replace(/("publisher"\s*:\s*")[^"]+"/, `$1${publisher}"`));
     return { name: 'extension/' + f, data };
   });
   let config = null;
@@ -107,7 +109,7 @@ function build(opts = {}) {
   const partNames = ['extension.vsixmanifest', ...entries.map((e) => e.name)];
   const all = [
     { name: '[Content_Types].xml', data: Buffer.from(contentTypesFor(partNames)) },
-    { name: 'extension.vsixmanifest', data: Buffer.from(manifest(version)) },
+    { name: 'extension.vsixmanifest', data: Buffer.from(manifest(version, publisher)) },
     ...entries,
   ];
   const outDir = opts.outDir || path.join(root, 'dist');

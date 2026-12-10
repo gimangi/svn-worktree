@@ -2,7 +2,7 @@
 /**
  * Stage 3 (opt-in): show svnwt tasks in VS Code's chat sessions list (proposed API "chatSessionsProvider").
  * Needs: setting svnwt.agent.chatSessions = true and VS Code started with the proposal enabled
- * (argv.json "enable-proposed-api": ["svnwt.svn-worktree"]). Every call is feature-detected because the
+ * (argv.json "enable-proposed-api": ["gimangi.svn-worktree"]). Every call is feature-detected because the
  * proposed API changes between VS Code versions.
  */
 const vscode = require('vscode');

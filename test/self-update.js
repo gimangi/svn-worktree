@@ -4,7 +4,7 @@ require('./hide-windows');
  * Self-update from an SVN folder (src/core/selfUpdate.js, src/ext/selfUpdate.js, scripts/build-vsix.js) with a real
  * file:// SVN repository and a fake VS Code:
  * the newest VSIX is found and installed once, a reload is asked, another window that already installed it only
- * asks to reload, an unreachable URL shows one toast per window (the palette command every time), a build
+ * asks to reload, an unreachable URL fails quietly (the palette command reports it), a build
  * without svnwt.config.json checks nothing, and the build packs the config unless --public.
  *   set ELECTRON_RUN_AS_NODE=1 & "<Code.exe>" test\self-update.js
  */
@@ -32,7 +32,7 @@ async function sh(exe, args) {
 
 /** An installed extension folder (inside an extensions dir) with a fake VS Code around it. */
 function fakeWindow({ extensionsDir, version, config }) {
-  const extPath = path.join(extensionsDir, `svnwt.svn-worktree-${version}`);
+  const extPath = path.join(extensionsDir, `gimangi.svn-worktree-${version}`);
   fs.mkdirSync(extPath, { recursive: true });
   if (config) fs.writeFileSync(path.join(extPath, core.CONFIG_FILE), JSON.stringify(config));
   const shown = []; // { kind, message, buttons }
@@ -53,7 +53,7 @@ function fakeWindow({ extensionsDir, version, config }) {
           const v = /-(\d+\.\d+\.\d+)\.vsix$/.exec(arg.fsPath)[1];
           const file = path.join(extensionsDir, 'extensions.json');
           const list = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
-          list.push({ identifier: { id: 'svnwt.svn-worktree' }, version: v });
+          list.push({ identifier: { id: 'gimangi.svn-worktree' }, version: v });
           fs.writeFileSync(file, JSON.stringify(list));
         }
       },
@@ -64,7 +64,7 @@ function fakeWindow({ extensionsDir, version, config }) {
     extensionPath: extPath,
     extensionMode: 1,
     subscriptions: subs,
-    extension: { id: 'svnwt.svn-worktree', packageJSON: { name: 'svn-worktree', publisher: 'svnwt', version } },
+    extension: { id: 'gimangi.svn-worktree', packageJSON: { name: 'svn-worktree', publisher: 'gimangi', version } },
   };
   const logs = [];
   const up = createSelfUpdate({ vscode, ctx, log: (m) => logs.push(m) });
@@ -80,7 +80,9 @@ async function main() {
   assert.deepStrictEqual(core.newestIn(['svn-worktree-0.5.9.vsix', 'svn-worktree-0.5.10.vsix/', 'svn-worktree-0.5.10.vsix', 'other-9.9.9.vsix', 'svn-worktree-1.0.0.zip', ''], 'svn-worktree'),
     { version: '0.5.10', file: 'svn-worktree-0.5.10.vsix' });
   assert.strictEqual(core.newestIn([], 'svn-worktree'), null);
-  ok('version compare, newest VSIX by name');
+  assert.deepStrictEqual(core.newestIn(['svn-worktree-0.5.9.vsix', 'gimangi.svn-worktree-0.5.11.vsix', 'svnwt.svn-worktree-0.9.0.vsix'], ['svn-worktree', 'gimangi.svn-worktree']),
+    { version: '0.5.11', file: 'gimangi.svn-worktree-0.5.11.vsix' });
+  ok('version compare, newest VSIX by name (build name or extension id)');
 
   const t = await env.detect(true);
   if (!t.svn) throw new Error('svn.exe needed');
@@ -93,13 +95,13 @@ async function main() {
   const imp = path.join(ROOT, 'import');
   fs.mkdirSync(imp);
   fs.writeFileSync(path.join(imp, 'svn-worktree-0.5.13.vsix'), 'old');
-  fs.writeFileSync(path.join(imp, 'svn-worktree-0.5.15.vsix'), 'new');
+  fs.writeFileSync(path.join(imp, 'gimangi.svn-worktree-0.5.15.vsix'), 'new');
   fs.writeFileSync(path.join(imp, 'readme.txt'), 'x');
   await sh(SVN, ['import', '--non-interactive', '-m', 'vsix', imp, url]);
 
   // --- core against the real repository
-  const newest = await core.findNewest({ svnExe: SVN, url, pkgName: 'svn-worktree' });
-  assert.deepStrictEqual(newest, { version: '0.5.15', file: 'svn-worktree-0.5.15.vsix' });
+  const newest = await core.findNewest({ svnExe: SVN, url, pkgName: ['svn-worktree', 'gimangi.svn-worktree'] });
+  assert.deepStrictEqual(newest, { version: '0.5.15', file: 'gimangi.svn-worktree-0.5.15.vsix' });
   const dest = path.join(ROOT, 'dl', newest.file);
   await core.download({ svnExe: SVN, url, file: newest.file, dest });
   assert.strictEqual(fs.readFileSync(dest, 'utf8'), 'new');
@@ -145,20 +147,21 @@ async function main() {
   assert.ok(w3.shown[0].message.includes('최신 버전'));
   ok('latest version: silent in the background, the command says so');
 
-  // --- unreachable URL: one toast per window, the command every time
+  // --- unreachable URL: quiet in the background, the command reports it
   const w4 = fakeWindow({ extensionsDir: path.join(ROOT, 'ext4'), version: '0.5.14', config: { updateUrl: `${repoUrl}/wrong/path` } });
   const r4 = await w4.up.check(false);
   assert.ok(r4.error);
   await w4.up.check(false);
   await w4.up.check(false);
-  const warns = w4.shown.filter((s) => s.kind === 'warn');
-  assert.strictEqual(warns.length, 1, JSON.stringify(w4.shown));
-  assert.ok(warns[0].message.includes('SVN 경로가 올바르지 않') && warns[0].message.includes('/wrong/path'), warns[0].message);
+  assert.strictEqual(w4.shown.length, 0, JSON.stringify(w4.shown));
   assert.strictEqual(w4.installs().length, 0);
   assert.ok(w4.logs.some((l) => l.includes('svn list')), 'details in the log');
   await w4.up.check(true);
-  assert.strictEqual(w4.shown.filter((s) => s.kind === 'warn').length, 2, 'the command reports every time');
-  ok('unreachable SVN URL: one toast per window, details logged, command reports again');
+  await w4.up.check(true);
+  const warns = w4.shown.filter((s) => s.kind === 'warn');
+  assert.strictEqual(warns.length, 2, 'the command reports every time');
+  assert.ok(warns[0].message.includes('SVN 경로가 올바르지 않') && warns[0].message.includes('/wrong/path'), warns[0].message);
+  ok('unreachable SVN URL: no notification in the background, details logged, the command reports it');
 
   // svn missing (test PC without SVN)
   const w5 = fakeWindow({ extensionsDir: path.join(ROOT, 'ext5'), version: '0.5.14', config: { updateUrl: url } });
@@ -167,10 +170,10 @@ async function main() {
   try {
     const r5 = await w5.up.check(false);
     assert.ok(r5.error);
-    assert.strictEqual(w5.shown.filter((s) => s.kind === 'warn').length, 1);
-    assert.ok(w5.shown[0].message.includes('SVN 경로가 올바르지 않'));
+    assert.strictEqual(w5.shown.length, 0);
+    assert.ok(w5.logs.some((l) => l.includes('svn.exe')));
   } finally { env.detect = realDetect; }
-  ok('svn not installed: the same single toast');
+  ok('svn not installed: quiet, logged');
 
   // --- build without config / extension development: nothing scheduled
   const w6 = fakeWindow({ extensionsDir: path.join(ROOT, 'ext6'), version: '0.5.14' });

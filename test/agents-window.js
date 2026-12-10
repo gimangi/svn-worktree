@@ -243,7 +243,7 @@ async function main() {
   ok('scope 와 무관한 폴더·폴더 없는 세션이면 버튼 없음');
 
   // ---- argv.json (proposed API for the buttons)
-  const ID = 'svnwt.svn-worktree';
+  const ID = 'gimangi.svn-worktree';
   const parse = (t) => JSON.parse(t.replace(/^\s*\/\/.*$/gm, ''));
   assert.deepStrictEqual(parse(withProposedApi('{\n}\n', ID)), { 'enable-proposed-api': [ID] });
   let a = withProposedApi('// comment\n{\n\t// keep\n\t"locale": "ko",\n\t"enable-crash-reporter": false\n}\n', ID);
