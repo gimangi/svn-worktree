@@ -108,9 +108,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
    * user checks stays where it is (the local site's web.config etc.). The choice is remembered per scope and comes
    * checked the next time. Nothing else changed locally: no list. undefined: the list was closed (do not apply).
    */
-  async function chooseKeep(t) {
-    service._assertNoUnsavedWcOfTask(t.id, '로컬 반영을 하지'); // before the list: saving unsaved edits runs the command again
-    const plan = await withSteps(`#${t.no} 다른 로컬 변경 확인 중…`, false, () => service.localApplyPlan(t.id));
+  async function chooseKeep(t, plan) {
     if (!plan.choices.length) return [];
     const remembered = new Set(plan.remembered);
     const items = plan.choices.map((c) => {
@@ -130,6 +128,27 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     return keep;
   }
 
+  /**
+   * With other local changes in the working copy: 합쳐서 반영 (they stay, files both changed are merged, a conflict
+   * sets the user's version aside) or 빼 두고 반영 (the list of chooseKeep). The last answer of the scope comes first.
+   * undefined: closed (do not apply).
+   */
+  async function chooseHow(t) {
+    service._assertNoUnsavedWcOfTask(t.id, '로컬 반영을 하지'); // before the list: saving unsaved edits runs the command again
+    const plan = await withSteps(`#${t.no} 다른 로컬 변경 확인 중…`, false, () => service.localApplyPlan(t.id));
+    if (!plan.choices.length && !plan.always) return { keep: [], merge: false };
+    const merge = { label: '합쳐서 반영', merge: true, detail: plan.overlap ? `로컬 변경을 그대로 두고 겹치는 파일 ${plan.overlap}개는 합칩니다. 충돌한 파일만 빼 둡니다.` : '로컬 변경을 그대로 두고 반영합니다.' };
+    const aside = { label: '빼 두고 반영', merge: false, detail: '다른 로컬 변경을 빼 두고, 고른 파일만 남깁니다.' };
+    const picked = await vscode.window.showQuickPick(plan.merge ? [merge, aside] : [aside, merge], {
+      ignoreFocusOut: true, title: `#${t.no} 로컬 반영: 다른 로컬 변경이 있습니다`,
+    });
+    if (!picked) return undefined;
+    service.setLocalMerge(t.scopeId, picked.merge);
+    if (picked.merge) return { keep: [], merge: true };
+    const keep = await chooseKeep(t, plan);
+    return keep ? { keep, merge: false } : undefined;
+  }
+
   /** "이 작업을 로컬에 반영" (the user's own: not asked again). Already applied at an older commit: re-apply. */
   async function applyLocal(t) {
     if (!t) return undefined;
@@ -147,14 +166,14 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
       if (!(await endLocal(t, { quiet: true }))) return undefined;
     } else if (!(await freeFor(t, st, '반영'))) return undefined;
     if (!(await ensureBuildChoice(t))) return undefined;
-    const keep = await chooseKeep(t);
-    if (!keep) return undefined;
+    const how = await chooseHow(t);
+    if (!how) return undefined;
     const scope = service.resolveScope(t.scopeId);
     const buildOut = buildOutput(`── #${t.no} 로컬 반영 후 빌드${scope.localBuild && !scope.localBuildAuto ? `: ${scope.localBuild}` : ' (MSBuild·.sln 자동 찾기)'}`);
     let r;
     try {
       const q = await service.testRequest(t.id, { by: 'user' });
-      r = await withCancel(`#${t.no} 로컬에 반영하는 중…`, (token) => service.testApplyItem(q.id, { token, onOutput: buildOut, keep })).finally(refreshAll);
+      r = await withCancel(`#${t.no} 로컬에 반영하는 중…`, (token) => service.testApplyItem(q.id, { token, onOutput: buildOut, keep: how.keep, merge: how.merge })).finally(refreshAll);
     } catch (e) {
       if (e.cancelled) { vscode.window.showInformationMessage(e.message); return undefined; }
       output.show(true);
@@ -166,19 +185,37 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
   }
 
   async function reportApplied(t, r, { byAgent = false } = {}) {
-    const msg = `#${t.no} 로컬에 반영했습니다 (파일 ${r.files.length}개${r.setAside ? `, 빼 둔 변경 ${r.setAside}개` : ''}${r.left && r.left.length ? `, 그대로 둔 변경 ${r.left.length}개` : ''}${showBuild(r.build)}).` +
+    const conflicts = r.conflicts || [];
+    const counts = [`파일 ${r.files.length}개`];
+    if (r.merged && r.merged.length) counts.push(`합친 파일 ${r.merged.length}개`);
+    if (conflicts.length) counts.push(`충돌로 빼 둔 파일 ${conflicts.length}개`);
+    if (r.setAside > conflicts.length) counts.push(`빼 둔 변경 ${r.setAside - conflicts.length}개`);
+    if (r.left && r.left.length) counts.push(`그대로 둔 변경 ${r.left.length}개`);
+    const msg = `#${t.no} 로컬에 반영했습니다 (${counts.join(', ')}${showBuild(r.build)}).` +
       (byAgent ? ' 에이전트 테스트가 끝나면 되돌립니다.' : '');
     const buttons = byAgent ? ['지금 되돌리기'] : ['커밋 준비', '되돌리기'];
+    if (conflicts.length) buttons.unshift('충돌 파일');
     if (r.build && !r.build.ok) buttons.unshift('에이전트에게 빌드 맡기기');
     if (r.build && !r.build.ok && r.build.logFile) buttons.unshift('빌드 로그');
     // answered later (from the notification center): only while this task is still the one applied
     const a = await unlessStale(r.build && !r.build.ok ? vscode.window.showWarningMessage(msg, ...buttons) : vscode.window.showInformationMessage(msg, ...buttons),
       (x) => (x === '빌드 로그' ? null : taskState.applied(t)));
     if (a === '빌드 로그') return vscode.commands.executeCommand('vscode.open', vscode.Uri.file(r.build.logFile));
+    if (a === '충돌 파일') return showConflicts(t, r);
     if (a === '에이전트에게 빌드 맡기기') return agentBuild(t, r.build);
     if (a === '커밋 준비') return prepare(t);
     if (a === '되돌리기' || a === '지금 되돌리기') return endLocal(t);
     return undefined;
+  }
+
+  /** Files 합쳐서 반영 could not merge: the user's set-aside version beside the task's one in the working copy. */
+  async function showConflicts(t, r) {
+    const items = r.conflicts.map((c) => ({ label: path.posix.basename(c.path), description: path.posix.dirname(c.path) === '.' ? '' : path.posix.dirname(c.path), detail: c.reason || '', c }));
+    const pick = items.length === 1 ? items[0] : await vscode.window.showQuickPick(items, { title: `#${t.no} 충돌로 빼 둔 파일`, placeHolder: '내 변경과 작업 버전을 비교합니다. 내 변경은 되돌릴 때 복구합니다.' });
+    if (!pick) return undefined;
+    const abs = path.join(r.svnPath, ...pick.c.path.split('/'));
+    if (!pick.c.copy) return vscode.commands.executeCommand('vscode.open', vscode.Uri.file(abs));
+    return vscode.commands.executeCommand('vscode.diff', vscode.Uri.file(pick.c.copy), vscode.Uri.file(abs), `${path.posix.basename(pick.c.path)}: 내 변경 ↔ 작업`);
   }
 
   async function rebuild(t) {
@@ -275,7 +312,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     let a = mode === 'always' ? '예' : mode === 'never' ? '아니요' : null;
     if (!a) {
       a = await vscode.window.showInformationMessage(
-        `에이전트가 #${it.no} "${it.title}" 작업을 로컬에 반영해 테스트하려고 합니다 (커밋 ${short(it.sha)}${it.writes ? ', DB에 쓰는 테스트' : ''}${it.note ? `: ${it.note}` : ''}). 다른 로컬 변경은 테스트가 끝날 때까지 빼 둡니다. 반영할까요?`,
+        `에이전트가 #${it.no} "${it.title}" 작업을 로컬에 반영해 테스트하려고 합니다 (커밋 ${short(it.sha)}${it.writes ? ', DB에 쓰는 테스트' : ''}${it.note ? `: ${it.note}` : ''}). ${service.resolveScope(service.resolveTask(it.task).task.scopeId).localMerge ? '로컬 변경과 합쳐서 반영합니다.' : '다른 로컬 변경은 테스트가 끝날 때까지 빼 둡니다.'} 반영할까요?`,
         '예', '아니요', '항상');
     }
     if (a === '항상') {
@@ -296,7 +333,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     const scope = service.resolveScope(t.scopeId);
     // an agent's test: the build output is written, the panel stays as it is (the user did not ask for this build)
     if (scope.localBuild) output.appendLine(`── #${t.no} 로컬 반영 (에이전트 테스트) 후 빌드: ${scope.localBuild}`);
-    const r = await withCancel(`#${t.no} 로컬에 반영하는 중 (에이전트 테스트)…`, (token) => service.testApplyItem(it.id, { token, keep: scope.localKeep || [], onOutput: (line) => output.appendLine(`  │ ${line}`) }));
+    const r = await withCancel(`#${t.no} 로컬에 반영하는 중 (에이전트 테스트)…`, (token) => service.testApplyItem(it.id, { token, keep: scope.localKeep || [], merge: !!scope.localMerge, onOutput: (line) => output.appendLine(`  │ ${line}`) }));
     refreshAll();
     if (!r.ok) { vscode.window.showWarningMessage(`#${t.no} 로컬에 반영하지 못했고, 이유는 에이전트에게 전달했습니다. ${(r.blocked || []).map((b) => b.path).join(', ')}`); return; }
     reportApplied(t, r, { byAgent: true }).catch((e) => log(`로컬 반영 알림: ${e.message}`));

@@ -795,12 +795,16 @@ async function scenarios(d, ctx) {
   // two local changes of the user's that no task touches: 로컬 반영 lists them, the checked one stays in the working copy
   const localCfg = path.join(ctx.wc, 'trunk', 'app', 'local.settings');
   const localOther = path.join(ctx.wc, 'trunk', 'app', 'local-notes.txt');
-  await step({ scenario: S9, action: 'working copy 에 다른 로컬 변경 2개가 있을 때 "로컬에 반영" 클릭 (빌드 명령: echo)', expect: '빼 둘 변경 목록이 뜸 (체크한 파일은 그대로 둠). A 와 겹치는 README 는 목록에 없음. local.settings 를 체크' }, async () => {
+  await step({ scenario: S9, action: 'working copy 에 다른 로컬 변경 2개가 있을 때 "로컬에 반영" 클릭 (빌드 명령: echo), "빼 두고 반영" 선택', expect: '반영 방법 (빼 두고 반영 / 합쳐서 반영) 을 묻고, 빼 둘 변경 목록이 뜸 (체크한 파일은 그대로 둠). A 와 겹치는 README 는 목록에 없음. local.settings 를 체크' }, async () => {
     ctx.svc.setLocalBuild(scopeId, 'echo svnwt-local-build-ok');
     fsx.writeFileSync(localCfg, 'local only\r\n');
     fsx.writeFileSync(localOther, 'notes\r\n');
     require('child_process').execFileSync(svnExe, ['add', '-q', localCfg, localOther]);
     await d.webview(`(doc) => { doc.querySelector('.next button[data-cmd="applyLocal"]').click(); return true; }`, 15000, String(OB.no) + '-');
+    await d.waitFor(`[...document.querySelectorAll('.quick-input-widget .quick-input-list .monaco-list-row')].some((r) => /빼 두고 반영/.test(r.getAttribute('aria-label') || ''))`, 60000, 'how to apply');
+    const how = await quickPickItems();
+    assert(how.some((i) => /합쳐서 반영/.test(i)), how.join(' | '));
+    await d.click('.quick-input-widget .quick-input-list .monaco-list-row', '빼 두고 반영');
     await d.waitFor(`[...document.querySelectorAll('.quick-input-widget .quick-input-list .monaco-list-row')].some((r) => /local\\.settings/.test(r.getAttribute('aria-label') || ''))`, 60000, 'list of local changes');
     const items = await quickPickItems();
     const title = await d.eval(`(document.querySelector('.quick-input-widget .quick-input-title') || {}).textContent || ''`);

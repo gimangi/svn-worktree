@@ -278,6 +278,8 @@ async function main() {
     await snap('6-wc-dialog');
     check('로컬 반영 command: asks to save the working copy edits', /저장하지 않은 편집이 있어 진행하지 않았습니다/.test(msg2), msg2);
     await d.click('.monaco-dialog-box .dialog-buttons .monaco-button', '저장하고 계속').catch(() => {});
+    // the saved edit is a local change: 로컬 반영 asks how to apply (빼 두고 반영 / 합쳐서 반영), the first one is fine
+    if (await d.waitFor(`[...document.querySelectorAll('.quick-input-widget .quick-input-list .monaco-list-row')].some((r) => r.offsetParent && /반영/.test(r.getAttribute('aria-label') || ''))`, 15000, 'how to apply').catch(() => false)) await d.key('Enter');
     let applied = null;
     for (let i = 0; i < 60 && !applied; i++) { await sleep(500); try { applied = new (require('../../src/core/service').Service)().testState('demo'); } catch (_) { /* not yet */ } }
     await snap('7-wc-applied');

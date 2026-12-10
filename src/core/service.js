@@ -103,6 +103,7 @@ const fromPosix = (base, rel) => path.join(base, ...rel.split('/'));
 const bufEq = (a, b) => (a === null || a === undefined ? (b === null || b === undefined) : (b !== null && b !== undefined && Buffer.compare(a, b) === 0));
 const isBinary = (b) => !!b && b.subarray(0, 8000).includes(0);
 const hashBuf = (b) => require('crypto').createHash('sha1').update(b).digest('hex');
+const isFileSync = (p) => { try { return fs.statSync(p).isFile(); } catch (_) { return false; } };
 
 function slugify(s) {
   return String(s || '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 28).replace(/-+$/, '');
@@ -3043,7 +3044,7 @@ class Service {
     return this._scopeLock(scope, `작업 #${task.no} ${opts.mode === 'test' ? '로컬 반영' : '커밋 준비'}`, () => this._stashCommitLocked(ref, opts));
   }
 
-  async _stashCommitLocked(ref, { token, mode = 'commit', at = null, keep = null } = {}) {
+  async _stashCommitLocked(ref, { token, mode = 'commit', at = null, keep = null, merge = false } = {}) {
     const { scope, task } = this.resolveTask(ref);
     const isTest = mode === 'test';
     const label = isTest ? '로컬 반영' : '커밋 준비';
@@ -3104,7 +3105,15 @@ class Service {
       }
     }
     // 로컬 반영: local changes the user chose to leave where they are (the local site's web.config etc.)
-    const leave = isTest && keep && keep.length ? this._keepSet(scope, st, taskAbs, keep) : new Map();
+    // and what is missing on disk on purpose (not for 커밋 준비: the commit dialog would offer it as a deletion)
+    const leave = isTest ? this._keepSet(scope, st, taskAbs, keep || [], { missing: true }) : new Map();
+    // 합쳐서 반영 (merge): every local change that can stay stays; a file both changed is set aside like the others
+    // and merged back on top of the task after the apply (_mergeBack)
+    const mergeable = new Set();
+    if (isTest && merge) {
+      for (const [k, e] of this._keepSet(scope, st, taskAbs, st.filter((x) => CHANGED.includes(x.item)).map((x) => relPosix(root, x.path)))) leave.set(k, e);
+      for (const e of st) if (e.item === 'modified' && taskAbs.has(key(e.path)) && !e.movedFrom && !e.movedTo && !leave.has(key(e.path)) && isFileSync(e.path)) mergeable.add(key(e.path));
+    }
     const left = [...leave.values()].map((e) => relPosix(root, e.path)).sort();
     const dir = store.ensureDir(path.join(scope.home, 'stash', `${now().replace(/[:.]/g, '-')}-${task.id}`));
     // what the set is, for the 보관본 list when something is left in it (_endStash adds the files)
@@ -3144,6 +3153,9 @@ class Service {
     const record = {}; // what the apply step created / changed: a failed apply is taken back by exactly this
     try {
       await this._takeOut(svn, entries, step);
+      // the SVN BASE of the files to merge back, as the working copy holds it (eol, keywords) now that they are reverted
+      const wcBase = new Map();
+      for (const e of entries) if (mergeable.has(key(e.path))) wcBase.set(key(e.path), readFileOrNull(e.path));
 
       // the status is not touched here (a status change makes the extension add/remove workspace folders, which
       // can restart VS Code's extension host in the middle of this)
@@ -3166,6 +3178,11 @@ class Service {
         // 로컬 반영 is plain local changes; the changelist comes with 커밋 준비 (prepareFromLocal)
         const cl = (await svn.status(root)).filter((e) => e.changelist === task.changelist).map((e) => e.path);
         if (cl.length) await svn.withTargets(['changelist', '--remove'], cl, { okCodes: [1] });
+        const mb = await this._mergeBack(scope, entries.filter((e) => mergeable.has(key(e.path))), wcBase, dir);
+        if (mergeable.size) {
+          marker.merged = mb.merged;
+          step(`로컬 변경 합침 ${mb.merged.length}개, 충돌로 빼 둠 ${mb.conflicts.length}개${mb.conflicts.length ? `: ${mb.conflicts.map((c) => c.path).join(', ')}` : ''}`);
+        }
         // what was put there, to tell afterwards which task files someone edited during the test
         marker.landedHash = {};
         for (const f of fresh.landed.files) { const b = readFileOrNull(fromPosix(scope.svnPath, f)); marker.landedHash[f] = b === null ? null : hashBuf(b); }
@@ -3175,9 +3192,13 @@ class Service {
         marker.phase = 'ready';
         store.writeJson(this._markerFile(scope), marker);
         store.touchEvents({ scope: scope.id, task: task.id, test: 'applied' });
-        const setAside = entries.filter((e) => CHANGED.includes(e.item) || e.item === 'unversioned').length;
+        const back = new Set(mb.merged.map((x) => key(fromPosix(root, x.path))));
+        const setAside = entries.filter((e) => (CHANGED.includes(e.item) || e.item === 'unversioned') && !back.has(key(e.path))).length;
         step(`완료: 이 작업 파일 ${fresh.landed.files.length}개${left.length ? `와 그대로 둔 변경 ${left.length}개` : '만'} working copy 에 있음 (빼 둔 변경 ${setAside}개)`);
-        return { ok: true, task: task.id, sha, files: fresh.landed.files, setAside, left, stash: dir, svnPath: scope.svnPath };
+        return {
+          ok: true, task: task.id, sha, files: fresh.landed.files, setAside, left, stash: dir, svnPath: scope.svnPath,
+          merge: !!merge || undefined, merged: mb.merged.map((x) => x.path), conflicts: mb.conflicts,
+        };
       }
       // only this task is changed in the working copy now; its files go in the task's changelist so the TortoiseSVN
       // commit dialog shows them as one group (checked by default), apart from unversioned files
@@ -3246,6 +3267,49 @@ class Service {
     if (keptInAdded.size) step(`사용자가 svn add 한 폴더의 다른 파일 ${keptInAdded.size}개는 그대로 둠`);
     const inCl = entries.filter((e) => e.changelist && fs.existsSync(e.path)).map((e) => e.path);
     if (inCl.length) await svn.withTargets(['changelist', '--remove'], inCl, { okCodes: [1] });
+  }
+
+  /**
+   * 합쳐서 반영: put the user's set-aside change of each file back on top of the task (3-way: the user's copy, the SVN
+   * BASE, the task's version now in the working copy). A conflict leaves the task's version; the user's stays set
+   * aside and comes back with the rest. merged: { path, task, merged } (copies in the stash folder, for 커밋 준비).
+   */
+  async _mergeBack(scope, entries, wcBase, dir) {
+    const merged = [];
+    const conflicts = [];
+    let i = 0;
+    for (const e of entries) {
+      const rel = relPosix(scope.svnPath, e.path);
+      const ours = e.copy ? readFileOrNull(e.copy) : null;
+      const theirs = readFileOrNull(e.path);
+      const m = await this._merge3(scope, ours, wcBase.get(key(e.path)) || null, theirs);
+      if (m.action === 'conflict') { conflicts.push({ path: rel, copy: e.copy || null, reason: m.reason }); continue; }
+      const out = m.action === 'write' ? m.content : (m.action === 'none' ? ours : null);
+      if (out === null || bufEq(out, theirs)) continue;
+      const n = i++;
+      const copy = (what, b) => { const p = path.join(dir, `merge-${n}-${what}-${path.basename(e.path)}`); fs.writeFileSync(p, b); return p; };
+      merged.push({ path: rel, task: copy('task', theirs), merged: copy('merged', out) });
+      fs.writeFileSync(e.path, out);
+    }
+    return { merged, conflicts };
+  }
+
+  /**
+   * 커밋 준비 from 합쳐서 반영: the merged files get the task's version again (edits made since stay: 3-way between
+   * the file now, what was merged and the task's version). Checked for every file before any is written.
+   */
+  async _unmergeBack(scope, m) {
+    const out = [];
+    for (const x of m.merged || []) {
+      const abs = fromPosix(scope.svnPath, x.path);
+      const cur = readFileOrNull(abs);
+      const task = readFileOrNull(x.task);
+      const was = readFileOrNull(x.merged);
+      const r = await this._merge3(scope, cur, was, task);
+      if (r.action === 'conflict') throw new Error(`${x.path}: 합친 로컬 변경을 뺄 수 없습니다 (${r.reason}). 되돌린 뒤 커밋 준비를 하세요.`);
+      if (r.action === 'write') out.push([abs, r.content]);
+    }
+    return () => { for (const [abs, b] of out) fs.writeFileSync(abs, b); };
   }
 
   /**
@@ -3319,10 +3383,16 @@ class Service {
     return { items, below, fixed, group, stuck, above, countInside, UNIT };
   }
 
-  /** The entries (by key) that stay for the chosen scope-relative paths `keep`; a path that cannot stay is dropped. */
-  _keepSet(scope, st, taskAbs, keep) {
+  /**
+   * The entries (by key) that stay for the chosen scope-relative paths `keep`; a path that cannot stay is dropped.
+   * missing: what svn lists as missing (a folder the user deleted from disk so as not to have it, e.g. 996 files of a
+   * module they do not work on) stays too, unless the task touches it: setting it aside means `svn revert`, which
+   * brought all of it back for as long as the task was applied.
+   */
+  _keepSet(scope, st, taskAbs, keep, { missing = false } = {}) {
     const want = new Set(keep.map((p) => key(fromPosix(scope.svnPath, p))));
     const g = this._keepGroups(st, taskAbs);
+    if (missing) for (const x of g.items) if (x.e.item === 'missing') want.add(x.k);
     const out = new Map();
     for (const x of g.items) {
       if (!want.has(x.k) || out.has(x.k)) continue;
@@ -3351,6 +3421,7 @@ class Service {
     let always = 0;
     for (const x of g.items) {
       if (g.stuck(x)) { always++; continue; }
+      if (x.e.item === 'missing') continue; // not on disk on purpose: stays as it is (_keepSet), nothing to choose
       if (g.above(x).some((y) => g.UNIT.includes(y.e.item))) continue; // goes with that folder
       const inside = g.countInside(x);
       if (x.e.item === 'added' && inside) continue; // an svn-added folder stays with the files in it
@@ -3361,7 +3432,9 @@ class Service {
       });
     }
     choices.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-    return { task: task.id, scope: scope.id, sha, choices, always, remembered: scope.localKeep || [] };
+    // files both the task and the user changed: 합쳐서 반영 merges them (_stashCommitLocked's `mergeable`)
+    const overlap = g.items.filter((x) => x.e.item === 'modified' && taskAbs.has(x.k) && !x.e.movedFrom && !x.e.movedTo && isFileSync(x.e.path)).length;
+    return { task: task.id, scope: scope.id, sha, choices, always, overlap, remembered: scope.localKeep || [], merge: !!scope.localMerge };
   }
 
   /** Remember what stayed in the working copy at the last 로컬 반영 of the scope (preselected next time, used for agent tests). */
@@ -3372,6 +3445,15 @@ class Service {
     if (list.length) scope.localKeep = list; else delete scope.localKeep;
     this._saveScope(scope);
     return list;
+  }
+
+  /** Remember how the scope's last 로컬 반영 went: 합쳐서 반영 (true) or 빼 두고 반영 (also used for agent tests). */
+  setLocalMerge(scopeRef, on) {
+    const scope = this.resolveScope(scopeRef);
+    if (!!on === !!scope.localMerge) return !!on;
+    if (on) scope.localMerge = true; else delete scope.localMerge;
+    this._saveScope(scope);
+    return !!on;
   }
 
   /**
@@ -3785,9 +3867,9 @@ class Service {
   }
 
   /** Put the task (as of `at`) on the working copy for a test. */
-  async applyTest(ref, { at = null, token, keep = null } = {}) {
+  async applyTest(ref, { at = null, token, keep = null, merge = false } = {}) {
     this._assertNoUnsavedWcOfTask(ref, '로컬 반영을 하지');
-    return proc.trace(() => this._stashCommit(ref, { token, mode: 'test', at, keep }), '[로컬 반영]');
+    return proc.trace(() => this._stashCommit(ref, { token, mode: 'test', at, keep, merge }), '[로컬 반영]');
   }
 
   /** Take the tested task back out and put everything that was set aside back. */
@@ -3820,8 +3902,8 @@ class Service {
    * 로컬 반영 then build (when the scope has a build command): what "이 작업을 로컬에 반영" does.
    * A failed build leaves the task applied (to look at it); the result says so.
    */
-  async localApply(ref, { at = null, token, onOutput, build = true, keep = null } = {}) {
-    const r = await this.applyTest(ref, { at, token, keep });
+  async localApply(ref, { at = null, token, onOutput, build = true, keep = null, merge = false } = {}) {
+    const r = await this.applyTest(ref, { at, token, keep, merge });
     if (!r.ok || !build) return r;
     const { scope } = this.resolveTask(ref);
     const b = await this.runLocalBuild(scope.id, { token, onOutput, files: r.files });
@@ -4025,7 +4107,13 @@ class Service {
     const m = this._commitMarker(scope);
     if (!m || m.kind !== 'test' || m.task !== task.id || m.phase !== 'ready') throw new Error('이 작업은 로컬에 반영돼 있지 않습니다.');
     if (await this.commitDone(task.id)) return { ok: false, committed: true, task: task.id };
+    const unmerge = await this._unmergeBack(scope, m);
     await this._setAsideKept(scope, m);
+    if (m.merged) {
+      unmerge(); // the user's version of these files is set aside already (in m.entries since 로컬 반영)
+      delete m.merged;
+      store.writeJson(this._markerFile(scope), m);
+    }
     await this._ownChangelist(scope, task);
     m.kind = 'stash';
     m.fromLocal = true;
@@ -4142,12 +4230,12 @@ class Service {
   }
 
   /** Apply a request (the user said yes). Blocked files / errors end the request as "failed" with the reason. */
-  async testApplyItem(id, { token, onOutput, keep = null } = {}) {
+  async testApplyItem(id, { token, onOutput, keep = null, merge = false } = {}) {
     const { item } = this.testItem(id);
     if (!['queued', 'asking'].includes(item.status)) throw new Error(`이미 처리된 테스트 요청입니다 (${item.status}).`);
     let r;
     try {
-      r = await this.applyTest(item.task, { at: item.sha, token, keep });
+      r = await this.applyTest(item.task, { at: item.sha, token, keep, merge });
       if (r.ok) {
         const { scope } = this.resolveTask(item.task);
         if (scope.localBuild !== '') {
@@ -4165,7 +4253,8 @@ class Service {
       return Object.assign({}, r, { item: id });
     }
     const build = r.build ? { ok: r.build.ok, code: r.build.code, ms: r.build.ms, logFile: r.build.logFile || null, missing: r.build.missing || null, tail: (r.build.tail || []).slice(-20) } : null;
-    await this._testUpdate(id, { status: 'applied', appliedAt: now(), files: r.files, setAside: r.setAside, left: r.left || [], svnPath: r.svnPath, build });
+    const mergeInfo = r.merge ? { merged: r.merged, conflicts: r.conflicts.map((c) => c.path) } : {};
+    await this._testUpdate(id, { status: 'applied', appliedAt: now(), files: r.files, setAside: r.setAside, left: r.left || [], svnPath: r.svnPath, build, ...mergeInfo });
     return Object.assign({}, r, { item: id });
   }
 
