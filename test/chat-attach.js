@@ -49,6 +49,21 @@ const task = { id: 'app/3-fix', no: 3, title: '로그인 재시도', workPath: '
   assert(vs.ran.every((r) => r[0] === CHAT_CMD && !('mode' in r[1])), 'one command, no mode');
   ok('채팅에 넣기: 보이는 채팅의 입력란에만 (보내지 않음, 새 세션·세션 종류·mode 없음), 파일은 첨부로 (줄 범위는 1부터 세는 형식으로 바꿔서)');
 
+  vs = fakeVscode();
+  assert.strictEqual(await attachToChat(vs, '', { files: [file] }), true);
+  assert.deepStrictEqual(vs.ran, [[CHAT_CMD, { attachFiles: [sent] }]]);
+  vs = fakeVscode({ fail: true });
+  assert.strictEqual(await attachToChat(vs, '', { files: [file] }), false);
+  assert.deepStrictEqual([vs.clip, vs.said.length], [null, 1]);
+  ok('글 없이 첨부만 (Alt+A): query 를 주지 않아 입력란에 적어 둔 글이 그대로 남음. 채팅이 없으면 알림만');
+
+  vs = fakeVscode({ target: 'chat' });
+  const via = [];
+  await sendTaskRequest(vs, task, '여기 고쳐줘', { files: [file], attach: async (t, o) => { via.push([t, o]); } });
+  assert.deepStrictEqual(via, [[taskRequestText(task, '여기 고쳐줘'), { files: [file] }]]);
+  assert.deepStrictEqual(vs.ran, []);
+  ok('작업 요청은 호출한 쪽이 준 길(attach)로 입력란에: 편집기 창은 열려 있는 Agents 창으로 넘김');
+
   vs = fakeVscode({ fail: true });
   const logged = [];
   assert.strictEqual(await attachToChat(vs, '요청', { log: (m) => logged.push(m) }), false);

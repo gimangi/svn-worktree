@@ -3,13 +3,15 @@
  * Requests from a svnwt screen (review, diff, task row, a notification) for the chat.
  *
  * The direction is chat → svnwt: a chat or Agents-window session uses svnwt through its tools (the MCP server,
- * @svnwt), and svnwt does not open a session, choose its type or mode, remember which session belongs to a task,
- * bring a session back on screen or pass a request to another window. Which session works on what is the user's
- * business in the chat.
+ * @svnwt), and svnwt does not open a session, choose its type or mode, remember which session belongs to a task or
+ * bring a session back on screen. Which session works on what is the user's business in the chat.
  * What a svnwt screen does for the chat is hand over its context: the task, the worktree, the file and lines, the
  * review findings go into the input of the chat that is on screen, not sent. The user sees where it landed, adds
  * what they want and sends it (attachToChat). One command does it in an editor window (the chat view) and in the
- * Agents window (the shown session), checked with VS Code 1.148.
+ * Agents window (the shown session), checked with VS Code 1.148. Without text only the files are attached and what
+ * is typed in the input stays (Alt+A, the selected lines).
+ * An editor window next to an open Agents window hands all of this to that window's input instead
+ * (src/ext/windowRelay.js, wired in extension.js): the agent the user writes to is there.
  * Setting svnwt.reviewAskTarget = background sends a request about a task to svnwt's own agent instead; that agent
  * has no input of its own, so the text is asked in an input box first.
  *
@@ -50,14 +52,20 @@ function chatFile(f) {
 /**
  * `text` into the input of the chat on screen. `files`: attached there as context, `Uri` or `{ uri, range }` with
  * a `vscode.Range` (VS Code leaves out files that do not exist). The input is replaced by `text`: VS Code offers no
- * way to add to what is typed there. No chat at all: the clipboard.
- * @returns {Promise<boolean>} false: it went to the clipboard
+ * way to add to what is typed there. An empty `text` leaves the input as it is and only attaches (the command sets
+ * the input only when it gets a query, read in the 1.148 bundle). No chat at all: the clipboard.
+ * @returns {Promise<boolean>} false: it went to the clipboard (or, without text, nowhere)
  */
 async function attachToChat(vscode, text, { files, log } = {}) {
   try {
-    await vscode.commands.executeCommand(CHAT_CMD, Object.assign({ query: text, isPartialQuery: true }, files && files.length ? { attachFiles: files.map(chatFile) } : {}));
+    await vscode.commands.executeCommand(CHAT_CMD, Object.assign(text ? { query: text, isPartialQuery: true } : {}, files && files.length ? { attachFiles: files.map(chatFile) } : {}));
     return true;
   } catch (e) {
+    if (!text) {
+      if (log) log(`채팅: 첨부하지 못했습니다 (${e.message})`);
+      vscode.window.showInformationMessage('채팅을 열 수 없어 첨부하지 못했습니다.');
+      return false;
+    }
     if (log) log(`채팅: 입력란에 넣지 못해 클립보드에 복사했습니다 (${e.message})`);
     await vscode.env.clipboard.writeText(text);
     vscode.window.showInformationMessage('채팅을 열 수 없어 요청을 클립보드에 복사했습니다. 채팅 입력란에 붙여 넣으세요.');
@@ -79,15 +87,18 @@ async function askRequestText(vscode, task, { title, placeHolder, value = '' } =
 
 /**
  * `prompt` about `task`: run by the background agent (its review opens), or put into the chat's input with the task
- * named. `files`: see attachToChat.
+ * named. `files`: see attachToChat. `attach(text, { files })`: the caller's way into the chat's input (extension.js:
+ * the Agents window's input when one is open), attachToChat of this window without it.
  */
-async function sendTaskRequest(vscode, task, prompt, { files, log } = {}) {
+async function sendTaskRequest(vscode, task, prompt, { files, log, attach } = {}) {
   if (asksBackground(vscode)) {
     await vscode.commands.executeCommand('svnwt.agent.instruct', task.id, prompt);
     vscode.commands.executeCommand('svnwt.openReview', task.id);
     return;
   }
-  await attachToChat(vscode, taskRequestText(task, prompt), { files, log });
+  const text = taskRequestText(task, prompt);
+  if (attach) await attach(text, { files });
+  else await attachToChat(vscode, text, { files, log });
 }
 
-module.exports = { CHAT_CMD, RULES_FIRST, asksBackground, taskRequestText, attachToChat, askRequestText, sendTaskRequest };
+module.exports = { CHAT_CMD, RULES_FIRST, asksBackground, taskRequestText, chatFile, attachToChat, askRequestText, sendTaskRequest };

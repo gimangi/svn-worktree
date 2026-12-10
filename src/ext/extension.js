@@ -22,6 +22,7 @@ const { createNotify, createTaskStates } = require('./notify');
 const { shortStep, shortCommand } = require('./steps');
 const agentsWindow = require('./agentsWindow');
 const chatAttach = require('./chatAttach');
+const windowRelay = require('./windowRelay');
 const { RULES_FIRST, taskRequestText } = chatAttach;
 const { archiveCandidates } = require('./taskRow');
 const proposedApi = require('./proposedApi');
@@ -912,11 +913,18 @@ async function hunksAround(taskId, rel, from, to) {
   return out.slice(0, 160).join('\n');
 }
 
-async function askAboutSelection() {
+/**
+ * The lines selected in the active editor (the cursor's line without a selection), when it shows a task file.
+ * `what`: the word for the message shown when it does not ("질문할" / "첨부할").
+ * @returns {Promise<{task, rel, from, to, code, lang, svnSide, side, lines, snippet, attachment}|null>}
+ *   `attachment`: the worktree file with its lines for the chat; `snippet`: the lines as text, for the SVN side,
+ *   which is no file on disk
+ */
+async function selectedTaskLines(what) {
   const ed = vscode.window.activeTextEditor;
-  if (!ed) { vscode.window.showInformationMessage('질문할 코드를 편집기나 diff에서 선택하세요.'); return; }
+  if (!ed) { vscode.window.showInformationMessage(`${what} 코드를 편집기나 diff에서 선택하세요.`); return null; }
   const where = await taskOfEditor(ed);
-  if (!where) { vscode.window.showInformationMessage('작업 파일이 아닙니다. 리뷰 화면에서 파일 diff를 연 뒤 선택하세요.'); return; }
+  if (!where) { vscode.window.showInformationMessage('작업 파일이 아닙니다. 리뷰 화면에서 파일 diff를 연 뒤 선택하세요.'); return null; }
   const { task, rel } = where;
   const sel = ed.selection;
   const from = sel.start.line + 1;
@@ -924,22 +932,42 @@ async function askAboutSelection() {
   const code = sel.isEmpty ? ed.document.lineAt(sel.start.line).text : ed.document.getText(sel);
   const svnSide = ed.document.uri.scheme === SCHEME && !GitFs.parse(ed.document.uri).work;
   const side = svnSide ? ' (SVN 기준 쪽)' : '';
+  const lang = ed.document.languageId || '';
+  const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}\n… (생략)` : s);
+  const lines = `파일 \`${rel}\` ${from}${to !== from ? `-${to}` : ''}행${side}`;
+  const snippet = [`${lines}:`, '\`\`\`' + lang, clip(code, 6000), '\`\`\`', ''].join('\n');
+  const range = new vscode.Range(from - 1, 0, to - 1, ed.document.lineAt(Math.min(to, ed.document.lineCount) - 1).text.length);
+  const attachment = { uri: vscode.Uri.file(path.join(task.workPath, ...rel.split('/'))), range };
+  return { task, rel, from, to, code, lang, svnSide, side, lines, snippet, attachment, clip };
+}
+
+/**
+ * Alt+A: the selected lines become context of the request being written to the agent. Only the attachment is added;
+ * what is typed in the chat's input stays. The SVN side is no file on disk, so its lines go in as text, and text
+ * can only replace the input (chatAttach.attachToChat).
+ */
+async function attachSelection() {
+  const s = await selectedTaskLines('첨부할');
+  if (!s) return;
+  const went = s.svnSide ? await attachToChat(s.snippet) : await attachToChat('', { files: [s.attachment], reveal: false });
+  // the Agents window stays in the back, so that several places can be attached in a row: say where it went
+  if (went === 'agents') vscode.window.setStatusBarMessage(`Agents 창에 첨부: ${s.rel}:${s.from}${s.to !== s.from ? `-${s.to}` : ''}`, 4000);
+}
+
+async function askAboutSelection() {
+  const s = await selectedTaskLines('질문할');
+  if (!s) return;
+  const { task, rel, from, to, code, lang, svnSide, side, clip } = s;
   const asked = await askRequestText(task, {
     title: `#${task.no} ${rel}:${from}${to !== from ? `-${to}` : ''}${side}: 질문하거나 고칠 내용`,
     placeHolder: '예: 이 조건이 왜 필요해? / 여기 null 체크 추가하고 커밋해줘',
   });
   if (!asked) return;
   const { text } = asked;
-  const lang = ed.document.languageId || '';
-  const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}\n… (생략)` : s);
   if (asked.chat) {
     // the chat gets where it is (and the lines themselves as an attachment); what to do with it is typed there.
     // The SVN side is no file on disk: its lines go in as text.
-    const file = path.join(task.workPath, ...rel.split('/'));
-    const lines = `파일 \`${rel}\` ${from}${to !== from ? `-${to}` : ''}행${side}`;
-    const body = svnSide ? [`${lines}:`, '\`\`\`' + lang, clip(code, 6000), '\`\`\`', ''].join('\n') : `${lines}: `;
-    const range = new vscode.Range(from - 1, 0, to - 1, ed.document.lineAt(Math.min(to, ed.document.lineCount) - 1).text.length);
-    await sendTaskRequest(task, body, { files: svnSide ? [] : [{ uri: vscode.Uri.file(file), range }] });
+    await sendTaskRequest(task, svnSide ? s.snippet : `${s.lines}: `, { files: svnSide ? [] : [s.attachment] });
     return;
   }
   const hunks = svnSide ? '' : await hunksAround(task.id, rel, from, to);
@@ -960,9 +988,19 @@ async function askAboutSelection() {
 
 // Requests from a svnwt screen for the chat or the background agent: src/ext/chatAttach.js says what goes where.
 const asksBackground = () => chatAttach.asksBackground(vscode);
-const attachToChat = (text, { files } = {}) => chatAttach.attachToChat(vscode, text, { files, log });
+/**
+ * `text` and `files` into a chat's input. An editor window with an Agents window open hands them to that window (the
+ * session it shows; src/ext/windowRelay.js) and, unless `reveal` is false, brings it to the front; otherwise, and
+ * when that window does not take them, the chat of this window.
+ * @returns {Promise<'agents'|boolean>} 'agents': the Agents window has it; false: no chat took it
+ */
+async function attachToChat(text, { files, reveal = true } = {}) {
+  const win = windowRelay.find(vscode);
+  if (win && await windowRelay.send(vscode, win, { text, files: (files || []).map(chatAttach.chatFile) }, { log, reveal })) return 'agents';
+  return chatAttach.attachToChat(vscode, text, { files, log });
+}
 const askRequestText = (task, opts) => chatAttach.askRequestText(vscode, task, opts);
-const sendTaskRequest = (task, prompt, { files } = {}) => chatAttach.sendTaskRequest(vscode, task, prompt, { files, log });
+const sendTaskRequest = (task, prompt, { files } = {}) => chatAttach.sendTaskRequest(vscode, task, prompt, { files, log, attach: attachToChat });
 
 /**
  * A task just made for `prompt`, handed to the chat: the worktree folder as svnwt.addWorktreeToWorkspace says, the
@@ -1188,6 +1226,7 @@ function registerCommands(ctx) {
   reg('svnwt.openFileDiff', (taskId, f, opts) => openFileDiff(taskId, f, opts));
   reg('svnwt.openCommit', (taskId, sha) => openCommit(taskId, sha));
   reg('svnwt.askAboutSelection', () => askAboutSelection());
+  reg('svnwt.attachSelection', () => attachSelection());
   // One way to hand a task over from the review: the task goes into the chat's input, or with
   // svnwt.reviewAskTarget = background the request is asked here and run by the background agent.
   reg('svnwt.delegateTask', async (arg) => {
@@ -2764,6 +2803,11 @@ async function activate(ctx) {
   }).then((a) => { agent = a; return a; }, (e) => { log(`agent: ${e && e.stack}`); return null; });
   registerAgentCommands(ctx);
   agentsWindowHint(ctx);
+  // Agents window: takes what an editor window puts into the chat's input (src/ext/windowRelay.js)
+  windowRelay.start(ctx, {
+    vscode, log,
+    deliver: (r) => chatAttach.attachToChat(vscode, r.text, { files: r.files.map((f) => (f.range ? { uri: vscode.Uri.file(f.path), range: f.range } : vscode.Uri.file(f.path))), log }),
+  });
   // Agents window: its workspace folders are those of the shown session, so they change with the session
   ctx.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => syncSessionTask()));
   syncSessionTask();
