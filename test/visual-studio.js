@@ -44,7 +44,7 @@ const W = (p, s) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.wri
 const R = (p) => fs.readFileSync(p, 'utf8');
 const J = (p) => JSON.parse(R(p));
 
-function coreTests() {
+async function coreTests() {
   // ---------------------------------------------------------------- .mcp.json
   assert.strictEqual(vs.mcpFile(), null, 'a test home keeps out of the real user profile');
   assert.deepStrictEqual(vs.registerMcp(vs.mcpEntry({ node: 'n', serverJs: 's' })), { file: null, changed: false, skipped: true });
@@ -94,10 +94,10 @@ function coreTests() {
   W(path.join(d, 'top', 'scope', 'bin', 'Copy.sln'), '');
   W(path.join(d, 'top', 'Above.sln'), '');
   const rel = (list, base) => list.map((x) => path.relative(base, x).replace(/\\/g, '/')).sort();
-  assert.deepStrictEqual(rel(vs.solutions(path.join(d, 'top', 'scope')), path.join(d, 'top', 'scope')), ['SiteA/SiteA.sln', 'SiteB/src/SiteB.slnx']);
+  assert.deepStrictEqual(rel(await vs.solutions(path.join(d, 'top', 'scope')), path.join(d, 'top', 'scope')), ['SiteA/SiteA.sln', 'SiteB/src/SiteB.slnx']);
   W(path.join(d, 'top', 'lib', 'a.cs'), '');
-  assert.deepStrictEqual(rel(vs.solutions(path.join(d, 'top', 'lib'), path.join(d, 'top')), d), ['top/Above.sln'], 'none below: the folders above, up to the top');
-  assert.deepStrictEqual(vs.solutions(path.join(d, 'top', 'lib'), path.join(d, 'top', 'lib')), [], 'not above the top');
+  assert.deepStrictEqual(rel(await vs.solutions(path.join(d, 'top', 'lib'), path.join(d, 'top')), d), ['top/Above.sln'], 'none below: the folders above, up to the top');
+  assert.deepStrictEqual(await vs.solutions(path.join(d, 'top', 'lib'), path.join(d, 'top', 'lib')), [], 'not above the top');
   ok('solutions: shallowest per branch (.sln / .slnx), build folders skipped, else the folders above');
 }
 
@@ -381,7 +381,7 @@ async function mcpTests() {
 
 (async () => {
   console.log(`# root ${ROOT}`);
-  coreTests();
+  await coreTests();
   await extTests();
   await mcpTests();
   console.log(`\nALL ${step} CHECKS PASSED`);

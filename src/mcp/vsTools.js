@@ -96,7 +96,7 @@ const TOOLS = [
         const rel = path.relative(root, target);
         if (rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(target)) throw new Error(`worktree 안에 없는 파일입니다: ${a.solution}`);
       } else {
-        let found = vs.solutions(task.workPath, root);
+        let found = await vs.solutions(task.workPath, root);
         if (found.length > 1) {
           // several solutions: the ones whose folder holds the task's changed files
           let files = [];

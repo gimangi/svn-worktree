@@ -220,7 +220,8 @@ function removeLinks(links) {
  * Windows PowerShell's [Text.Encoding]::Default, which is the ANSI code page.
  */
 // commitHelp runs on every tree / review refresh of a landed task: write only when the text changed (with non-ASCII
-// paths each write is a synchronous PowerShell of ~0.6 s in the extension host)
+// paths each write is a synchronous PowerShell of ~0.6 s in the extension host). PowerShell held up by security
+// software must not hold the extension host: after 10 s it is given up and the file written as UTF-8.
 const nativeWritten = new Map();
 function writeNativeText(file, text) {
   if (nativeWritten.get(file) === text && fs.existsSync(file)) return;
@@ -229,7 +230,7 @@ function writeNativeText(file, text) {
   const { spawnSync } = require('child_process');
   const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
     '[IO.File]::WriteAllText($env:SVNWT_OUT_FILE, $env:SVNWT_OUT_TEXT, [Text.Encoding]::Default)'],
-  { env: Object.assign({}, process.env, { SVNWT_OUT_FILE: file, SVNWT_OUT_TEXT: text }), windowsHide: true });
+  { env: Object.assign({}, process.env, { SVNWT_OUT_FILE: file, SVNWT_OUT_TEXT: text }), windowsHide: true, timeout: 10000 });
   if (r.status !== 0) fs.writeFileSync(file, text, 'utf8');
 }
 
@@ -3251,25 +3252,71 @@ class Service {
    * Local changes of an `svn status` list that could stay in the working copy while a task is applied (로컬 반영).
    * One stays only together with what svn ties to it (`group`): the changed folders above it (a file in an svn-added
    * folder), everything inside a deleted / replaced / missing / conflicted folder, the other half of a move.
-   * `fixed`: cannot stay, the task changes it or something inside it.
+   * `fixed`: cannot stay, the task changes it or something inside it. `stuck`: its group holds a fixed one.
+   *
+   * Indexed (a key map, the keys sorted, move partners): this ran in the extension host, and the first version compared
+   * every item with every other one for each step of each group. A working copy with a few thousand changed items
+   * (a deleted folder with what is in it) kept the extension host busy for good on 로컬 반영 (0.5.13–0.5.19).
    */
   _keepGroups(st, taskAbs) {
     const CHANGED = ['modified', 'added', 'deleted', 'replaced', 'conflicted', 'missing', 'merged'];
     const UNIT = ['deleted', 'replaced', 'missing', 'conflicted'];
-    // keys once: key() asks the file system
+    const isUnit = (x) => UNIT.includes(x.e.item);
     const items = st.filter((e) => CHANGED.includes(e.item)).map((e) => ({ e, k: key(e.path), from: e.movedFrom ? key(e.movedFrom) : null, to: e.movedTo ? key(e.movedTo) : null }));
-    const tasks = [...taskAbs];
+    const byKey = new Map();
+    for (const x of items) if (!byKey.has(x.k)) byKey.set(x.k, x);
+    // everything below a folder is one run of the sorted list: the keys that start with the folder's key + separator
+    const sorted = items.slice().sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : 0));
+    const lowerBound = (s) => {
+      let lo = 0;
+      let hi = sorted.length;
+      while (lo < hi) { const m = (lo + hi) >> 1; if (sorted[m].k < s) lo = m + 1; else hi = m; }
+      return lo;
+    };
+    const run = (x) => { const p = x.k + path.sep; return [lowerBound(p), lowerBound(p + '\uffff')]; };
+    const inside = (x) => { const [a, b] = run(x); return sorted.slice(a, b); };
+    const countInside = (x) => { const [a, b] = run(x); return b - a; };
+    const above = (x) => { // the changed folders above, nearest first
+      const out = [];
+      for (let d = path.dirname(x.k); ; d = path.dirname(d)) {
+        const y = byKey.get(d);
+        if (y && y !== x) out.push(y);
+        if (path.dirname(d) === d) break;
+      }
+      return out;
+    };
+    const partners = new Map(); // the other half of a move, both ways
+    const link = (a, b) => { if (!b || b === a) return; for (const [u, v] of [[a, b], [b, a]]) { if (!partners.has(u)) partners.set(u, new Set()); partners.get(u).add(v); } };
+    for (const x of items) { link(x, x.from && byKey.get(x.from)); link(x, x.to && byKey.get(x.to)); }
     const below = (a, b) => a.k.startsWith(b.k + path.sep);
-    const fixed = (x) => taskAbs.has(x.k) || tasks.some((t) => t.startsWith(x.k + path.sep));
-    const tied = (x) => items.filter((y) => y !== x && (below(x, y) || (UNIT.includes(x.e.item) && below(y, x))
-      || y.k === x.from || y.k === x.to || x.k === y.from || x.k === y.to));
+    // the task's paths and every folder above them
+    const taskAbove = new Set();
+    for (const t of taskAbs) {
+      for (let d = path.dirname(t); !taskAbove.has(d); d = path.dirname(d)) { taskAbove.add(d); if (path.dirname(d) === d) break; }
+    }
+    const fixed = (x) => taskAbs.has(x.k) || taskAbove.has(x.k);
+    const tied = (x) => [...above(x), ...(isUnit(x) ? inside(x) : []), ...(partners.get(x) || [])];
     const group = (x) => {
       const seen = new Set([x]);
       const todo = [x];
       while (todo.length) for (const y of tied(todo.pop())) if (!seen.has(y)) { seen.add(y); todo.push(y); }
       return [...seen];
     };
-    return { items, below, fixed, group, UNIT };
+    // stuck = a fixed item is in its group: walk the ties backwards from the fixed ones, once
+    let stuckSet = null;
+    const stuck = (x) => {
+      if (!stuckSet) {
+        const todo = items.filter(fixed);
+        stuckSet = new Set(todo);
+        while (todo.length) {
+          const y = todo.pop();
+          // who has y in tied(): what is inside y (y is above it), the deleted / … folders above y, y's move partners
+          for (const z of [...inside(y), ...above(y).filter(isUnit), ...(partners.get(y) || [])]) if (!stuckSet.has(z)) { stuckSet.add(z); todo.push(z); }
+        }
+      }
+      return stuckSet.has(x);
+    };
+    return { items, below, fixed, group, stuck, above, countInside, UNIT };
   }
 
   /** The entries (by key) that stay for the chosen scope-relative paths `keep`; a path that cannot stay is dropped. */
@@ -3279,9 +3326,8 @@ class Service {
     const out = new Map();
     for (const x of g.items) {
       if (!want.has(x.k) || out.has(x.k)) continue;
-      const gr = g.group(x);
-      if (gr.some(g.fixed)) continue;
-      for (const y of gr) out.set(y.k, y.e);
+      if (g.stuck(x)) continue;
+      for (const y of g.group(x)) out.set(y.k, y.e);
     }
     return out;
   }
@@ -3304,9 +3350,9 @@ class Service {
     const choices = [];
     let always = 0;
     for (const x of g.items) {
-      if (g.group(x).some(g.fixed)) { always++; continue; }
-      if (g.items.some((y) => g.below(x, y) && g.UNIT.includes(y.e.item))) continue; // goes with that folder
-      const inside = g.items.filter((y) => g.below(y, x)).length;
+      if (g.stuck(x)) { always++; continue; }
+      if (g.above(x).some((y) => g.UNIT.includes(y.e.item))) continue; // goes with that folder
+      const inside = g.countInside(x);
       if (x.e.item === 'added' && inside) continue; // an svn-added folder stays with the files in it
       if (x.to && keys.has(x.to)) continue; // moved away: listed as the new path
       choices.push({
@@ -3788,7 +3834,11 @@ class Service {
    */
   setLocalBuild(scopeRef, command, { auto = false } = {}) {
     const scope = this.resolveScope(scopeRef);
-    if (command === null || command === undefined) { delete scope.localBuild; delete scope.localBuildAuto; } else {
+    if (command === null || command === undefined) { // detect again: look for MSBuild and the .sln files again too
+      delete scope.localBuild; delete scope.localBuildAuto;
+      if (this._buildFilesCache) this._buildFilesCache.delete(scope.id);
+      this._msbuildCache = null;
+    } else {
       scope.localBuild = String(command).trim();
       if (auto) scope.localBuildAuto = true; else delete scope.localBuildAuto;
     }
@@ -3797,25 +3847,39 @@ class Service {
     return { scope: scope.id, localBuild: scope.localBuild === undefined ? null : scope.localBuild, auto: !!scope.localBuildAuto };
   }
 
-  /** MSBuild of the newest Visual Studio (or Build Tools): SVNWT_MSBUILD, vswhere, then the usual folders. */
-  _findMsbuild() {
+  /**
+   * MSBuild of the newest Visual Studio (or Build Tools): SVNWT_MSBUILD, vswhere, then the usual folders.
+   * Asynchronous and looked up once per process: `vswhere -find` walks the whole Visual Studio folder, which took the
+   * extension host (and every svnwt screen) down for seconds on each 로컬 반영 where Visual Studio is installed.
+   * A path found is checked with one stat afterwards; nothing found is looked up again after 10 minutes.
+   */
+  async _findMsbuild() {
     if (process.env.SVNWT_MSBUILD) return fs.existsSync(process.env.SVNWT_MSBUILD) ? process.env.SVNWT_MSBUILD : null;
+    const c = this._msbuildCache;
+    if (c && (c.path ? fs.existsSync(c.path) : Date.now() - c.at < 10 * 60 * 1000)) return c.path;
+    const found = await this._lookupMsbuild();
+    this._msbuildCache = { path: found, at: Date.now() };
+    return found;
+  }
+
+  async _lookupMsbuild() {
     const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
     const vswhere = path.join(pf86, 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
     if (fs.existsSync(vswhere)) {
-      try {
-        const out = require('child_process').execFileSync(vswhere, ['-latest', '-prerelease', '-products', '*', '-requires', 'Microsoft.Component.MSBuild', '-find', 'MSBuild\\**\\Bin\\MSBuild.exe'], { encoding: 'utf8', windowsHide: true, timeout: 20000 });
-        const p = out.split(/\r?\n/).map((l) => l.trim()).find((l) => l && fs.existsSync(l) && !/\\(amd64|arm64)\\/i.test(l));
-        if (p) return p;
-      } catch (_) { /* fall through */ }
+      const out = await new Promise((resolve) => {
+        require('child_process').execFile(vswhere, ['-latest', '-prerelease', '-products', '*', '-requires', 'Microsoft.Component.MSBuild', '-find', 'MSBuild\\**\\Bin\\MSBuild.exe'],
+          { encoding: 'utf8', windowsHide: true, timeout: 20000 }, (err, stdout) => resolve(err ? '' : String(stdout || '')));
+      });
+      const p = out.split(/\r?\n/).map((l) => l.trim()).find((l) => l && fs.existsSync(l) && !/\\(amd64|arm64)\\/i.test(l));
+      if (p) return p;
     }
     for (const base of [process.env.ProgramFiles || 'C:\\Program Files', pf86]) {
       const vs = path.join(base, 'Microsoft Visual Studio');
       let vers = [];
-      try { vers = fs.readdirSync(vs).sort().reverse(); } catch (_) { continue; }
+      try { vers = (await fs.promises.readdir(vs)).sort().reverse(); } catch (_) { continue; }
       for (const v of vers) {
         let eds = [];
-        try { eds = fs.readdirSync(path.join(vs, v)); } catch (_) { continue; }
+        try { eds = await fs.promises.readdir(path.join(vs, v)); } catch (_) { continue; }
         for (const e of eds) { const p = path.join(vs, v, e, 'MSBuild', 'Current', 'Bin', 'MSBuild.exe'); if (fs.existsSync(p)) return p; }
       }
     }
@@ -3828,41 +3892,13 @@ class Service {
    * SiteB\SiteB.sln are found but not their inner .sln files), then the folders above it up to the working copy root;
    * else a single project file. Several .sln: the ones holding `files` (scope-relative, the task's changes), or all
    * of them when no changed file is inside any — built one after another.
+   * The folder walk (up to 20000 folders) is asynchronous and its result kept for 10 minutes while the files are
+   * there (setLocalBuild clears it): it ran synchronously in the extension host before each build.
    */
-  detectLocalBuild(scopeRef, { files = null } = {}) {
+  async detectLocalBuild(scopeRef, { files = null } = {}) {
     const scope = this.resolveScope(scopeRef);
-    const msbuild = this._findMsbuild();
-    const SKIP = /^(\.svn|\.git|\.vs|\.idea|bin|obj|node_modules|packages|bower_components|TestResults)$/i;
-    const MAX_DEPTH = 8;
-    const MAX_DIRS = 20000;
-    const read = (dir) => { try { return fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return []; } };
-    const below = (re) => { // breadth first: the shallowest .sln of each branch
-      const hits = [];
-      let level = [scope.svnPath];
-      let seen = 0;
-      for (let depth = 0; level.length && depth <= MAX_DEPTH && seen < MAX_DIRS; depth++) {
-        const next = [];
-        for (const dir of level) {
-          if (++seen > MAX_DIRS) break;
-          const ents = read(dir);
-          const h = ents.filter((e) => e.isFile() && re.test(e.name)).map((e) => path.join(dir, e.name)).sort();
-          if (h.length) { hits.push(...h); continue; }
-          for (const e of ents) if (e.isDirectory() && !SKIP.test(e.name) && !e.name.startsWith('.')) next.push(path.join(dir, e.name));
-        }
-        level = next;
-      }
-      return hits;
-    };
-    const look = (re) => {
-      let hit = below(re);
-      for (let d = path.dirname(scope.svnPath); !hit.length && isInside(d, scope.wcRoot || scope.svnPath); d = path.dirname(d)) {
-        hit = read(d).filter((e) => e.isFile() && re.test(e.name)).map((e) => path.join(d, e.name)).sort();
-        if (key(d) === key(scope.wcRoot || scope.svnPath) || path.dirname(d) === d) break;
-      }
-      return hit;
-    };
-    let found = look(/\.sln$/i);
-    if (!found.length) { const p = look(/\.(cs|vb)proj$/i); if (p.length === 1) found = p; }
+    const msbuild = await this._findMsbuild();
+    const found = await this._buildFiles(scope);
     const rels = found.map((f) => path.relative(scope.svnPath, f));
     let targets = rels;
     if (rels.length > 1 && files && files.length) {
@@ -3874,6 +3910,46 @@ class Service {
     const command = msbuild && targets.length ? targets.map((t) => `"${msbuild}" "${t}" -p:Configuration=Debug -m -v:m -nologo`).join(' && ') : null;
     const missing = !msbuild ? 'Visual Studio MSBuild를 찾지 못했습니다' : !targets.length ? `.sln / 프로젝트 파일을 찾지 못했습니다 (${scope.svnPath} 아래·위)` : null;
     return { scope: scope.id, msbuild, target: targets[0] || null, targets, candidates: rels, command, missing };
+  }
+
+  /** The .sln files (else the one project file) detectLocalBuild builds, absolute paths; see there. */
+  async _buildFiles(scope) {
+    this._buildFilesCache = this._buildFilesCache || new Map();
+    const c = this._buildFilesCache.get(scope.id);
+    if (c && Date.now() - c.at < 10 * 60 * 1000 && c.files.every((f) => fs.existsSync(f))) return c.files;
+    const SKIP = /^(\.svn|\.git|\.vs|\.idea|bin|obj|node_modules|packages|bower_components|TestResults)$/i;
+    const MAX_DEPTH = 8;
+    const MAX_DIRS = 20000;
+    const read = async (dir) => { try { return await fs.promises.readdir(dir, { withFileTypes: true }); } catch (_) { return []; } };
+    const below = async (re) => { // breadth first: the shallowest .sln of each branch
+      const hits = [];
+      let level = [scope.svnPath];
+      let seen = 0;
+      for (let depth = 0; level.length && depth <= MAX_DEPTH && seen < MAX_DIRS; depth++) {
+        const next = [];
+        for (const dir of level) {
+          if (++seen > MAX_DIRS) break;
+          const ents = await read(dir);
+          const h = ents.filter((e) => e.isFile() && re.test(e.name)).map((e) => path.join(dir, e.name)).sort();
+          if (h.length) { hits.push(...h); continue; }
+          for (const e of ents) if (e.isDirectory() && !SKIP.test(e.name) && !e.name.startsWith('.')) next.push(path.join(dir, e.name));
+        }
+        level = next;
+      }
+      return hits;
+    };
+    const look = async (re) => {
+      let hit = await below(re);
+      for (let d = path.dirname(scope.svnPath); !hit.length && isInside(d, scope.wcRoot || scope.svnPath); d = path.dirname(d)) {
+        hit = (await read(d)).filter((e) => e.isFile() && re.test(e.name)).map((e) => path.join(d, e.name)).sort();
+        if (key(d) === key(scope.wcRoot || scope.svnPath) || path.dirname(d) === d) break;
+      }
+      return hit;
+    };
+    let found = await look(/\.sln$/i);
+    if (!found.length) { const p = await look(/\.(cs|vb)proj$/i); if (p.length === 1) found = p; }
+    this._buildFilesCache.set(scope.id, { at: Date.now(), files: found });
+    return found;
   }
 
   /** Scope-relative files of the task applied to the working copy now (picks which .sln to build). */
@@ -3890,7 +3966,8 @@ class Service {
   async runLocalBuild(scopeRef, { token, onOutput, timeoutMin = 30, files } = {}) {
     let scope = this.resolveScope(scopeRef);
     if (typeof scope.localBuild !== 'string' || scope.localBuildAuto) { // detected: again each time (which .sln depends on the task)
-      const d = this.detectLocalBuild(scope.id, { files: files || this._appliedFiles(scope) });
+      if (onOutput) { try { onOutput('빌드 방법 찾는 중 (MSBuild, .sln)…'); } catch (_) { /* ignore */ } }
+      const d = await this.detectLocalBuild(scope.id, { files: files || this._appliedFiles(scope) });
       if (!d.command && !(scope.localBuildAuto && scope.localBuild)) return { ok: false, missing: d.missing, detected: d, tail: [], code: null, ms: 0 };
       if (d.command && d.command !== scope.localBuild) {
         this.setLocalBuild(scope.id, d.command, { auto: true });

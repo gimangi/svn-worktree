@@ -384,6 +384,20 @@ async function main() {
     ok('"나중에": nothing happens');
   }
 
+  // ---- a lock folder that cannot be removed (another program holds it): an error after a few seconds, no endless loop
+  {
+    const { sharedState } = require('../src/ext/svnWatch');
+    const file = newFile();
+    fs.mkdirSync(file + '.lock', { recursive: true });
+    fs.writeFileSync(path.join(file + '.lock', 'held'), ''); // rmdir fails (not empty) as with a folder held open
+    const old = new Date(Date.now() - 60000);
+    fs.utimesSync(file + '.lock', old, old);
+    const t0 = Date.now();
+    assert.throws(() => sharedState(file).update(() => 1), /잠금을 풀지 못함/);
+    assert(Date.now() - t0 < 15000, `gave up after ${Date.now() - t0} ms`);
+    ok(`svnwatch.json lock that cannot be removed: gives up after ${Date.now() - t0} ms instead of spinning`);
+  }
+
   fs.rmSync(ROOT, { recursive: true, force: true });
   console.log(`# ${step} ok`);
 }

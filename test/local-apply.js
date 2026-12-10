@@ -80,8 +80,16 @@ async function main() {
   const fake = path.join(ROOT, 'msbuild.cmd');
   fs.writeFileSync(fake, '@echo fake msbuild %*\r\n@exit /b 0\r\n');
   process.env.SVNWT_MSBUILD = fake;
-  const d = s.detectLocalBuild(scope.id);
+  const d = await s.detectLocalBuild(scope.id);
   assert(d.command && d.target === 'App.sln', JSON.stringify(d));
+  // the folder walk is kept (it ran synchronously before every build and froze the extension host on big working copies)
+  W(path.join(wc, 'trunk', 'Other.sln'), '');
+  assert.deepStrictEqual((await s.detectLocalBuild(scope.id)).candidates, d.candidates, 'kept: no new walk before each build');
+  s.setLocalBuild(scope.id, null);
+  assert.strictEqual((await s.detectLocalBuild(scope.id)).candidates.length, 2, 'build command reset: searched again');
+  fs.rmSync(path.join(wc, 'trunk', 'Other.sln'));
+  s.setLocalBuild(scope.id, null);
+  ok('build detection: the .sln walk is kept between builds, searched again after a reset or when a file is gone');
   const lb = await s.localApply(T.id);
   assert(lb.ok && lb.build && lb.build.ok && lb.build.tail.some((l) => /fake msbuild "?App\.sln/.test(l)), JSON.stringify(lb.build));
   await s.endTest(T.id);
@@ -94,9 +102,9 @@ async function main() {
   W(path.join(sites, 'SiteA', 'Inner', 'Inner.sln'), ''); // below a .sln: not a separate build
   W(path.join(sites, 'SiteB', 'SiteB.sln'), '');
   W(path.join(sites, 'SiteB', 'bin', 'Copy.sln'), '');
-  const all = s.detectLocalBuild(scope.id);
+  const all = await s.detectLocalBuild(scope.id);
   assert.deepStrictEqual(all.candidates, [path.join('Sites', 'SiteA', 'SiteA.sln'), path.join('Sites', 'SiteB', 'SiteB.sln')], JSON.stringify(all));
-  const one = s.detectLocalBuild(scope.id, { files: ['Sites/SiteB/App_Code/X.cs'] });
+  const one = await s.detectLocalBuild(scope.id, { files: ['Sites/SiteB/App_Code/X.cs'] });
   assert.deepStrictEqual(one.targets, [path.join('Sites', 'SiteB', 'SiteB.sln')], JSON.stringify(one));
   const both = await s.localApply(T.id); // the task's files are under Web\: no .sln holds them, so both
   assert(both.ok && both.build && both.build.ok, JSON.stringify(both.build));

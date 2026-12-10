@@ -41,8 +41,10 @@ function sharedState(file) {
         if (e.code !== 'EEXIST') throw e;
         let age = 0;
         try { age = Date.now() - fs.statSync(lockDir).mtimeMs; } catch (_) { continue; } // released meanwhile
-        // the holder only reads and writes a small file: a lock this old was left by a crash
-        if (age > 10000 || i > 200) { try { fs.rmdirSync(lockDir); } catch (_) { /* someone else did */ } continue; }
+        // the holder only reads and writes a small file: a lock this old was left by a crash. A lock folder that cannot
+        // be removed (held open by another program) must not spin the extension host: give up after ~5 s
+        if (i > 300) throw new Error(`${path.basename(lockDir)} 잠금을 풀지 못함`);
+        if (age > 10000 || i > 200) { try { fs.rmdirSync(lockDir); continue; } catch (_) { /* someone else did, or it is held */ } }
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
       }
     }

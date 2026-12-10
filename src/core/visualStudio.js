@@ -209,10 +209,11 @@ async function diff(left, right, leftLabel, rightLabel, { waitMs = 4000 } = {}) 
 /**
  * Solution files for a folder: in it and below (breadth first; a folder that has one is not searched further), else in
  * the folders above it up to `top`. Same order as the build detection of a scope (Service.detectLocalBuild).
+ * Asynchronous: "Visual Studio에서 열기" runs it in the extension host, and a big working copy is up to 20000 folders.
  */
-function solutions(dir, top = dir) {
+async function solutions(dir, top = dir) {
   const re = /\.slnx?$/i;
-  const read = (d) => { try { return fs.readdirSync(d, { withFileTypes: true }); } catch (_) { return []; } };
+  const read = async (d) => { try { return await fs.promises.readdir(d, { withFileTypes: true }); } catch (_) { return []; } };
   const hits = [];
   let level = [dir];
   let seen = 0;
@@ -220,7 +221,7 @@ function solutions(dir, top = dir) {
     const next = [];
     for (const d of level) {
       if (++seen > 20000) break;
-      const ents = read(d);
+      const ents = await read(d);
       const h = ents.filter((e) => e.isFile() && re.test(e.name)).map((e) => path.join(d, e.name)).sort();
       if (h.length) { hits.push(...h); continue; }
       for (const e of ents) if (e.isDirectory() && !SKIP_DIRS.test(e.name) && !e.name.startsWith('.')) next.push(path.join(d, e.name));
@@ -230,7 +231,7 @@ function solutions(dir, top = dir) {
   if (hits.length) return hits;
   const inside = (p) => { const rel = path.relative(top, p); return !rel.startsWith('..') && !path.isAbsolute(rel); };
   for (let d = path.dirname(dir); d !== dir && inside(d); d = path.dirname(d)) {
-    const h = read(d).filter((e) => e.isFile() && re.test(e.name)).map((e) => path.join(d, e.name)).sort();
+    const h = (await read(d)).filter((e) => e.isFile() && re.test(e.name)).map((e) => path.join(d, e.name)).sort();
     if (h.length) return h;
     if (path.dirname(d) === d) break;
   }

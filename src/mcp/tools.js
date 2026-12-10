@@ -494,7 +494,7 @@ const TOOLS = [
     name: 'svnwt_local_build_set',
     description: 'Save how to build the SVN working copy of a scope after 로컬 반영 (run with cmd.exe in the scope folder), e.g. "\\"C:\\\\Program Files\\\\Microsoft Visual Studio\\\\18\\\\Professional\\\\MSBuild\\\\Current\\\\Bin\\\\MSBuild.exe\\" ..\\\\App.sln -p:Configuration=Debug -m -v:m". Find MSBuild with vswhere and the .sln the user builds in Visual Studio. Empty string = never build; omit command to detect again.',
     inputSchema: { type: 'object', required: ['scope'], properties: { scope: str('Scope id or path.'), command: str('Build command line.') } },
-    handler: (svc, a) => Object.assign(svc.setLocalBuild(a.scope, a.command === undefined ? null : a.command), { detected: a.command === undefined ? svc.detectLocalBuild(a.scope) : undefined }),
+    handler: async (svc, a) => Object.assign(svc.setLocalBuild(a.scope, a.command === undefined ? null : a.command), { detected: a.command === undefined ? await svc.detectLocalBuild(a.scope) : undefined }),
   },
   {
     name: 'svnwt_local_build_run',
