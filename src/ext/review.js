@@ -499,7 +499,7 @@ class ReviewPanel {
       const low = vs && v.low ? ` <span class="badge muted">${v.low === 'whitespace' ? '공백만' : '생성'}</span>` : '';
       const cms = cmOf.get(f.path) || (f.from && cmOf.get(f.from)) || [];
       const cm = cms.length ? ` <span class="badge ${cmStale ? 'muted' : 'info'} cm" title="${esc(cms.map((c) => `${c.line ? c.line + ': ' : ''}${String(c.body).split('\n')[0]}`).join('\n'))}">코멘트 ${cms.length}</span>` : '';
-      const blk = vs && v.blocks && v.state !== 'ok' && v.blocks.total > 1 && v.blocks.seen ? ` <span class="muted blk" title="diff에서 화면에 다 보인 변경 블록">블록 ${v.blocks.seen}/${v.blocks.total}</span>` : '';
+      const blk = vs && v.blocks && v.state !== 'ok' && v.blocks.total > 1 && v.blocks.seen ? ` <span class="muted blk" title="diff에서 읽은 변경 블록. 다 읽으면 확인함이 됨">블록 ${v.blocks.seen}/${v.blocks.total}</span>` : '';
       const label = name !== null ? `${f.from && path.posix.dirname(f.from) !== path.posix.dirname(f.path) ? `<span class="muted">${esc(f.from)} → </span>` : f.from ? `<span class="muted">${esc(path.posix.basename(f.from))} → </span>` : ''}${esc(name)}`
         : `${f.from ? `<span class="muted">${esc(f.from)} → </span>` : ''}${esc(f.path)}`;
       return `

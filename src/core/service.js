@@ -1776,13 +1776,24 @@ class Service {
     if (from && from !== file) args.push(from);
     const text = decode(await git.buf(args, live ? { cwd: task.workPath } : {}));
     const out = [];
+    const body = []; // the removed and added lines of each block
     for (const l of text.split('\n')) {
       const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(l);
-      if (!m) continue;
+      if (!m) { if (out.length && (l[0] === '-' || l[0] === '+')) body[out.length - 1].push(l.replace(/\r$/, '')); continue; }
       const [a, b, c, d] = [Number(m[1]), m[2] === undefined ? 1 : Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
       // oldLen / newLen: lines of each side (0 = nothing on that side); the review counts blocks seen by them
       out.push({ old: Math.max(1, b === 0 ? a + 1 : a), new: Math.max(1, d === 0 ? c + 1 : c), oldLen: b, newLen: d });
+      body.push([]);
     }
+    // id: the content of the block, so a block read once stays read when lines above it move or another block changes
+    // (src/core/viewed.js). The same change twice in a file: "~2", "~3" in file order.
+    const seen = new Map();
+    out.forEach((h, i) => {
+      const id = require('crypto').createHash('sha1').update(body[i].join('\n')).digest('hex').slice(0, 12);
+      const n = (seen.get(id) || 0) + 1;
+      seen.set(id, n);
+      h.id = n > 1 ? `${id}~${n}` : id;
+    });
     return out;
   }
 

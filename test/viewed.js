@@ -35,6 +35,7 @@ async function main() {
   W(path.join(app, 'a.cs'), 'class A {\r\n}\r\n');
   W(path.join(app, 'old.txt'), 'old name\r\n');
   W(path.join(app, 'other.js'), 'var x = 1;\r\n');
+  W(path.join(app, 'm.cs'), ['l1', 'l2', 'l3', 'l4', 'l5', 'l6', 'l7', 'l8', 'l9', ''].join('\r\n'));
   svn('add', app);
   svn('commit', '-m', 'initial', wc);
   svn('update', wc);
@@ -137,22 +138,60 @@ async function main() {
   ok('SVN changed a marked file underneath: 확인 후 바뀜');
 
   // ---------------------------------------------------------------- change blocks
-  W(path.join(T.workPath, 'b.js'), 'function b() { return 2; }\r\n// one\r\nvar k = 1;\r\nvar k2 = 2;\r\nvar k3 = 3;\r\n// two\r\n');
+  const M = (lines) => W(path.join(T.workPath, 'm.cs'), [...lines, ''].join('\r\n'));
+  M(['l1', 'L2', 'l3', 'l4', 'l5', 'l6', 'l7', 'L8', 'l9']);
   await s.commitTask(T.id, 'blocks');
   info = await s.taskInfo(T.id, { checkSvn: false });
-  const hunks = await s.changeLines(T.id, 'b.js');
-  assert(hunks.length >= 1 && hunks.every((h) => typeof h.newLen === 'number' && typeof h.oldLen === 'number'), JSON.stringify(hunks));
-  const fb = by('b.js');
-  assert.strictEqual(viewed.seeBlocks(s, T.id, fb, ['1,0,1,6'], 3), 1);
-  assert.strictEqual(viewed.seeBlocks(s, T.id, fb, ['1,0,1,6', 'x'], 3), 2, 'keys are kept once');
+  let hunks = await s.changeLines(T.id, 'm.cs');
+  assert.deepStrictEqual(hunks.map((h) => [h.old, h.oldLen, h.new, h.newLen]), [[2, 1, 2, 1], [8, 1, 8, 1]], JSON.stringify(hunks));
+  assert(hunks.every((h) => /^[0-9a-f]{12}$/.test(h.id)) && hunks[0].id !== hunks[1].id, JSON.stringify(hunks));
+  const [h2, h8] = hunks.map((h) => h.id);
+  let fm = by('m.cs');
+  let all = hunks.map((h) => h.id);
+  assert.strictEqual(viewed.seeBlocks(s, T.id, fm, [h2], all), 1);
+  assert.strictEqual(viewed.seeBlocks(s, T.id, fm, [h2, 'not-in-the-diff'], all), 1, 'only blocks the diff has');
   sum = viewed.summary(info.files, viewed.read(s, T.id));
-  assert.deepStrictEqual(sum.by['b.js'].blocks, { seen: 2, total: 3 });
-  assert.deepStrictEqual(viewed.seenBlocks(viewed.read(s, T.id), fb), ['1,0,1,6', 'x']);
-  assert.strictEqual(sum.by['b.js'].state, 'changed', 'blocks do not touch the mark');
-  viewed.mark(s, T.id, [fb], null);
-  assert.deepStrictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['b.js'].blocks, { seen: 2, total: 3 }, 'dropping the mark keeps the blocks seen');
-  assert.deepStrictEqual(viewed.summary(info.files.map((f) => (f.path === 'b.js' ? { ...f, blobs: 'other' } : f)), viewed.read(s, T.id)).by['b.js'].blocks, null, 'another blob: blocks start over');
-  ok(`change blocks: line counts per block (${hunks.length}), seen keys per blob, independent of the mark`);
+  assert.deepStrictEqual(sum.by['m.cs'].blocks, { seen: 1, total: 2 });
+  assert.strictEqual(sum.by['m.cs'].state, 'todo', 'reading a block does not mark the file');
+  assert(viewed.autoMark(viewed.read(s, T.id), fm), 'a file not marked: reading every block may mark it');
+  ok('change blocks: an id per block from its content, read blocks counted');
+
+  // lines move above the first block, the second block changes: the first stays read, the second is new
+  M(['top', 'l1', 'L2', 'l3', 'l4', 'l5', 'l6', 'l7', 'L8 again', 'l9']);
+  await s.commitTask(T.id, 'blocks moved and changed');
+  info = await s.taskInfo(T.id, { checkSvn: false });
+  hunks = await s.changeLines(T.id, 'm.cs');
+  fm = by('m.cs');
+  all = hunks.map((h) => h.id);
+  assert.strictEqual(hunks.length, 3, JSON.stringify(hunks));
+  assert(all.includes(h2) && !all.includes(h8), 'same content, same id; changed content, another id');
+  assert.deepStrictEqual(viewed.seenBlocks(viewed.read(s, T.id), fm, all), [h2], 'the block read before stays read');
+  assert.strictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['m.cs'].blocks, null, 'counts of another version of the file are not shown');
+  assert.strictEqual(viewed.seeBlocks(s, T.id, fm, all, all), 3);
+  assert.deepStrictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['m.cs'].blocks, { seen: 3, total: 3 });
+  ok('a block read stays read when lines above move; a block whose lines changed is not read');
+
+  // the mark set by reading every block, and when it is not set
+  viewed.mark(s, T.id, [fm], 'ok', info.tip);
+  assert(!viewed.autoMark(viewed.read(s, T.id), fm), 'marked already');
+  viewed.mark(s, T.id, [fm], null);
+  assert(!viewed.autoMark(viewed.read(s, T.id), fm), 'the mark was taken off by hand: not set again for this version');
+  assert(viewed.autoMark(viewed.read(s, T.id), { ...fm, blobs: 'other' }), 'the file changed: reading it marks it again');
+  assert.deepStrictEqual(viewed.seenBlocks(viewed.read(s, T.id), fm, all).sort(), [...all].sort(), 'taking the mark off keeps the blocks read');
+  viewed.mark(s, T.id, [fm], 'hold', info.tip);
+  assert(!viewed.autoMark(viewed.read(s, T.id), fm), 'a held file is not marked by reading');
+  viewed.mark(s, T.id, [fm], null);
+  assert(viewed.autoMark(viewed.read(s, T.id), fm), 'a hold lifted: reading marks it');
+  viewed.mark(s, T.id, [fm], 'ok', 'old-tip');
+  assert(viewed.autoMark(viewed.read(s, T.id), { ...fm, blobs: 'other' }), '확인 후 바뀜: reading the rest marks it again');
+  viewed.mark(s, T.id, [fm], null);
+  // the same change twice in a file
+  M(['l1', 'X', 'l2', 'l3', 'l4', 'l5', 'l6', 'l7', 'X', 'l8', 'l9']);
+  const twice = (await s.changeLines(T.id, 'm.cs')).map((h) => h.id);
+  assert(twice.length === 2 && twice[1] === twice[0] + '~2', JSON.stringify(twice));
+  M(['top', 'l1', 'L2', 'l3', 'l4', 'l5', 'l6', 'l7', 'L8 again', 'l9']);
+  viewed.mark(s, T.id, [by('b.js')], null);
+  ok('reading every block marks the file: not a held one, not one unmarked by hand; equal blocks get their own ids');
 
   // ---------------------------------------------------------------- files rarely read
   W(path.join(T.workPath, 'Form1.Designer.cs'), 'partial class Form1 {}\r\n');

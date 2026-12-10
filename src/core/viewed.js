@@ -1,13 +1,18 @@
 'use strict';
 /**
- * What the user has looked at in a task's diff: per changed file "확인함" (ok) or "보류" (hold, with an optional
- * note), the change blocks seen in the diff, and the file looked at last. Kept in tasks/<id>.viewed.json (purge
+ * What the user has looked at in a task's diff: the change blocks read in the diff, per changed file "확인함" (ok)
+ * or "보류" (hold, with an optional note), and the file looked at last. Kept in tasks/<id>.viewed.json (purge
  * removes it with the task's other files).
+ *
+ * Blocks are the unit: a block read in the diff is remembered by its content (service.changeLines ids), so it stays
+ * read while other parts of the file change, and counts as not read again once its own lines change. A file whose
+ * blocks are all read becomes "확인함" by itself (src/ext/viewed.js); the mark can also be set and taken off by hand.
  *
  * A mark remembers the file's blobs ("<base blob>:<task blob>", Git.rawStatus) and the task tip of that moment.
  * When either blob differs later (a new commit changed the file, a rebase brought another SVN base of it) the
  * mark no longer holds: the file counts as "확인 후 바뀜", and what changed since can be shown (tip ↔ now).
- * A hold stays until the user lifts it. Blocks seen count only while the blobs are the same.
+ * A hold stays until the user lifts it. A mark taken off by hand is not set again by itself for the same blobs
+ * (entry.x).
  *
  * `sum` keeps the last counts for the task tree, which does not read the changed files.
  */
@@ -78,7 +83,8 @@ function summary(files, data, { isLow = lowMatcher() } = {}) {
     n[state] += 1;
     const low = lowWhy(f, isLow);
     if (low) n.low += 1;
-    const h = e.h && e.h.k && e.h.k === f.blobs && e.h.t ? { seen: Math.min(e.h.t, (e.h.s || []).length), total: e.h.t } : null;
+    // the counts as the diff last wrote them: valid while the file is the same (ids with "," are from 0.5.16: line positions)
+    const h = e.h && e.h.k && e.h.k === f.blobs && e.h.t ? { seen: Math.min(e.h.t, (e.h.s || []).filter((k) => !String(k).includes(',')).length), total: e.h.t } : null;
     by[f.path] = { state, since: moved && e.tip ? e.tip : null, note: e.s === 'hold' && e.n ? e.n : null, low, blocks: h };
   }
   n.left = n.total - n.ok;
@@ -101,34 +107,44 @@ function edit(service, ref, files, fn) {
 function mark(service, ref, files, state, tip, note = null) {
   const at = new Date().toISOString();
   edit(service, ref, files, (e, f) => {
-    delete e.s; delete e.k; delete e.tip; delete e.at; delete e.n;
-    if (!state) return;
+    const was = e.s;
+    delete e.s; delete e.k; delete e.tip; delete e.at; delete e.n; delete e.x;
+    // taken off by hand: reading its blocks does not mark this version of the file again
+    if (!state) { if (was === 'ok' && f.blobs) e.x = f.blobs; return; }
     Object.assign(e, { s: state, k: f.blobs || null, tip: tip || null, at });
     if (state === 'hold' && note) e.n = String(note).slice(0, 500);
   });
 }
 
 /**
- * Blocks of a file seen in the diff (keys of service.changeLines hunks). `total`: blocks the diff has now.
- * Returns the seen count. Keys of other blobs (the file changed) are dropped first.
+ * Blocks of a file read in the diff. `ids`: blocks read now, `all`: ids of every block the diff has now
+ * (service.changeLines). Blocks read before stay while the diff still has them. Returns the read count.
  */
-function seeBlocks(service, ref, f, keys, total) {
+function seeBlocks(service, ref, f, ids, all) {
   let seen = 0;
+  const now = new Set(all);
   edit(service, ref, [f], (e) => {
-    const h = e.h && e.h.k === f.blobs ? e.h : { k: f.blobs || null, s: [] };
-    for (const k of keys) if (!h.s.includes(k)) h.s.push(k);
-    if (h.s.length > 2000) h.s = h.s.slice(-2000);
-    h.t = total;
-    e.h = h;
-    seen = h.s.length;
+    const s = new Set(((e.h && e.h.s) || []).filter((k) => now.has(k)));
+    for (const k of ids) if (now.has(k)) s.add(k);
+    e.h = { k: f.blobs || null, s: [...s], t: all.length };
+    seen = s.size;
   });
   return seen;
 }
 
-/** Keys of the blocks seen in a file (empty when the file changed since). */
-function seenBlocks(data, f) {
+/** Ids of the blocks read in a file, of the blocks it has now (`all`). */
+function seenBlocks(data, f, all) {
   const e = data.files[f.path];
-  return e && e.h && e.h.k === f.blobs ? e.h.s || [] : [];
+  const now = new Set(all);
+  return ((e && e.h && e.h.s) || []).filter((k) => now.has(k));
+}
+
+/** May reading every block mark this file by itself? Not a held file, not one whose mark the user took off. */
+function autoMark(data, f) {
+  const e = data.files[f.path] || {};
+  if (e.s === 'hold') return false;
+  if (e.s === 'ok' && (!e.k || !f.blobs || e.k === f.blobs)) return false; // marked already
+  return !(e.x && e.x === f.blobs);
 }
 
 /** The file of the diff the user looked at last (shown in the review list). */
@@ -172,4 +188,4 @@ function nextOpen(files, sum, from) {
   return -1;
 }
 
-module.exports = { read, readOf, summary, mark, seeBlocks, seenBlocks, setLast, remember, used, nextOpen, lowMatcher, LOW_DEFAULT };
+module.exports = { read, readOf, summary, mark, seeBlocks, seenBlocks, autoMark, setLast, remember, used, nextOpen, lowMatcher, LOW_DEFAULT };

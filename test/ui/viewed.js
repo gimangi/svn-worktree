@@ -5,15 +5,17 @@ require('../hide-windows');
  *   Code.exe (ELECTRON_RUN_AS_NODE=1) test\ui\viewed.js
  *
  * 1. Review: a mark column; clicking a mark / Space = 확인, H = 보류; "확인 n/N" and the bar.
- * 2. Diff: title bar button 확인 표시 (one of the visible buttons), status bar count; Alt+Enter marks the file and
- *    opens the next open one; after the last one the review comes back, "남은 n개만" lists what is left.
- * 3. A new commit to a marked file: 확인 후 바뀜, "바뀐 부분" opens the diff since the mark.
+ * 2. Diff, by change block: a block on screen for a moment is read (✓ beside it); Alt+↓ and scrolling read the
+ *    next ones; the file becomes 확인함 by itself with its last block. Not a held file, not a file whose mark was
+ *    taken off by hand: those take Alt+Enter, which also moves on to the next open file.
+ * 3. A new commit to one block of a marked file: 확인 후 바뀜, "바뀐 부분" opens the diff since the mark; the other
+ *    blocks stay read, so reading the changed one marks the file again.
  * 4. 커밋 준비 with files left asks first; the review comment shows on its file row.
  */
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawnSync, execFileSync } = require('child_process');
 const { Cdp } = require('./cdp');
 const { Driver } = require('./run');
 
@@ -25,6 +27,12 @@ const PORT = 9343;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 process.env.SVNWT_HOME = path.join(ROOT, 'home');
 const nodeEnv = Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1' });
+
+const NOTE = 'app/docs/note.txt';
+const EXTRA = 'app/src/extra.cpp';
+const LONG = 'app/src/long.cpp';
+const MAIN = 'app/src/main.cpp';
+const LONG_LINES = 150; // far more than a screen: its three blocks (lines 3, 75-77, 145) are never on screen together
 
 const rmrf = (p) => spawnSync('powershell.exe', ['-NoProfile', '-Command', 'if (Test-Path $env:T) { Remove-Item -LiteralPath $env:T -Recurse -Force }'], { env: { ...process.env, T: p }, stdio: 'inherit' });
 
@@ -48,14 +56,31 @@ async function setup() {
   const x = svc.resolveTask(task.id);
   x.task.createdAt = new Date(Date.now() - 3600 * 1000).toISOString(); // not "just created": no worktree folder added
   svc._saveTask(x.scope, x.task);
-  for (const [rel, text] of [['app/src/extra.cpp', 'int extra() { return 1; }\r\n'], ['app/docs/note.txt', 'note\r\n']]) {
+  // a long file in SVN, so the task can change it in three places
+  const wc = path.join(demo, 'wc');
+  const tools = await require('../../src/core/env').detect(true);
+  const svn = (...args) => execFileSync(tools.svn.path, ['--non-interactive', ...args], { encoding: 'utf8', windowsHide: true });
+  const longLines = Array.from({ length: LONG_LINES }, (_, i) => `int line${i + 1} = ${i + 1};`);
+  const longWc = path.join(wc, 'trunk', ...LONG.split('/')); // the scope is wc\trunk
+  fs.writeFileSync(longWc, longLines.join('\r\n') + '\r\n');
+  svn('add', longWc);
+  svn('commit', '-m', 'long file', wc);
+  svn('update', wc);
+  const sy = await svc.syncTask(task.id);
+  if (!sy.ok) throw new Error('rebase onto the long file: ' + JSON.stringify(sy));
+  const write = (rel, text) => {
     const p = path.join(task.workPath, ...rel.split('/'));
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, text);
-  }
+  };
+  write(EXTRA, 'int extra() { return 1; }\r\n');
+  write(NOTE, 'note\r\n');
+  const changed = longLines.slice();
+  for (const n of [3, 75, 76, 77, 145]) changed[n - 1] = `int line${n} = ${n} * 2; // changed`;
+  write(LONG, changed.join('\r\n') + '\r\n');
   await svc.commitTask(task.id, 'more files');
-  await svc.submitReview(task.id, { verdict: 'comment', summary: 'test', comments: [{ file: 'app/src/extra.cpp', line: 1, severity: 'minor', body: 'extra의 반환값 확인' }] });
-  return { svc, task, wc: path.join(demo, 'wc') };
+  await svc.submitReview(task.id, { verdict: 'comment', summary: 'test', comments: [{ file: EXTRA, line: 1, severity: 'minor', body: 'extra의 반환값 확인' }] });
+  return { svc, task, wc, changed, write };
 }
 
 function launch(folder) {
@@ -76,9 +101,10 @@ const check = (name, ok, note) => { results.push({ name, ok }); console.log(`${o
 
 async function main() {
   killIsolated();
-  const { svc, task, wc } = await setup();
+  const { svc, task, wc, changed, write } = await setup();
   const files = (await svc.taskInfo(task.id, { checkSvn: false })).files.map((f) => f.path);
   console.log('files:', files.join(', '));
+  if ([NOTE, EXTRA, LONG, MAIN].some((p) => !files.includes(p)) || files.length !== 4) throw new Error('unexpected files');
   const proc = await launch(wc);
   const cdp = await Cdp.connect(PORT, (t) => /workbench/.test(t.url));
   const d = new Driver(cdp);
@@ -103,21 +129,57 @@ async function main() {
     }
   };
   const stateOf = (r, p) => (/v-(\w+)/.exec((r.find((x) => x.path === p) || {}).cls || '') || [])[1];
+  const textOf = (r, p) => (r.find((x) => x.path === p) || {}).text || '';
   const diffTab = () => d.eval(`([...document.querySelectorAll('.tabs-container .tab.active')].map((t) => t.getAttribute('aria-label') || '').find((x) => /↔/.test(x)) || '')`);
   const actions = () => d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].map((a) => (a.getAttribute('aria-label') || '').split(' (')[0]).filter(Boolean)`);
   const status = () => d.eval(`[...document.querySelectorAll('.statusbar-item')].map((e) => e.textContent).join(' | ')`);
+  const marksBar = async () => (await status()).split(' | ').filter((x) => /확인/.test(x)).join('');
+  const untilStatus = async (re, label, timeout = 8000) => {
+    const t0 = Date.now();
+    let s = '';
+    for (;;) {
+      s = await marksBar();
+      if (re.test(s)) return s;
+      if (Date.now() - t0 > timeout) throw new Error(`${label}: ${s}`);
+      await sleep(250);
+    }
+  };
+  const editorBox = () => d.eval(`(() => { const e = [...document.querySelectorAll('.monaco-diff-editor .editor.modified .view-lines')].find((x) => x.getBoundingClientRect().width > 0); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.left, y: b.top, w: b.width, h: b.height }; })()`);
   const focusDiff = async () => {
-    const at = await d.eval(`(() => { const e = [...document.querySelectorAll('.monaco-diff-editor .editor.modified .view-lines')].find((x) => x.getBoundingClientRect().width > 0); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.left + 60, y: b.top + 8 }; })()`);
-    if (!at) throw new Error('modified editor not found');
-    await d.mouse('mousePressed', at.x, at.y);
-    await d.mouse('mouseReleased', at.x, at.y);
+    const b = await editorBox();
+    if (!b) throw new Error('modified editor not found');
+    await d.mouse('mouseMoved', b.x + 60, b.y + 8);
+    await d.mouse('mousePressed', b.x + 60, b.y + 8);
+    await d.mouse('mouseReleased', b.x + 60, b.y + 8);
     await sleep(400);
   };
+  /** The block marks drawn beside the lines of the right side: how many ✓ and ○ are on screen. */
+  const gutter = () => d.eval(`(() => { const m = [...document.querySelectorAll('.monaco-diff-editor .editor.modified .margin *')].filter((e) => e.getBoundingClientRect().width > 0).map((e) => getComputedStyle(e).backgroundImage); const n = (name) => m.filter((x) => x.includes(name + '.svg')).length; return { read: n('block-read'), unread: n('block-unread'), readBar: n('block-read-bar'), unreadBar: n('block-unread-bar') }; })()`);
   const waitTab = async (re, label) => {
     let t = '';
     for (let i = 0; i < 60 && !re.test(t); i++) { await sleep(250); t = await diffTab(); }
     if (!re.test(t)) throw new Error(`${label}: ${t}`);
     return t;
+  };
+  const clickRow = (p, sel) => d.webview(`(doc) => { const r = [...doc.querySelectorAll('tr.file')].find((x) => JSON.parse(x.dataset.file).path === ${JSON.stringify(p)}); (${JSON.stringify(sel || '')} ? r.querySelector(${JSON.stringify(sel || '')}) : r).click(); return true; }`, 8000, P);
+  const openFile = async (p) => {
+    await clickRow(p);
+    await waitTab(new RegExp(path.posix.basename(p).replace('.', '\\.')), `diff of ${p}`);
+  };
+  // the review tab is in front (a diff tab also has "#no" in its label, after "↔")
+  const onReview = () => d.eval(`[...document.querySelectorAll('.tabs-container .tab.active')].some((t) => { const l = t.getAttribute('aria-label') || ''; return /#${task.no} /.test(l) && !/↔/.test(l); })`);
+  const backToReview = async () => {
+    for (let n = 0; n < 3; n++) {
+      if (n === 0) await focusDiff(); else await d.command('View: Focus Active Editor Group');
+      await d.key('Escape');
+      for (let i = 0; i < 12; i++) {
+        await sleep(250);
+        if (await onReview()) return true;
+      }
+      const b = await editorBox();
+      console.log(`  Esc did not bring the review back (try ${n + 1}, ${await diffTab()});`, await d.eval(`(() => { const a = document.activeElement; const e = document.elementFromPoint(${b ? b.x + 60 : 0}, ${b ? b.y + 8 : 0}); const chain = []; for (let x = e; x && chain.length < 5; x = x.parentElement) chain.push(x.tagName + '.' + String(x.className).slice(0, 40)); return 'hasFocus ' + document.hasFocus() + ' · active ' + (a ? a.tagName + '.' + String(a.className).slice(0, 60) : '') + ' · at click: ' + chain.join(' < '); })()`));
+    }
+    return false;
   };
   try {
     await d.init();
@@ -131,65 +193,116 @@ async function main() {
     // ---------------------------------------------------------------- 1. review list
     let r = await rows();
     check('review: a mark column on every file row, all open', r.every((x) => /v-todo/.test(x.cls)), r.map((x) => x.cls).join(' / '));
-    const [f0, f1, f2] = files;
-    await d.webview(`(doc) => { const r = [...doc.querySelectorAll('tr.file')].find((x) => JSON.parse(x.dataset.file).path === ${JSON.stringify(f0)}); r.querySelector('td.vck').click(); return true; }`, 8000, P);
-    r = await untilRows((x) => stateOf(x, f0) === 'ok', 'click mark');
+    await clickRow(NOTE, 'td.vck');
+    r = await untilRows((x) => stateOf(x, NOTE) === 'ok', 'click mark');
     const h1 = await head();
     const bar = await d.webview(`(doc) => { const b = doc.querySelector('.vbar i'); return b ? b.style.width : ''; }`, 8000, P);
-    check('click the mark: 확인함, "확인 1/N" and the bar', /확인 1\/3/.test(h1) && bar === '33%', `${h1} · bar ${bar}`);
+    check('click the mark: 확인함, "확인 1/N" and the bar', /확인 1\/4/.test(h1) && bar === '25%', `${h1} · bar ${bar}`);
     // keyboard on a row: Space toggles, H holds
     const keyOn = (p, init) => d.webview(`(doc) => { const r = [...doc.querySelectorAll('tr.file')].find((x) => JSON.parse(x.dataset.file).path === ${JSON.stringify(p)}); r.focus(); r.dispatchEvent(new KeyboardEvent('keydown', Object.assign({ bubbles: true, cancelable: true }, ${JSON.stringify(init)}))); return true; }`, 8000, P);
-    await keyOn(f0, { key: ' ', code: 'Space' });
-    await untilRows((x) => stateOf(x, f0) === 'todo', 'Space off');
-    await keyOn(f0, { key: ' ', code: 'Space' });
-    await untilRows((x) => stateOf(x, f0) === 'ok', 'Space on');
-    await keyOn(f2, { key: 'ㅗ', code: 'KeyH' }); // Korean input mode
+    await keyOn(NOTE, { key: ' ', code: 'Space' });
+    await untilRows((x) => stateOf(x, NOTE) === 'todo', 'Space off');
+    await keyOn(NOTE, { key: ' ', code: 'Space' });
+    await untilRows((x) => stateOf(x, NOTE) === 'ok', 'Space on');
+    await keyOn(MAIN, { key: 'ㅗ', code: 'KeyH' }); // Korean input mode
     await d.waitFor(`!!document.querySelector('.quick-input-widget:not([style*="display: none"]) input')`, 8000, 'hold note box');
     await d.type('다시 볼 이유');
     await d.key('Enter');
-    r = await untilRows((x) => stateOf(x, f2) === 'hold', 'H');
-    check('Space toggles 확인, H (also in Korean mode) 보류 with a note', /보류/.test(r.find((x) => x.path === f2).text) && /다시 볼 이유/.test(r.find((x) => x.path === f2).text) && /보류 1/.test(await head()), r.find((x) => x.path === f2).text);
-    check('the latest review comment shows on its file row', /코멘트 1/.test((r.find((x) => x.path === 'app/src/extra.cpp') || {}).text || ''));
+    r = await untilRows((x) => stateOf(x, MAIN) === 'hold', 'H');
+    check('Space toggles 확인, H (also in Korean mode) 보류 with a note', /보류/.test(textOf(r, MAIN)) && /다시 볼 이유/.test(textOf(r, MAIN)) && /보류 1/.test(await head()), textOf(r, MAIN));
+    check('the latest review comment shows on its file row', /코멘트 1/.test(textOf(r, EXTRA)));
     await shot('1-review');
 
-    // ---------------------------------------------------------------- 2. diff
-    await d.webview(`(doc) => { [...doc.querySelectorAll('tr.file')].find((x) => JSON.parse(x.dataset.file).path === ${JSON.stringify(f1)}).click(); return true; }`, 8000, P);
-    await waitTab(new RegExp(path.posix.basename(f1).replace('.', '\\.')), 'diff of f1');
+    // ---------------------------------------------------------------- 2. diff: by change block
+    // a file of one block: read a moment after it is on screen, and with it the file is 확인함
+    await openFile(EXTRA);
+    let st = await untilStatus(/확인 2\/4/, 'one block on screen: the file is marked by itself');
     let acts = [];
-    for (let i = 0; i < 40 && !acts.includes('확인 표시'); i++) { await sleep(250); acts = await actions(); }
-    const st = await status();
+    for (let i = 0; i < 40 && !acts.includes('확인 취소'); i++) { await sleep(250); acts = await actions(); }
+    let g = await gutter();
     console.log('title bar:', acts.join(' | '));
-    check('diff: 확인 표시 is a visible title bar button, the status bar shows the count', acts.includes('확인 표시') && /확인 1\/3/.test(st), st.split(' | ').filter((x) => /확인/.test(x)).join(''));
+    check('a block on screen for a moment is read (✓ beside it); its file becomes 확인함 by itself', acts.includes('확인 취소') && /확인 2\/4/.test(st) && g.read >= 1 && g.unread === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
+    await shot('2-one-block');
     const navButtons = acts.filter((a) => a !== 'More Actions...' && a !== '기타 작업...' && !/Split|분할/.test(a));
     check('diff: at most 7 svnwt buttons in the title bar (이전 변경 파일 moved to "…")', navButtons.length <= 7 && !acts.includes('이전 변경 파일'), navButtons.join(' | '));
+    // the mark taken off by hand is not set again by reading
     await focusDiff();
     await d.key('Enter', { alt: true });
-    // f1 marked; f0 is ok and f2 on hold: nothing open is left -> back to the review
-    r = await untilRows((x) => stateOf(x, f1) === 'ok', 'Alt+Enter marks f1');
-    let back = false;
-    for (let i = 0; i < 40 && !back; i++) { await sleep(250); back = await d.eval(`[...document.querySelectorAll('.tabs-container .tab.active')].some((t) => /#${task.no} /.test(t.getAttribute('aria-label') || ''))`); }
-    const h2 = await head();
-    check('Alt+Enter on the last open file: marked, the review comes back, the hold is what is left', back && /확인 2\/3/.test(h2) && /보류 1/.test(h2), h2);
-    check('the file looked at last is marked in the list', /\blast\b/.test(r.find((x) => x.path === f1).cls));
-    await shot('2-after-alt-enter');
+    await untilStatus(/확인 1\/4/, 'Alt+Enter takes the mark off');
+    await sleep(2000);
+    st = await marksBar();
+    check('Alt+Enter on a marked file: 확인 취소, and reading does not mark it again', /확인 1\/4/.test(st), st);
 
-    // Alt+Enter walking: take the marks off f0 and f1, open f0, Alt+Enter goes to f1 (f2 is on hold)
-    await d.webview(`(doc) => { for (const p of ${JSON.stringify([f0, f1])}) [...doc.querySelectorAll('tr.file')].find((x) => JSON.parse(x.dataset.file).path === p).querySelector('td.vck').click(); return true; }`, 8000, P);
-    await untilRows((x) => stateOf(x, f0) === 'todo' && stateOf(x, f1) === 'todo', 'marks off');
-    await d.webview(`(doc) => { [...doc.querySelectorAll('tr.file')].find((x) => JSON.parse(x.dataset.file).path === ${JSON.stringify(f0)}).click(); return true; }`, 8000, P);
-    await waitTab(new RegExp(path.posix.basename(f0).replace('.', '\\.')), 'diff of f0');
+    // a long file, three blocks: the first is on screen, Alt+↓ goes to the second, scrolling to the third
+    check('back to the review with Esc', await backToReview());
+    await openFile(LONG);
+    st = await untilStatus(/블록 1\/3/, 'the first block read');
+    g = await gutter();
+    check('a long file: the block on screen is read, the file is not marked yet', /확인 1\/4/.test(st) && g.read === 1 && g.unread === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
+    await focusDiff();
+    st = '';
+    for (let i = 0; i < 3 && !/블록 2\/3/.test(st); i++) {
+      await d.key('ArrowDown', { alt: true });
+      st = await untilStatus(/블록 2\/3/, 'Alt+↓', 2500).catch(() => '');
+    }
+    // the marks are drawn a frame after the count changes
+    for (let i = 0; i < 12 && !((g = await gutter()).read === 1 && g.readBar === 2); i++) await sleep(250);
+    check('Alt+↓ to the next block: read, a band beside its other lines', /블록 2\/3/.test(st) && /확인 1\/4/.test(st) && g.read === 1 && g.readBar === 2, `${st} · ✓ ${g.read} band ${g.readBar}`);
+    await shot('2-second-block');
+    // scroll a page at a time and stop (the cursor stays at the second block): Alt+PageDown is "Scroll Page Down".
+    // A block only scrolled past is not read: the page must stay for a moment.
+    for (let i = 0; i < 4 && !/확인 2\/4/.test(await marksBar()); i++) {
+      const k = { modifiers: 1, key: 'PageDown', code: 'PageDown', windowsVirtualKeyCode: 34, nativeVirtualKeyCode: 34 };
+      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...k });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...k });
+      await sleep(1500);
+    }
+    await untilStatus(/확인 2\/4/, 'scrolled to the last block: the file is marked');
+    acts = [];
+    for (let i = 0; i < 20 && !acts.includes('확인 취소'); i++) { await sleep(250); acts = await actions(); }
+    st = await marksBar();
+    g = await gutter();
+    const focusAfter = await d.eval(`(() => { const a = document.activeElement; return a ? a.tagName + '.' + String(a.className).slice(0, 60) : ''; })()`);
+    // the keys go on working after the file was marked by itself: the cursor is still at the second block, Alt+↑ goes to the first
+    await d.key('ArrowUp', { alt: true });
+    await sleep(800);
+    const ln = (/Ln (\d+)/.exec(await status()) || [])[1];
+    check('after the file is marked by itself the diff keeps the keyboard (Alt+↑ moves on)', ln === '3', `Ln ${ln} · focus ${focusAfter}`);
+    check('scrolling to the last block: read, and the file becomes 확인함', /확인 2\/4/.test(st) && acts.includes('확인 취소') && g.read >= 1 && g.unread === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
+    await shot('2-all-blocks');
+
+    // a held file is not marked by reading it
+    await backToReview();
+    r = await untilRows((x) => stateOf(x, LONG) === 'ok', 'the review shows the file marked by reading');
+    check('the review list: the file read block by block is 확인함, the one unmarked by hand is not', stateOf(r, LONG) === 'ok' && stateOf(r, EXTRA) === 'todo', `${textOf(r, LONG)} / ${textOf(r, EXTRA)}`);
+    await openFile(MAIN);
+    await sleep(2500);
+    st = await marksBar();
+    check('a held file stays 보류 while its blocks are read', /확인 2\/4/.test(st) && /보류/.test(st), st);
+
+    // Alt+Enter: marks the file by hand; no open file is left (NOTE and LONG ok, MAIN on hold): the review comes back
+    await backToReview();
+    await openFile(EXTRA);
+    await sleep(1500);
+    const stillOff = /확인 2\/4/.test(await marksBar());
+    await focusDiff();
+    await d.key('Enter', { alt: true });
+    r = await untilRows((x) => stateOf(x, EXTRA) === 'ok', 'Alt+Enter marks');
+    let back = false;
+    for (let i = 0; i < 40 && !back; i++) { await sleep(250); back = await onReview(); }
+    const h2 = await head();
+    check('Alt+Enter on the last open file: marked, the review comes back, the hold is what is left', stillOff && back && /확인 3\/4/.test(h2) && /보류 1/.test(h2), h2);
+    check('the file looked at last is marked in the list', /\blast\b/.test((r.find((x) => x.path === EXTRA) || {}).cls || ''));
+
+    // Alt+Shift+Enter: 보류 (also of a marked file)
+    await openFile(NOTE);
     await sleep(800);
     await focusDiff();
-    await d.key('Enter', { alt: true });
-    const t1 = await waitTab(new RegExp(path.posix.basename(f1).replace('.', '\\.')), 'Alt+Enter to the next open file');
-    let acts2 = [];
-    for (let i = 0; i < 20 && !acts2.includes('확인 표시'); i++) { await sleep(250); acts2 = await actions(); }
-    check('Alt+Enter: marks the file and opens the next open one (skipping the hold)', /1\/3|2\/3|3\/3/.test(t1) && acts2.includes('확인 표시'), t1);
     await d.key('Enter', { alt: true, shift: true });
     await d.waitFor(`!!document.querySelector('.quick-input-widget:not([style*="display: none"]) input')`, 8000, 'hold note box');
     await d.key('Enter');
-    r = await untilRows((x) => stateOf(x, f1) === 'hold', 'Alt+Shift+Enter holds');
-    check('Alt+Shift+Enter: 보류', stateOf(r, f0) === 'ok' && stateOf(r, f1) === 'hold');
+    r = await untilRows((x) => stateOf(x, NOTE) === 'hold', 'Alt+Shift+Enter holds');
+    check('Alt+Shift+Enter: 보류', stateOf(r, NOTE) === 'hold' && stateOf(r, EXTRA) === 'ok');
     await d.key('Escape');
     await sleep(600);
 
@@ -197,31 +310,35 @@ async function main() {
     await d.webview(`(doc) => { const a = doc.querySelector('a.vfilter'); if (!a) return undefined; a.click(); return true; }`, 8000, P);
     r = await untilRows((x) => x.length === 2, '남은 것만');
     const h3 = await head();
-    check('"남은 2개만" lists the files not marked (hold included), "모두 보기" brings all back', r.every((x) => x.path !== f0) && /모두 보기/.test(h3), h3);
+    check('"남은 2개만" lists the files not marked (hold included), "모두 보기" brings all back', r.every((x) => [NOTE, MAIN].includes(x.path)) && /모두 보기/.test(h3), h3);
     await d.webview(`(doc) => { doc.querySelector('a.vfilter').click(); return true; }`, 8000, P);
-    await untilRows((x) => x.length === 3, '모두 보기');
+    await untilRows((x) => x.length === 4, '모두 보기');
 
-    // ---------------------------------------------------------------- 3. a new commit to a marked file
-    const abs = path.join(task.workPath, ...f0.split('/'));
-    fs.writeFileSync(abs, fs.readFileSync(abs, 'utf8') + '// after the check\r\n');
+    // ---------------------------------------------------------------- 3. a new commit to one block of a marked file
+    const again = changed.slice();
+    again[74] = 'int line75 = 75 * 3; // after the check';
+    write(LONG, again.join('\r\n') + '\r\n');
     await svc.commitTask(task.id, 'after the check');
     await d.webview(`(doc) => { const b = doc.querySelector('[data-cmd="refresh"]'); if (b) b.click(); return true; }`, 4000, P).catch(() => {});
-    r = await untilRows((x) => stateOf(x, f0) === 'changed', '확인 후 바뀜', 20000);
-    check('a commit to a marked file: 확인 후 바뀜 with "바뀐 부분"', /확인 후 바뀜/.test(r.find((x) => x.path === f0).text) && /바뀐 부분/.test(r.find((x) => x.path === f0).text) && /바뀜 1/.test(await head()), r.find((x) => x.path === f0).text);
-    await d.webview(`(doc) => { [...doc.querySelectorAll('tr.file')].find((x) => JSON.parse(x.dataset.file).path === ${JSON.stringify(f0)}).querySelector('a.since').click(); return true; }`, 8000, P);
+    r = await untilRows((x) => stateOf(x, LONG) === 'changed', '확인 후 바뀜', 20000);
+    check('a commit to a marked file: 확인 후 바뀜 with "바뀐 부분"', /확인 후 바뀜/.test(textOf(r, LONG)) && /바뀐 부분/.test(textOf(r, LONG)) && /바뀜 1/.test(await head()), textOf(r, LONG));
+    await clickRow(LONG, 'a.since');
     const t2 = await waitTab(/확인한 때 ↔/, 'since diff');
     await sleep(800);
-    const lines = await d.eval(`(() => { const e = [...document.querySelectorAll('.monaco-diff-editor .editor.original .view-lines')].find((x) => x.getBoundingClientRect().width > 0); return e ? e.innerText : ''; })()`);
-    check('바뀐 부분: the file as marked ↔ now', !/after the check/.test(lines) && /mul|add|main/.test(lines), `${t2} · left: ${lines.slice(0, 60).replace(/\s+/g, ' ')}`);
+    const lines = (await d.eval(`(() => { const e = [...document.querySelectorAll('.monaco-diff-editor .editor.original .view-lines')].find((x) => x.getBoundingClientRect().width > 0); return e ? e.innerText : ''; })()`)).replace(/\u00a0/g, ' ');
+    check('바뀐 부분: the file as marked ↔ now', !/after the check/.test(lines) && /75 \* 2/.test(lines), `${t2} · left: ${lines.slice(0, 60).replace(/\s+/g, ' ')}`);
     await shot('3-since');
+    // the two blocks that did not change are still read: reading the changed one marks the file again
+    st = await untilStatus(/확인 2\/4/, 'the changed block read: the file is marked again', 10000);
+    await backToReview();
+    r = await untilRows((x) => stateOf(x, LONG) === 'ok', 'the review shows it');
+    check('the other blocks stayed read: reading the changed block marks the file again', stateOf(r, LONG) === 'ok', st);
 
     // ---------------------------------------------------------------- 4. 커밋 준비 with files left
-    await d.key('Escape');
-    await sleep(600);
     await d.webview(`(doc) => { doc.querySelector('button[data-cmd="commitSvn"]').click(); return true; }`, 8000, P);
     let modal = '';
     for (let i = 0; i < 40 && !/남아 있습니다/.test(modal); i++) { await sleep(250); modal = await d.eval(`(document.querySelector('.monaco-dialog-box') || {}).textContent || ''`); }
-    check('커밋 준비 with files left (and holds) asks first', /확인 안 한 파일 d+개/.test(modal) && /보류 d+개/.test(modal), modal.replace(/s+/g, ' ').slice(0, 120));
+    check('커밋 준비 with holds left asks first', /보류 \d+개/.test(modal), modal.replace(/\s+/g, ' ').slice(0, 120));
     await d.key('Escape');
     await sleep(500);
     const prepared = await d.webview(`(doc) => doc.querySelector('.next-title').textContent`, 8000, P);

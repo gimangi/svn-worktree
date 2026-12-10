@@ -5,8 +5,11 @@
  * - diff: title bar button 확인 표시 ↔ 확인 취소 (Alt+Enter), 보류 (Alt+Shift+Enter) and 남은 파일 in "…",
  *   the count in the status bar. Marking a file moves on to the next file not yet looked at; after the last one
  *   the review comes back.
- * - blocks: a change block counts as seen once all its lines were on screen for a moment (keys, scroll, minimap
- *   alike); blocks not seen yet are marked in the scroll bar. Review comments of the latest review show at their lines.
+ * - blocks: the unit of the check. A change block is read once all its lines were on screen for a moment (Alt+↓/↑,
+ *   scroll, minimap alike): a ✓ beside its first line and a green band beside its other lines (○ and amber while
+ *   it is not), the same colours in the scroll bar. A file whose blocks
+ *   are all read becomes 확인함 by itself (not a held file, not one whose mark the user took off). Review comments
+ *   of the latest review show at their lines.
  * - 커밋 준비 asks once when files are left (only on a task where marks were used).
  */
 const vscode = require('vscode');
@@ -17,7 +20,7 @@ const Review = () => require('./review').ReviewPanel; // review.js requires this
 let api = null; // set by register: what extension.js lends (the diff on screen, how to move in it, requests)
 let bar = null;
 let seq = 0;
-const DWELL_MS = 500; // a block on screen this long counts as seen (not one scrolled past)
+const DWELL_MS = 500; // a block on screen this long counts as read (not one scrolled past)
 
 /** Files the review groups at the end: setting svnwt.reviewLowFiles (globs), and files that changed only in spacing. */
 function isLow() {
@@ -50,40 +53,45 @@ async function current() {
   return f ? Object.assign(r, { nav, f }) : null;
 }
 
-// ------------------------------------------------------------------ change blocks seen, review comments in the diff
-let blocks = null; // { taskId, f, right (uri string), hunks, seen:Set, lines:Map key->Set, timer }
-const unseenDeco = vscode.window.createTextEditorDecorationType({
-  overviewRulerColor: new vscode.ThemeColor('editorWarning.foreground'), overviewRulerLane: vscode.OverviewRulerLane.Left,
-});
+// ------------------------------------------------------------------ change blocks read, review comments in the diff
+let blocks = null; // { taskId, f, right (uri string), hunks, seen:Set of ids, lines:Map id->Set, timer }
+let deco = null; // decoration types, made in register (the icons are files of the extension)
 const commentDeco = vscode.window.createTextEditorDecorationType({
   after: { color: new vscode.ThemeColor('editorCodeLens.foreground'), margin: '0 0 0 2em', fontStyle: 'italic' },
   overviewRulerColor: new vscode.ThemeColor('editorInfo.foreground'), overviewRulerLane: vscode.OverviewRulerLane.Right,
 });
-const hunkKey = (h) => `${h.old},${h.oldLen},${h.new},${h.newLen}`;
+const hunkKey = (h) => h.id;
 const hunkLines = (h) => [h.new, h.new + Math.max(1, h.newLen) - 1];
 const rightEditor = () => (blocks ? vscode.window.visibleTextEditors.find((e) => e.document.uri.toString() === blocks.right) : null);
 
 function drawBlocks() {
   const ed = rightEditor();
-  if (!ed || !blocks) return;
+  if (!ed || !blocks || !deco) return;
   const max = ed.document.lineCount;
-  const unseen = blocks.hunks.filter((h) => !blocks.seen.has(hunkKey(h))).map((h) => {
-    const [a, b] = hunkLines(h).map((x) => Math.max(0, Math.min(max, x) - 1));
-    return new vscode.Range(a, 0, b, 0);
-  });
-  ed.setDecorations(unseenDeco, unseen);
+  const at = (x) => Math.max(0, Math.min(max, x) - 1);
+  const first = (h) => { const a = at(hunkLines(h)[0]); return new vscode.Range(a, 0, a, 0); };
+  const read = blocks.hunks.filter((h) => blocks.seen.has(hunkKey(h)));
+  const unread = blocks.hunks.filter((h) => !blocks.seen.has(hunkKey(h)));
+  const whole = (h) => { const [a, b] = hunkLines(h).map(at); return new vscode.Range(a, 0, b, 0); };
+  // the lines after the first one (which has the ✓ / ○): one range a line, the icon is drawn per range
+  const rest = (hs) => hs.flatMap((h) => { const [a, b] = hunkLines(h).map(at); const r = []; for (let l = a + 1; l <= b; l++) r.push(new vscode.Range(l, 0, l, 0)); return r; });
+  ed.setDecorations(deco.read, read.map(first));
+  ed.setDecorations(deco.unread, unread.map(first));
+  ed.setDecorations(deco.readBar, rest(read));
+  ed.setDecorations(deco.unreadBar, rest(unread));
+  ed.setDecorations(deco.readRuler, read.map(whole));
+  ed.setDecorations(deco.unreadRuler, unread.map(whole));
 }
 
-/** Lines of each block on screen now; blocks whose every line has been on screen are seen. */
-function noteVisible() {
-  const ed = rightEditor();
-  if (!ed || !blocks || !blocks.hunks.length) return;
+/** Lines of the not yet read blocks that are on screen now. */
+function addVisible(ed, only) {
   const vis = ed.visibleRanges.map((r) => [r.start.line + 1, r.end.line + 1]);
-  const fresh = [];
+  const page = vis.reduce((n, [s, e]) => n + e - s + 1, 0);
   for (const h of blocks.hunks) {
     const k = hunkKey(h);
     if (blocks.seen.has(k)) continue;
     const [a, b] = hunkLines(h);
+    if (only === 'tall' && b - a + 1 <= page) continue;
     let got = blocks.lines.get(k);
     for (const [s, e] of vis) {
       const lo = Math.max(a, s);
@@ -92,36 +100,73 @@ function noteVisible() {
       if (!got) blocks.lines.set(k, (got = new Set()));
       for (let l = lo; l <= hi; l++) got.add(l);
     }
-    if (got && got.size >= b - a + 1) fresh.push(k);
   }
-  if (!fresh.length) return;
-  for (const k of fresh) { blocks.seen.add(k); blocks.lines.delete(k); }
-  try { viewed.seeBlocks(api.service, blocks.taskId, blocks.f, [...blocks.seen], blocks.hunks.length); } catch (_) { /* read-only home */ }
-  drawBlocks();
-  showBar();
-  refreshReview(blocks.taskId);
+}
+
+/** Blocks whose every line has been on screen are read; the file is marked when that was the last one. */
+function noteVisible() {
+  const ed = rightEditor();
+  if (!ed || !blocks || !blocks.hunks.length) return;
+  addVisible(ed);
+  const fresh = blocks.hunks.filter((h) => {
+    const [a, b] = hunkLines(h);
+    const got = blocks.lines.get(hunkKey(h));
+    return !blocks.seen.has(hunkKey(h)) && got && got.size >= b - a + 1;
+  }).map(hunkKey);
+  if (fresh.length) {
+    for (const k of fresh) { blocks.seen.add(k); blocks.lines.delete(k); }
+    try { viewed.seeBlocks(api.service, blocks.taskId, blocks.f, [...blocks.seen], blocks.hunks.map(hunkKey)); } catch (_) { /* read-only home */ }
+    drawBlocks();
+    showBar();
+  }
+  // also with nothing new: the blocks left after a new commit may all have been read before
+  if (!markRead() && fresh.length) refreshReview(blocks.taskId);
+}
+
+/** Every block of the file in front is read: the file becomes 확인함. Returns true when it was marked now. */
+function markRead() {
+  const b = blocks;
+  const c = shown && shown.c;
+  if (!b || !c || !b.hunks.length || b.seen.size < b.hunks.length) return false;
+  if (c.task.id !== b.taskId || c.f.path !== b.f.path || c.nav.right !== b.right || c.task.status === 'archived') return false;
+  try {
+    if (!viewed.autoMark(viewed.read(api.service, c.task.id), c.f)) return false;
+    viewed.mark(api.service, c.task.id, [c.f], 'ok', c.tip);
+  } catch (_) { return false; /* read-only home */ }
+  vscode.window.setStatusBarMessage(`$(pass) ${path.posix.basename(c.f.path)} 확인함`, 4000);
+  changed(c.task.id);
+  return true;
 }
 
 function onScroll(e) {
   if (!blocks || e.textEditor.document.uri.toString() !== blocks.right) return;
+  // a block taller than the screen cannot stay on it: its lines count as they pass
+  if (blocks.hunks.length) addVisible(e.textEditor, 'tall');
   clearTimeout(blocks.timer);
-  blocks.timer = setTimeout(noteVisible, DWELL_MS); // still there after a moment: seen, not scrolled past
+  blocks.timer = setTimeout(noteVisible, DWELL_MS); // still there after a moment: read, not scrolled past
 }
 
-/** Blocks and comments of the diff in front (c from current()), drawn into its right side. */
-async function trackBlocks(c) {
+/**
+ * Blocks and comments of the diff in front (c from current(), st: the file's state), drawn into its right side.
+ * The blocks are read again every time (service.changeLines answers from its cache while nothing changed).
+ */
+async function trackBlocks(c, st) {
   const right = c.nav.right;
-  if (!blocks || blocks.right !== right || blocks.f.blobs !== c.f.blobs || blocks.taskId !== c.task.id) {
-    if (blocks) clearTimeout(blocks.timer);
-    let hunks = [];
-    try { hunks = c.f.binary ? [] : await api.service.changeLines(c.task.id, c.f.path, c.f.from); } catch (_) { /* none */ }
-    const data = viewed.read(api.service, c.task.id);
-    const keys = new Set(hunks.map(hunkKey));
-    blocks = { taskId: c.task.id, f: c.f, right, hunks, seen: new Set(viewed.seenBlocks(data, c.f).filter((k) => keys.has(k))), lines: new Map(), timer: null };
+  let hunks = [];
+  try { hunks = c.f.binary ? [] : await api.service.changeLines(c.task.id, c.f.path, c.f.from); } catch (_) { /* none */ }
+  const all = hunks.map(hunkKey);
+  let seen = new Set(viewed.seenBlocks(viewed.read(api.service, c.task.id), c.f, all));
+  // a file marked 확인함 (by hand, in the list): its blocks are read
+  if (st === 'ok' && seen.size < all.length) {
+    seen = new Set(all);
+    try { viewed.seeBlocks(api.service, c.task.id, c.f, all, all); } catch (_) { /* read-only home */ }
   }
+  const same = blocks && blocks.right === right && blocks.taskId === c.task.id;
+  if (blocks) clearTimeout(blocks.timer);
+  const lines = same ? new Map([...blocks.lines].filter(([k]) => all.includes(k) && !seen.has(k))) : new Map();
+  blocks = { taskId: c.task.id, f: c.f, right, hunks, seen, lines, timer: null };
   drawBlocks();
   drawComments(c);
-  clearTimeout(blocks.timer);
   blocks.timer = setTimeout(noteVisible, DWELL_MS);
 }
 
@@ -136,11 +181,11 @@ function drawComments(c) {
   const list = ((latest && latest.comments) || []).filter((x) => x.file === c.f.path || x.file === c.f.from);
   const max = ed.document.lineCount;
   ed.setDecorations(commentDeco, list.map((x) => {
-    const line = Math.max(0, Math.min(max, Number(x.line) || 1) - 1);
+    const end = ed.document.lineAt(Math.max(0, Math.min(max, Number(x.line) || 1) - 1)).range.end; // after the code of the line
     const one = String(x.body || '').split('\n')[0];
     const md = new vscode.MarkdownString(`**리뷰 코멘트 · ${SEV[x.severity] || x.severity || ''}**${old}\n\n`);
     md.appendText(String(x.body || ''));
-    return { range: new vscode.Range(line, 0, line, 0), hoverMessage: md, renderOptions: { after: { contentText: `💬 ${SEV[x.severity] || ''} ${one.length > 70 ? one.slice(0, 70) + '…' : one}${old}` } } };
+    return { range: new vscode.Range(end, end), hoverMessage: md, renderOptions: { after: { contentText: `💬 ${SEV[x.severity] || ''} ${one.length > 70 ? one.slice(0, 70) + '…' : one}${old}` } } };
   }));
 }
 
@@ -153,7 +198,7 @@ function showBar() {
   const st = sum.by[c.f.path].state;
   const b = blocks && blocks.right === c.nav.right && blocks.hunks.length > 1 ? ` · 블록 ${blocks.seen.size}/${blocks.hunks.length}` : '';
   bar.text = `$(checklist) ${n.ok === n.total ? '모두 확인함' : `확인 ${n.ok}/${n.total}`}${st === 'hold' ? ' · 보류' : st === 'changed' ? ' · 확인 후 바뀜' : ''}${b}`;
-  bar.tooltip = `#${c.task.no} 남은 파일${n.hold ? ` · 보류 ${n.hold}` : ''}\nAlt+Enter 확인하고 다음 파일 · Alt+Shift+Enter 보류${b ? '\n블록: 화면에 다 보인 변경 블록. 안 본 블록은 스크롤바에 표시' : ''}`;
+  bar.tooltip = `#${c.task.no} 남은 파일${n.hold ? ` · 보류 ${n.hold}` : ''}\nAlt+Enter 확인하고 다음 파일 · Alt+Shift+Enter 보류${b ? '\n블록: 읽은 변경 블록은 줄 번호 옆에 ✓. 다 읽으면 파일이 확인함이 됨' : ''}`;
   bar.show();
 }
 
@@ -181,7 +226,7 @@ async function onDiff() {
   showBar();
   counts(c.task.id, sum.n);
   try { if (viewed.setLast(api.service, c.task.id, c.f.path)) refreshReview(c.task.id); } catch (_) { /* read-only home */ }
-  await trackBlocks(c);
+  await trackBlocks(c, st);
   if (my === seq) showBar();
 }
 
@@ -345,14 +390,26 @@ function register(ctx, reg, lend) {
   bar = vscode.window.createStatusBarItem('svnwt.viewed', vscode.StatusBarAlignment.Right, 90);
   bar.name = 'SVN Worktree: 확인 진행';
   bar.command = 'svnwt.viewedRemaining';
-  ctx.subscriptions.push(bar, unseenDeco, commentDeco);
+  const icon = (name) => vscode.Uri.joinPath(ctx.extensionUri, 'media', name);
+  const ruler = (color) => vscode.window.createTextEditorDecorationType({ overviewRulerColor: color, overviewRulerLane: vscode.OverviewRulerLane.Full });
+  deco = {
+    read: vscode.window.createTextEditorDecorationType({ gutterIconPath: icon('block-read.svg'), gutterIconSize: 'contain' }),
+    unread: vscode.window.createTextEditorDecorationType({ gutterIconPath: icon('block-unread.svg'), gutterIconSize: 'contain' }),
+    // a band beside the other lines of the block, and the same colours in the scroll bar (an extension cannot draw
+    // into the minimap itself)
+    readBar: vscode.window.createTextEditorDecorationType({ gutterIconPath: icon('block-read-bar.svg'), gutterIconSize: '100% 100%' }),
+    unreadBar: vscode.window.createTextEditorDecorationType({ gutterIconPath: icon('block-unread-bar.svg'), gutterIconSize: '100% 100%' }),
+    readRuler: ruler('#3fb950'),
+    unreadRuler: ruler('#d29922'),
+  };
+  ctx.subscriptions.push(bar, ...Object.values(deco), commentDeco);
   ctx.subscriptions.push(vscode.window.onDidChangeTextEditorVisibleRanges(onScroll));
   // the read-only right side follows the file on disk (an agent at work): its blocks are read again
   let docTimer = null;
   ctx.subscriptions.push(vscode.workspace.onDidChangeTextDocument((e) => {
     if (!blocks || e.document.uri.toString() !== blocks.right) return;
     clearTimeout(docTimer);
-    docTimer = setTimeout(() => { if (blocks) blocks.f = Object.assign({}, blocks.f, { blobs: '~' }); onDiff(); }, 1000);
+    docTimer = setTimeout(() => onDiff(), 1000);
   }));
   // the diff came back into view (another tab was in front): draw its blocks again
   ctx.subscriptions.push(vscode.window.onDidChangeVisibleTextEditors(() => { if (blocks && rightEditor()) { drawBlocks(); if (shown) drawComments(shown.c); } }));
