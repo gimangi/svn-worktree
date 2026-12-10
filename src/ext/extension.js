@@ -2709,6 +2709,7 @@ async function activate(ctx) {
   ctx.subscriptions.push(taskView.onDidChangeSelection((e) => { if (e.selection.length) treeTaskId = taskIdOf(e.selection[0]); }));
   gitFs = new GitFs(service);
   ctx.subscriptions.push(gitFs, vscode.workspace.registerFileSystemProvider(SCHEME, gitFs, { isReadonly: true, isCaseSensitive: true }));
+  try { require('./codeNav').createCodeNav({ vscode, service, isInside, log }).start(ctx); } catch (e) { log(`코드 탐색: ${e.message}`); } // F12, Shift+F12, colours in diffs
   visualStudio = createVisualStudio({ vscode, service, log, pickTask, entry: () => setup.visualStudioEntry(ctx) });
   registerCommands(ctx);
   registerMcp(ctx);
