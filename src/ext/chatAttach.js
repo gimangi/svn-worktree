@@ -20,21 +20,18 @@
 
 const CHAT_CMD = 'workbench.action.chat.open';
 
-/**
- * Goes into every chat request about an existing task. A Copilot session does not load the user-level instruction
- * files (svnwt-rules.instructions.md), and an agent that is handed the worktree path edits right away, without
- * svnwt_status: it then works without the user's rules. Told in the request, it does fetch them.
- */
-const RULES_FIRST = '코드를 고치기 전에 svnwt_task_info 로 사용자가 정한 규칙(rules)과 프로젝트 지침(projectInstructions)을 받아서 모두 지킬 것.';
-
 /** svnwt.reviewAskTarget: 'background' is svnwt's own agent; 'chat' (and 'copilot', a value of older versions) the chat. */
 function asksBackground(vscode) {
   return vscode.workspace.getConfiguration('svnwt').get('reviewAskTarget') === 'background';
 }
 
-/** A request about `task` for a chat that may not know the task: which task, where its worktree is, the rules first. */
+/**
+ * A request about `task` for a chat that may not know the task: which task and where its worktree is. The rules are
+ * not repeated in the input: the Copilot home file (src/core/copilotHome.js), the pre-commit hook
+ * (src/core/commitHook.js) and the svnwt tool results bring them to an agent that works on the task.
+ */
 function taskRequestText(task, prompt) {
-  return `SVN Worktree 작업 #${task.no} "${task.title}" (worktree: ${task.workPath}) 에 대한 요청입니다. svnwt 규칙대로 이 worktree 에서만 작업하세요. ${RULES_FIRST}\n\n${prompt}`;
+  return `svnwt 작업 #${task.no} "${task.title}" (worktree: ${task.workPath})\n\n${prompt}`;
 }
 
 /**
@@ -101,4 +98,4 @@ async function sendTaskRequest(vscode, task, prompt, { files, log, attach } = {}
   else await attachToChat(vscode, text, { files, log });
 }
 
-module.exports = { CHAT_CMD, RULES_FIRST, asksBackground, taskRequestText, chatFile, attachToChat, askRequestText, sendTaskRequest };
+module.exports = { CHAT_CMD,asksBackground, taskRequestText, chatFile, attachToChat, askRequestText, sendTaskRequest };

@@ -24,7 +24,7 @@ const { shortStep, shortCommand } = require('./steps');
 const agentsWindow = require('./agentsWindow');
 const chatAttach = require('./chatAttach');
 const windowRelay = require('./windowRelay');
-const { RULES_FIRST, taskRequestText } = chatAttach;
+const { taskRequestText } = chatAttach;
 const { archiveCandidates } = require('./taskRow');
 const proposedApi = require('./proposedApi');
 const { createSelfUpdate } = require('./selfUpdate');
@@ -247,7 +247,7 @@ function offerCreated(t, { added, title, description }) {
     if (a === '새 창에서 열기') vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(t.workPath), { forceNewWindow: true });
     if (a === '채팅에 첨부') {
       // the chat needs the folder; in a single-folder window that restarts the host, and the text follows then
-      const q = `svnwt 작업 ${t.id} (worktree: ${t.workPath}) 를 진행해줘. ${RULES_FIRST} 목표: ${title || t.title}${description ? ' — ' + description : ''}`;
+      const q = `svnwt 작업 ${t.id} (worktree: ${t.workPath}) 를 진행해줘. 목표: ${title || t.title}${description ? ' — ' + description : ''}`;
       if (!added && !agents && !(await addToWorkspaceThen(t, { kind: 'copilot', query: q }))) return;
       await attachToChat(q);
     }
@@ -969,9 +969,11 @@ async function askAboutSelection() {
   if (!asked) return;
   const { text } = asked;
   if (asked.chat) {
-    // the chat gets where it is (and the lines themselves as an attachment); what to do with it is typed there.
-    // The SVN side is no file on disk: its lines go in as text.
-    await sendTaskRequest(task, svnSide ? s.snippet : `${s.lines}: `, { files: svnSide ? [] : [s.attachment] });
+    // the chat gets where it is (and the lines themselves as an attachment, whose path is the worktree's); what to
+    // do with it is typed there. Alt+Q is pressed while reviewing a task, mostly next to the session that works on
+    // it: the task number is enough, no task header (taskRequestText). The SVN side is no file on disk: its lines go
+    // in as text.
+    await attachToChat(`작업 #${task.no} ${svnSide ? s.snippet : `${s.lines}: `}`, { files: svnSide ? [] : [s.attachment] });
     return;
   }
   const hunks = svnSide ? '' : await hunksAround(task.id, rel, from, to);
@@ -1305,7 +1307,7 @@ function registerCommands(ctx) {
       const a = await vscode.window.showWarningMessage(`#${t.no} rebase 충돌 ${r.conflicts.length}개: ${r.conflicts.slice(0, 5).join(', ')}`, '에이전트에게 맡기기', '채팅에 첨부', 'rebase 취소');
       if (a === '에이전트에게 맡기기') return resolveRebaseWithAgent(t, r.conflicts);
       if (a === 'rebase 취소') { await service.syncTask(t.id, { abort: true }); refreshAll(); }
-      if (a === '채팅에 첨부') await attachToChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. ${RULES_FIRST} 충돌 파일: ${r.conflicts.join(', ')}`);
+      if (a === '채팅에 첨부') await attachToChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. 충돌 파일: ${r.conflicts.join(', ')}`);
     }
   });
 
@@ -1394,7 +1396,7 @@ function registerCommands(ctx) {
       if (a === '에이전트에게 맡기기') return resolveRebaseWithAgent(t, r.conflicts);
       if (a === 'rebase 취소') { await service.syncTask(t.id, { abort: true }); refreshAll(); }
       if (a === 'worktree 열기') vscode.commands.executeCommand('svnwt.openWorktree', t.id);
-      if (a === '채팅에 첨부') await attachToChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. ${RULES_FIRST} 충돌 파일: ${r.conflicts.join(', ')}`);
+      if (a === '채팅에 첨부') await attachToChat(`svnwt 작업 ${t.id} 의 rebase 충돌을 worktree(${t.workPath})에서 해결하고 svnwt_task_sync(cont=true)로 계속해줘. 충돌 파일: ${r.conflicts.join(', ')}`);
       return undefined;
     }
     return vscode.commands.executeCommand('svnwt.land', t.id, { afterRebase: true });

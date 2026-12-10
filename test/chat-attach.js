@@ -5,7 +5,7 @@
  *   Code.exe(node) test/chat-attach.js
  */
 const assert = require('assert');
-const { CHAT_CMD, RULES_FIRST, asksBackground, taskRequestText, attachToChat, askRequestText, sendTaskRequest } = require('../src/ext/chatAttach');
+const { CHAT_CMD, asksBackground, taskRequestText, attachToChat, askRequestText, sendTaskRequest } = require('../src/ext/chatAttach');
 
 let n = 0;
 const ok = (m) => console.log(`  ok ${++n} - ${m}`);
@@ -29,8 +29,9 @@ const task = { id: 'app/3-fix', no: 3, title: '로그인 재시도', workPath: '
   ok('svnwt.reviewAskTarget: background 만 백그라운드 에이전트, 값이 없거나 chat·copilot(이전 값) 이면 채팅');
 
   const text = taskRequestText(task, '여기 null 체크 추가');
-  assert(text.includes('#3 "로그인 재시도"') && text.includes('C:\\wt\\3-fix') && text.includes(RULES_FIRST) && text.endsWith('\n\n여기 null 체크 추가'), text);
-  ok('작업 요청 문구: 작업 번호·제목, worktree 경로, 규칙부터 받으라는 말, 그 뒤에 요청');
+  assert.strictEqual(text, 'svnwt 작업 #3 "로그인 재시도" (worktree: C:\\wt\\3-fix)\n\n여기 null 체크 추가');
+  assert(!/규칙|rules/.test(text), text);
+  ok('작업 요청 문구: 작업 번호·제목, worktree 경로, 그 뒤에 요청. 규칙 안내는 넣지 않음 (Copilot 홈 파일·pre-commit hook·도구 결과로 감)');
 
   let vs = fakeVscode();
   assert.strictEqual(await attachToChat(vs, '리뷰해줘'), true);
