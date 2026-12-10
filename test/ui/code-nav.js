@@ -54,10 +54,6 @@ exports.activate = (ctx) => {
   ctx.subscriptions.push(
     vscode.languages.registerDefinitionProvider(sel, { provideDefinition: (doc, pos) => { const w = knows(doc) && word(doc, pos); return w ? defs(w).map((x) => x.loc) : []; } }),
     vscode.languages.registerReferenceProvider(sel, { provideReferences: (doc, pos) => { const w = knows(doc) && word(doc, pos); return w ? find(w, '\\\\b' + w + '\\\\b').map((x) => x.loc) : []; } }),
-    vscode.languages.registerWorkspaceSymbolProvider({ provideWorkspaceSymbols: (query) => (/^[A-Za-z_]\\w*$/.test(query) ? walk(root()).flatMap((f) => fs.readFileSync(f, 'utf8').split(/\\r?\\n/).map((text, line) => {
-      const m = /\\b(?:int|void) (\\w+)\\(([^)]*)\\)/.exec(text);
-      return m && m[1].includes(query) ? new vscode.SymbolInformation(m[1] + '(' + m[2] + ')', vscode.SymbolKind.Function, '', new vscode.Location(vscode.Uri.file(f), new vscode.Range(line, m.index, line, m.index + m[0].length))) : null;
-    }).filter(Boolean)) : []) }),
     vscode.languages.registerHoverProvider(sel, { provideHover: (doc, pos) => { const w = knows(doc) && word(doc, pos); const d = w ? defs(w) : []; return d.length ? new vscode.Hover('fake-server: ' + d[0].text.trim()) : null; } }),
     vscode.languages.registerDocumentSemanticTokensProvider(sel, { provideDocumentSemanticTokens: (doc) => {
       if (!knows(doc)) return null;
@@ -127,8 +123,6 @@ async function main() {
   const mainLines = fs.readFileSync(inWork('app/src/main.cpp'), 'utf8').split(/\r?\n/);
   const callLine = mainLines.findIndex((l) => /^\s*report\(4, 5\);/.test(l)) + 1; // 1-based, in the worktree
   const callCol = mainLines[callLine - 1].indexOf('report') + 3;
-  const mulLine = mainLines.findIndex((l) => /int x = mul\(2, 3\);/.test(l)) + 1; // the line the task changed: the working copy has add( there
-  const mulCol = mainLines[mulLine - 1].indexOf('mul') + 2;
 
   const proc = await launch(wc);
   const cdp = await Cdp.connect(PORT, (t) => /workbench/.test(t.url));
@@ -229,20 +223,6 @@ async function main() {
     tab = await activeTab();
     at = await cursor();
     check('F12 again from that file: mathutil.cpp', /^mathutil\.cpp/.test(tab) && at[0] === 3, `${tab} · Ln ${at[0]}`);
-
-    // ---------------------------------------------------------------- 2b. F12 on a name the task put in: by the name
-    await openDiff('main.cpp');
-    await clickSide('modified');
-    await goto(mulLine, mulCol);
-    await press('F12', 123);
-    // mul is declared in mathutil.h and defined in mathutil.cpp: two symbols of that name, shown as a list
-    await d.waitFor(`!!document.querySelector('.reference-zone-widget .ref-tree .monaco-list-row') || [...document.querySelectorAll('.tabs-container .tab.active')].some((t) => /^mathutil\\./.test(t.getAttribute('aria-label') || ''))`, 10000, 'mul after F12').catch(() => {});
-    await sleep(1000);
-    await shot('2b-f12-added');
-    const named = await d.eval(`[...document.querySelectorAll('.reference-zone-widget .ref-tree .monaco-list-row')].map((r) => (r.getAttribute('aria-label') || r.textContent || '').replace(/\\s+/g, ' ').trim())`);
-    tab = await activeTab();
-    check('F12 on a line the task changed, a name the working copy file does not have there: the project\'s symbols of that name', (named.some((r) => /mathutil\.cpp/.test(r)) && named.some((r) => /mathutil\.h/.test(r))) || /^mathutil\./.test(tab), `${tab} · ${named.join(' / ').slice(0, 200)}`);
-    await d.key('Escape');
 
     // ---------------------------------------------------------------- 3. Shift+F12
     await openDiff('main.cpp');

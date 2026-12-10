@@ -76,22 +76,6 @@ const ok = (m) => console.log(`  ok ${++n} - ${m}`);
   assert.strictEqual(lineMap.wordAt('  foo.Bar(x)', 1), null);
   ok('lineMap: 바뀐 줄에서는 같은 이름을 맞은편 바뀐 줄들에서 찾음, 없으면 null');
 
-  const use = (text, name) => lineMap.usageOf(text, text.indexOf(name), name.length);
-  assert.deepStrictEqual(use('  var r = svc.Compute(x);', 'Compute'), { before: 'svc.', next: '(' });
-  assert.deepStrictEqual(use('  this . svc ?. Compute (x);', 'Compute'), { before: 'this.svc?.', next: '(' });
-  assert.deepStrictEqual(use('  auto v = Util::Parse(s);', 'Parse'), { before: 'Util::', next: '(' });
-  assert.deepStrictEqual(use('  var o = new Order(1);', 'Order'), { before: 'new ', next: '(' });
-  assert.deepStrictEqual(use('  renew Order;', 'Order'), { before: '', next: ';' });
-  assert.deepStrictEqual(use('  GetSvc().Compute(x);', 'Compute'), { before: '?', next: '(' });
-  assert.deepStrictEqual(use('  GetSvc().inner.Compute(x);', 'Compute'), { before: '?', next: '(' });
-  assert.deepStrictEqual(use('  list[0].Name', 'Name'), { before: '?', next: '' });
-  assert.deepStrictEqual(use('  Compute(x);', 'Compute'), { before: '', next: '(' });
-  assert.strictEqual(lineMap.inComment('  x = 1; // call Compute here', 20), true);
-  assert.strictEqual(lineMap.inComment('   * Compute the total', 5), true);
-  assert.strictEqual(lineMap.inComment('  Open("http://host/Compute");', 22), false);
-  assert.strictEqual(lineMap.inComment('  x = Compute(1); // done', 6), false);
-  ok('lineMap: 이름이 줄에서 어떻게 쓰였는지 (앞의 수신자, new, 뒤 글자), 주석 안인지');
-
   // tokens of b: line 1 (one), line 3 (THREE, not in a), line 4 (four) twice, line 6 (six, not in a)
   const data = [1, 0, 3, 5, 0, 2, 0, 5, 6, 1, 1, 0, 2, 7, 0, 0, 3, 2, 8, 2, 2, 0, 3, 9, 0];
   assert.deepStrictEqual([...lineMap.mapTokens(data, m, 'b')], [0, 0, 3, 5, 0, 3, 0, 2, 7, 0, 0, 3, 2, 8, 2]);
@@ -122,7 +106,6 @@ class EventEmitter { constructor() { this.l = []; this.fired = 0; this.event = (
 const registered = { definition: [], references: [], hover: [], tokens: [], highlights: [] };
 const calls = []; // [command, file, line, character]
 let server = null; // (command, fsPath, position) => result
-let symbols = null; // (query) => workspace symbols
 let legendOf = null; // (fsPath) => legend
 let tokensOfFile = null;
 let workspaceDirs = [];
@@ -140,7 +123,6 @@ const vscode = {
   window: { tabGroups: { all: [] } },
   workspace: {
     textDocuments: [],
-    get workspaceFolders() { return workspaceDirs.map((d) => ({ uri: Uri.file(d) })); },
     onDidCloseTextDocument: () => ({ dispose: () => {} }),
     onDidOpenTextDocument: () => ({ dispose: () => {} }),
     getConfiguration: () => ({ get: (k) => settings[k] }),
@@ -163,7 +145,6 @@ const vscode = {
   },
   commands: {
     executeCommand: async (command, uri, pos) => {
-      if (command === 'vscode.executeWorkspaceSymbolProvider') { calls.push([command, uri]); return symbols ? symbols(uri) : []; }
       calls.push([command, uri.fsPath, pos ? pos.line : null, pos ? pos.character : null]);
       if (command === 'vscode.provideDocumentSemanticTokensLegend') return legendOf ? legendOf(uri.fsPath) : undefined;
       if (command === 'vscode.provideDocumentSemanticTokens') return tokensOfFile ? tokensOfFile(uri.fsPath) : undefined;
@@ -194,8 +175,7 @@ const { isInside } = require('../src/core/service');
   const utilWt = put(wt, 'src/util.cpp', utilWork);
   const mainWt = put(wt, 'src/main.cpp', mainWork);
   const sameWt = put(wt, 'src/same.cpp', ['int same() { return add(1, 1); }']);
-  const addedWork = ['int added() { return sub(3, 1) + add(1, 2); }'];
-  const addedWt = put(wt, 'src/added.cpp', addedWork);
+  put(wt, 'src/added.cpp', ['int added() { return sub(3, 1); }']);
 
   const scope = { id: 'demo', svnPath: wc };
   const task = { id: '3-calc', no: 3, scopeId: 'demo', status: 'active', workPath: wt };
@@ -207,8 +187,7 @@ const { isInside } = require('../src/core/service');
   workspaceDirs = [path.join(root, 'wc')];
 
   // the language server: definitions and references by name, over the files it was told about
-  let serverWc = wc; // the path the server has its project under
-  const known = () => ['src/util.cpp', 'src/main.cpp', 'src/same.cpp'].map((r) => path.join(serverWc, ...r.split('/')));
+  const known = () => ['src/util.cpp', 'src/main.cpp', 'src/same.cpp'].map((r) => path.join(wc, ...r.split('/')));
   const linesOf = (f) => lineMap.splitLines(fs.readFileSync(f, 'utf8'));
   const inServer = (f) => known().some((k) => k.toLowerCase() === f.toLowerCase());
   server = (command, f, pos) => {
@@ -225,17 +204,6 @@ const { isInside } = require('../src/core/service');
     if (command === 'vscode.executeHoverProvider') return find(`int ${w.text}\\(int`).length ? [new Hover([`int ${w.text}(int, int)`], new Range(pos.line, w.start, pos.line, w.start + w.text.length))] : [];
     if (command === 'vscode.executeDocumentHighlights') return find(`\\b${w.text}\\b`).filter((l) => l.uri.fsPath.toLowerCase() === f.toLowerCase()).map((l) => new DocumentHighlight(l.range, 0));
     return [];
-  };
-
-  // its symbol search: by a part of the name, the name with its parameters (as OmniSharp gives it)
-  symbols = (query) => {
-    const out = [];
-    for (const k of known()) linesOf(k).forEach((text, line) => {
-      const m = /int (\w+)\(int a, int b\)/.exec(text);
-      if (m && m[1].includes(query)) out.push({ name: `${m[1]}(int a, int b)`, kind: 11, location: new Location(Uri.file(k), new Range(line, 4, line, 4 + m[1].length)) });
-    });
-    if (out.length) out.push({ name: `${query}Other(int a)`, kind: 11, location: new Location(Uri.file(known()[0]), new Range(0, 0, 0, 1)) }); // another name that has it
-    return out;
   };
 
   const nav = createCodeNav({ vscode, service, isInside });
@@ -258,61 +226,12 @@ const { isInside } = require('../src/core/service');
   assert.deepStrictEqual([res[0].range.start.line, res[0].range.start.character, res[0].range.end.character], [3, 4, 7]); // line 1 of the working copy file
   ok('F12 (보기 전용 diff 오른쪽): 작업 복사본의 같은 줄에 묻고, 결과는 worktree 파일의 보기 전용 문서와 그 줄로 바뀜');
 
-  // ---- a line the task added: no place in the working copy file. The worktree file is asked, then the name is looked up
+  // ---- from a line the task changed: the same name in the lines facing it... here the line is new: the worktree is asked next
   calls.length = 0;
   res = await nav.definition(mainView, new Position(5, col(mainWork, 5, 'mul')));
-  assert.deepStrictEqual(calls.map((c) => (c[0] === 'vscode.executeWorkspaceSymbolProvider' ? `symbols ${c[1]}` : path.basename(path.dirname(path.dirname(c[1]))))), ['3-calc', 'symbols mul']);
-  assert.strictEqual(res.length, 1); // mul only, not mulOther
-  assert.deepStrictEqual([res[0].uri.scheme, GitFs.parse(res[0].uri).rel, res[0].range.start.line, res[0].range.start.character], [SCHEME, 'src/util.cpp', 4, 4]);
-  ok('작업에서 새로 넣은 줄 (F12): 작업 복사본에 자리가 없으면 프로젝트에서 그 이름의 심벌을 찾아 worktree 쪽 문서로');
-
-  res = await nav.references(mainView, new Position(5, col(mainWork, 5, 'mul')));
-  assert.deepStrictEqual(res.map((l) => `${GitFs.parse(l.uri).rel}:${l.range.start.line}:${l.uri === mainView.uri ? 'doc' : l.uri.scheme}`).sort(), ['src/main.cpp:5:doc', 'src/util.cpp:4:svnwt-git']);
-  let hv = await nav.hover(mainView, new Position(5, col(mainWork, 5, 'mul')));
-  assert.deepStrictEqual([hv.contents, hv.range], [['int mul(int, int)'], undefined]);
-  ok('새로 넣은 줄 (Shift+F12, hover): 찾은 심벌 자리에서 묻고, 문서에서 새로 넣은 줄의 같은 이름도 참조에 넣음');
-
-  // a name the task itself adds is in no project yet
-  calls.length = 0;
-  assert.strictEqual(await nav.definition(mainView, new Position(5, col(mainWork, 5, 'sub'))), null);
-  assert.strictEqual(await nav.references(mainView, new Position(5, col(mainWork, 5, 'sub'))), null);
-  assert.strictEqual(calls.filter((c) => c[0] === 'vscode.executeWorkspaceSymbolProvider').length, 1, 'the symbols of a name are asked once in a while');
-  ok('작업에서 새로 만든 이름: 프로젝트에 없어 결과 없음');
-
-  // the same name used the same way elsewhere in the working copy file: asked there, no symbol search
-  // (this text is not what the worktree file has on disk, so that file has no place for its new lines either)
-  const more = mainWork.slice(0, 6).concat(['  int z = add(y, 1); // add again', '  util.add(1, 2);'], mainWork.slice(6));
-  const moreDoc = makeDoc(GitFs.uriWork('demo', '3-calc', 'src/main.cpp', mainWt), more.join('\r\n'), 3);
-  calls.length = 0;
-  res = await nav.definition(moreDoc, new Position(6, col(more, 6, 'add')));
-  assert.deepStrictEqual(calls.map((c) => [c[0], path.basename(path.dirname(path.dirname(c[1]))), c[2], c[3]]), [['vscode.executeDefinitionProvider', 'trunk', 3, mainSvn[3].indexOf('add')]]);
-  assert.deepStrictEqual([GitFs.parse(res[0].uri).rel, res[0].range.start.line], ['src/util.cpp', 3]);
-  // another receiver ("util.add"): not the same use, the symbols of the name
-  calls.length = 0;
-  res = await nav.definition(moreDoc, new Position(7, more[7].indexOf('add') + 1));
-  assert.deepStrictEqual(calls.map((c) => c[0]), ['vscode.executeWorkspaceSymbolProvider']);
-  assert.deepStrictEqual([GitFs.parse(res[0].uri).rel, res[0].range.start.line], ['src/util.cpp', 3]);
-  // a word of a comment: nothing looked up
-  calls.length = 0;
-  assert.strictEqual(await nav.definition(moreDoc, new Position(6, more[6].lastIndexOf('add') + 1)), null);
-  assert.deepStrictEqual(calls, []);
-  ok('새로 넣은 줄: 작업 복사본 파일에 같은 방식으로 쓴 같은 이름이 있으면 그 자리에서 묻고, 주석의 단어는 찾지 않음');
-
-  // a file the task added: not in the working copy at all
-  const addedView = viewDoc('src/added.cpp', addedWt);
-  res = await nav.definition(addedView, new Position(0, col(addedWork, 0, 'add(')));
-  assert.deepStrictEqual([res.length, GitFs.parse(res[0].uri).rel, res[0].range.start.line], [1, 'src/util.cpp', 3]);
-  res = await nav.references(addedView, new Position(0, col(addedWork, 0, 'add(')));
-  assert.deepStrictEqual(res.map((l) => `${GitFs.parse(l.uri).rel}:${l.range.start.line}`).sort(), ['src/added.cpp:0', 'src/main.cpp:4', 'src/same.cpp:0', 'src/util.cpp:3']);
-  ok('작업에서 새로 만든 파일: 그 안에서 쓴 프로젝트의 이름도 찾음');
-
-  // the window has the worktree, not the working copy: nothing by name (that server answers by itself)
-  workspaceDirs = [path.join(root, 'scopes')];
-  calls.length = 0;
-  assert.strictEqual(await nav.definition(mainView, new Position(5, col(mainWork, 5, 'mul'))), null);
-  assert.ok(!calls.some((c) => c[0] === 'vscode.executeWorkspaceSymbolProvider'));
-  workspaceDirs = [path.join(root, 'wc')];
-  ok('worktree 를 연 창에서는 이름으로 찾지 않음');
+  assert.deepStrictEqual(calls.map((c) => path.basename(path.dirname(path.dirname(c[1])))), ['3-calc']); // no place in the working copy file: only the worktree file is asked
+  assert.strictEqual(res, null);
+  ok('작업에서 새로 넣은 줄: 작업 복사본에 자리가 없어 worktree 파일에 묻고, 서버가 모르면 결과 없음');
 
   // a changed line that has a counterpart
   const changed = makeDoc(GitFs.uriWork('demo', '3-calc', 'src/main.cpp', mainWt), ['#include "util.h"', '', 'int main() {', '  int total = add(20, 30);', '  return total;', '}'].join('\r\n'), 2); // the same document after a change: its next version
@@ -399,31 +318,8 @@ const { isInside } = require('../src/core/service');
   assert.deepStrictEqual([...tok.data], [3, 4, 4, 0, 1, 1, 6, 1, 1, 1, 0, 4, 3, 0, 0]);
   await nav.prime(mainView);
   assert.strictEqual(registered.tokens.length, 1, 'one registration per legend');
-  assert.strictEqual(await registered.tokens[0].p.provideDocumentSemanticTokens(addedView), null);
+  assert.strictEqual(await registered.tokens[0].p.provideDocumentSemanticTokens(viewDoc('src/added.cpp', path.join(wt, 'src', 'added.cpp'))), null);
   ok('타입 색: 작업 복사본 파일의 semantic token 을 문서의 줄로 옮겨 줌, 범례마다 provider 하나');
-
-  // ---- the window has the working copy open under another path than the real one (subst drive, junction): the
-  // server knows its files by that path only, the scope has the real one
-  const link = path.join(root, 'link');
-  const made = require('child_process').spawnSync('cmd.exe', ['/c', 'mklink', '/J', link, path.join(root, 'wc')], { encoding: 'utf8' });
-  assert.strictEqual(made.status, 0, made.stderr);
-  workspaceDirs = [link];
-  serverWc = path.join(link, 'trunk');
-  const lines = [];
-  const nav2 = createCodeNav({ vscode, service, isInside, log: (m) => lines.push(m) });
-  calls.length = 0;
-  res = await nav2.definition(mainView, new Position(4, col(mainWork, 4, 'add')));
-  assert.strictEqual(calls[0][1].toLowerCase(), path.join(link, 'trunk', 'src', 'main.cpp').toLowerCase());
-  assert.deepStrictEqual([res.length, res[0].uri.scheme, GitFs.parse(res[0].uri).rel, res[0].range.start.line], [1, SCHEME, 'src/util.cpp', 3]);
-  res = await nav2.references(mainView, new Position(4, col(mainWork, 4, 'add')));
-  assert.deepStrictEqual(res.map((l) => `${GitFs.parse(l.uri).rel}:${l.range.start.line}:${l.uri === mainView.uri ? 'doc' : l.uri.scheme}`).sort(), ['src/main.cpp:4:doc', 'src/same.cpp:0:svnwt-git', 'src/util.cpp:3:svnwt-git']);
-  assert.ok(lines.some((m) => /^코드 탐색 F12 src\/main\.cpp:5:\d+ — working copy .*link.*main\.cpp: 4:\d+ 답 1 → 1곳$/.test(m)), lines.join('\n'));
-  assert.ok(lines.some((m) => /^코드 탐색 Shift\+F12 .* → 3곳$/.test(m)), lines.join('\n'));
-  nav2.dispose();
-  fs.rmdirSync(link);
-  workspaceDirs = [path.join(root, 'wc')];
-  serverWc = wc;
-  ok('working copy 를 실제 경로와 다른 경로로 연 창 (subst·연결 폴더): 창이 연 경로로 묻고 결과는 worktree 로. F12 결과를 로그에 남김');
 
   // ---- switched off
   settings.diffCodeNavigation = false;

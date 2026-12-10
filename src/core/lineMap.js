@@ -130,38 +130,6 @@ function wordAt(text, ch) {
   return null;
 }
 
-const NAME_CHARS = '\\p{L}\\p{N}_$@';
-/** A pattern for `name` as a whole identifier (global, unicode). */
-const wholeWord = (name) => new RegExp(`(?<![${NAME_CHARS}])${String(name).replace(/[$]/g, '\\$&')}(?![${NAME_CHARS}])`, 'gu');
-
-/**
- * How the name at column `start` is used on its line: { before, next }.
- * before: the receiver chain right in front of it, without spaces ("svc.", "this.svc.", "Util::"); "new " after that
- * keyword; "?" for a receiver that is not a chain of plain names (the result of a call or an index); "" for none.
- * next: the first character behind it that is not a space ("(" for a call).
- */
-function usageOf(text, start, length) {
-  const head = String(text).slice(0, start).replace(/\s+$/, '');
-  const next = (/\S/.exec(String(text).slice(start + length)) || [''])[0];
-  const ACCESS = /(\?\.|\.|->|::)$/;
-  let before = '';
-  const chain = new RegExp(`((?:[${NAME_CHARS}]+\\s*(?:\\?\\.|\\.|->|::)\\s*)+)$`, 'u').exec(head);
-  if (chain) {
-    const rest = head.slice(0, chain.index).replace(/\s+$/, '');
-    before = ACCESS.test(rest) || /[)\]]$/.test(rest) ? '?' : chain[1].replace(/\s+/g, '');
-  } else if (ACCESS.test(head)) before = '?';
-  else if (new RegExp(`(^|[^${NAME_CHARS}])new$`, 'u').test(head)) before = 'new ';
-  return { before, next };
-}
-
-/** Is column `ch` of a line inside a comment, as far as the line alone tells (a line comment, a line of a block comment)? */
-function inComment(text, ch) {
-  const t = String(text);
-  if (/^\s*(\*|\/\*)/.test(t)) return true;
-  const cut = t.indexOf('//');
-  return cut >= 0 && cut < ch && !/:$/.test(t.slice(0, cut)); // "http://…" in a string is not one
-}
-
 /**
  * A position of side `from` on the other side: { line, character, exact }.
  * A line of an equal run: the same column (exact). A changed line: the same identifier in the lines facing that
@@ -178,7 +146,8 @@ function mapPos(map, line, ch, from, fromLine, toLine) {
   const g = gapOf(map, line, from);
   if (g.toHi <= g.toLo) return null;
   const want = g.toLo + Math.min(line - g.fromLo, g.toHi - g.toLo - 1);
-  const re = wholeWord(w.text);
+  const esc = w.text.replace(/[$]/g, '\\$&');
+  const re = new RegExp(`(?<![\\p{L}\\p{N}_$@])${esc}(?![\\p{L}\\p{N}_$@])`, 'gu');
   let best = null;
   for (let l = g.toLo; l < g.toHi; l++) {
     const text = String(toLine(l));
@@ -233,4 +202,4 @@ function mapTokens(data, map, from = 'b') {
   return Uint32Array.from(out);
 }
 
-module.exports = { build, identity, splitLines, mapLine, mapPos, mapRange, mapTokens, wordAt, wholeWord, usageOf, inComment, gapOf, MAX_D };
+module.exports = { build, identity, splitLines, mapLine, mapPos, mapRange, mapTokens, wordAt, gapOf, MAX_D };
