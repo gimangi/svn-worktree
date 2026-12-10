@@ -1099,7 +1099,7 @@
         {
           "command": "svnwt.prevChange",
           "when": "svnwt.diffNav",
-          "group": "navigation@-5"
+          "group": "1_view@2"
         },
         {
           "command": "svnwt.nextChange",
@@ -1139,7 +1139,7 @@
         {
           "command": "svnwt.prevFile",
           "when": "svnwt.diffNav",
-          "group": "1_view@2"
+          "group": "1_view@3"
         },
         {
           "command": "svnwt.backToReview",
@@ -1149,17 +1149,17 @@
         {
           "command": "svnwt.diffEdit",
           "when": "svnwt.diffCanEdit",
-          "group": "navigation@1"
+          "group": "navigation@-6"
         },
         {
           "command": "svnwt.diffEdit",
           "when": "svnwt.changesCanEdit",
-          "group": "navigation@0"
+          "group": "navigation@-6"
         },
         {
           "command": "svnwt.diffView",
           "when": "svnwt.diffEditing",
-          "group": "navigation@1"
+          "group": "navigation@-6"
         },
         {
           "command": "svnwt.diffToWindow",

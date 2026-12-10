@@ -12,6 +12,10 @@ require('../hide-windows');
  * 3. The read-only diff follows the file on disk (what the agent writes), Alt+E edits at the same line, Alt+E again
  *    saves and is read-only again.
  * 4. "모든 변경 사항 보기" is read-only too; Alt+E opens the file the cursor is in as a single diff in the edit mode.
+ *
+ * A second extension (OTHER) puts two buttons of its own in the editor title bar, as Claude Code, Copilot or a language
+ * extension do in a real profile: VS Code moves what does not fit to "…" from the end of the order, and 편집 모드 /
+ * 보기 전용으로 must stay in the bar.
  */
 const fs = require('fs');
 const os = require('os');
@@ -23,6 +27,7 @@ const { Driver } = require('./run');
 const REPO = path.resolve(__dirname, '..', '..');
 const ROOT = path.join(fs.realpathSync.native(os.tmpdir()), 'svnwt-diffro');
 const EXT = path.join(ROOT, 'extension');
+const OTHER = path.join(ROOT, 'other-extension');
 const CODE_DIR = path.dirname(process.execPath);
 const CODE = fs.existsSync(path.join(path.dirname(CODE_DIR), 'Code.exe')) && /^[0-9a-f]{6,}$/i.test(path.basename(CODE_DIR)) ? path.join(path.dirname(CODE_DIR), 'Code.exe') : process.execPath;
 const PORT = 9341;
@@ -71,6 +76,14 @@ function setup() {
   fs.writeFileSync(KEYS, `// Place your key bindings in this file to override the defaults\n[\n  {\n    "key": "alt+left",\n    "command": "workbench.action.navigateBack"\n  },\n  // svnwt: diff 에서 변경·파일 이동 (다른 확장의 같은 단축키보다 먼저)\n${
     [entry('shift+alt+right', 'svnwt.nextFile'), entry('shift+alt+left', 'svnwt.prevFile'), entry('alt+right', 'svnwt.nextChange')].join(',\n')}\n]\n`);
   putExtension(true);
+  fs.mkdirSync(OTHER, { recursive: true });
+  fs.writeFileSync(path.join(OTHER, 'package.json'), JSON.stringify({
+    name: 'other-title-buttons', publisher: 'test', version: '0.0.1', engines: { vscode: '^1.90.0' },
+    contributes: {
+      commands: [{ command: 'other.one', title: 'Other button 1', icon: '$(rocket)' }, { command: 'other.two', title: 'Other button 2', icon: '$(beaker)' }],
+      menus: { 'editor/title': [{ command: 'other.one', group: 'navigation' }, { command: 'other.two', group: 'navigation' }] },
+    },
+  }, null, 2));
   const { Service } = require('../../src/core/service');
   const svc = new Service();
   for (const t of svc.listTasks()) { // not "just created by Copilot": no worktree folder added, no host restart
@@ -85,7 +98,7 @@ function launch(folder) {
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
   const args = [`--user-data-dir=${path.join(ROOT, 'ud')}`, `--extensions-dir=${path.join(ROOT, 'ext')}`, `--remote-debugging-port=${PORT}`,
-    `--extensionDevelopmentPath=${EXT}`, '--disable-workspace-trust', '--skip-welcome', '--skip-release-notes', '--new-window', folder];
+    `--extensionDevelopmentPath=${EXT}`, `--extensionDevelopmentPath=${OTHER}`, '--disable-workspace-trust', '--skip-welcome', '--skip-release-notes', '--new-window', folder];
   return require('./hidden-desktop').startHidden(CODE, args, env, 'svnwt-diffro-test');
 }
 
@@ -183,7 +196,10 @@ async function main() {
     await shot('3-disk-change');
     check('read-only diff shows what another program writes to the file', seen);
     const actions = () => d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].map((a) => (a.getAttribute('aria-label') || '').split(' (')[0])`);
-    console.log('title bar (read-only):', (await actions()).join(' | '));
+    const bar = await actions();
+    console.log('title bar (read-only):', bar.join(' | '));
+    check('read-only diff: 편집 모드 is in the title bar beside another extension\'s buttons (이전 변경 is in "…")',
+      bar.includes('편집 모드') && bar.some((x) => /^Other button/.test(x)) && !bar.includes('이전 변경'), bar.join(' | '));
     fs.writeFileSync(abs, orig);
     let gone = false;
     for (let i = 0; i < 40 && !gone; i++) { await sleep(250); gone = !/written_by_the_agent/.test(await rightText()); }
@@ -199,7 +215,9 @@ async function main() {
     const l1 = await cursorLine();
     await typeKeys('zq');
     for (let i = 0; i < 20 && !(await dirty()); i++) await sleep(150);
-    console.log('title bar (edit mode):', (await actions()).join(' | '));
+    const editBar = await actions();
+    console.log('title bar (edit mode):', editBar.join(' | '));
+    check('edit mode: 보기 전용으로 is in the title bar', editBar.includes('보기 전용으로') && !editBar.includes('편집 모드'), editBar.join(' | '));
     check('Alt+E: edit mode at the same line, typing edits the file', l0 === l1 && l0 > 1 && await dirty() && /zq/.test(await rightText()), `Ln ${l0} → ${l1} · ${await diffTab()}`);
     await d.key('e', { alt: true });
     await d.waitFor(`[...document.querySelectorAll('.tabs-container .tab.active')].some((t) => /↔/.test(t.getAttribute('aria-label') || '') && !/편집/.test(t.getAttribute('aria-label') || ''))`, 10000, 'read-only again');

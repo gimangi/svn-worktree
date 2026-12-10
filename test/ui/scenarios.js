@@ -169,7 +169,7 @@ async function scenarios(d, ctx) {
     }
     await d.click('.context-view .monaco-menu .action-label', text);
   };
-  await step({ scenario: S2, action: '리뷰 화면에서 변경 파일 클릭', expect: '리뷰 화면과 같은 탭 그룹에 전체 폭 diff (좌우 비교), 제목줄에 다음 파일 · 리뷰 화면 · 편집 모드 (이전 파일은 … 메뉴)' }, async () => {
+  await step({ scenario: S2, action: '리뷰 화면에서 변경 파일 클릭', expect: '리뷰 화면과 같은 탭 그룹에 전체 폭 diff (좌우 비교), 제목줄에 편집 모드 · 다음 파일 · 리뷰 화면 (이전 변경 · 이전 파일은 … 메뉴)' }, async () => {
     await d.webview(`(doc) => { doc.querySelector('tr.file').click(); return true; }`, 8000, P.sub);
     const g = await activeDiff(/main\.cpp .*1\/3/);
     assert(g.tabs.some((t) => /add sub function/.test(t)), 'diff not in the review group: ' + JSON.stringify(g.tabs));
@@ -186,14 +186,15 @@ async function scenarios(d, ctx) {
     for (let i = 0; i < 30 && !(await groupsNow()).some((x) => x.sbs); i++) await sleep(250);
     assert((await groupsNow()).some((x) => x.sbs), 'diff is not side by side');
     const btns = await titleButtons();
-    // at most 7 extension buttons fit: 이전 변경 파일 is in the "…" menu
+    // at most 7 extension buttons fit, other extensions' included: 이전 변경 and 이전 변경 파일 are in the "…" menu
+    assert(!btns.some((x) => /^이전 변경/.test(x)), JSON.stringify(btns));
     for (const re of [/^다음 변경 파일/, /^리뷰 화면으로/, /^편집 모드/]) assert(btns.some((x) => re.test(x)), JSON.stringify(btns));
     return { note: `탭 그룹: ${g.tabs.join(' | ')} · 버튼: ${btns.join(', ')}` };
   });
-  await step({ scenario: S2, action: 'diff 제목줄 버튼 툴팁', expect: '이전/다음 변경 · 다음 파일 · 리뷰 화면 버튼에 단축키가 함께 표시됨 (Alt+↑/↓, Alt+Shift+↓, Esc)' }, async () => {
+  await step({ scenario: S2, action: 'diff 제목줄 버튼 툴팁', expect: '다음 변경 · 다음 파일 · 편집 모드 버튼에 단축키가 함께 표시됨 (Alt+↓, Alt+Shift+↓, Alt+E)' }, async () => {
     const labels = await d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].map((a) => a.getAttribute('aria-label') || a.getAttribute('title') || '').filter(Boolean)`);
     const find = (re) => labels.find((x) => re.test(x)) || '';
-    const want = [[/^다음 변경 \(/, /\(Alt\+DownArrow\)$/], [/^이전 변경 \(/, /\(Alt\+UpArrow\)$/], [/^다음 변경 파일/, /\(Shift\+Alt\+DownArrow\)$/], [/^편집 모드/, /\(Alt\+E\)$/]];
+    const want = [[/^다음 변경 \(/, /\(Alt\+DownArrow\)$/], [/^다음 변경 파일/, /\(Shift\+Alt\+DownArrow\)$/], [/^편집 모드/, /\(Alt\+E\)$/]];
     for (const [name, key] of want) assert(key.test(find(name)), `no key in tooltip ${name}: ${JSON.stringify(labels)}`);
     return { note: labels.filter((x) => /변경|리뷰 화면/.test(x)).join(' · ') };
   });
