@@ -2,7 +2,7 @@
   "name": "svn-worktree",
   "displayName": "SVN Worktree (svnwt)",
   "description": "SVN working copy의 일을 작업별 git worktree에서 하고, 리뷰한 뒤 그 작업의 변경만 SVN에 커밋합니다. Copilot이 쓰는 MCP 도구를 함께 제공합니다.",
-  "version": "0.5.22",
+  "version": "0.5.23",
   "publisher": "gimangi",
   "license": "MIT",
   "engines": {
