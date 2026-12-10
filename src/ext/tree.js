@@ -188,10 +188,13 @@ class TaskTree {
           return { kind: 'task', task: t, item: it };
         });
       }
+      if ((el.kind === 'saved' || el.kind === 'savedSet') && this.saved) return this.saved.children(el) || [];
       if (el.kind === 'scope') {
         const tasks = this.service.listTasks({ scope: el.scope.id });
         const archived = this.service.listArchived({ scope: el.scope.id });
         const tail = [];
+        const saved = this.saved && this.saved.scopeNode(el.scope); // 보관본 (src/ext/saved.js), when there is one
+        if (saved) tail.push(saved);
         if (archived.length) {
           const it = new vscode.TreeItem('보관된 작업', vscode.TreeItemCollapsibleState.Collapsed);
           it.description = `${archived.length}개`;

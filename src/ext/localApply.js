@@ -222,8 +222,8 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
       const parts = [];
       if (edited.length) parts.push(`반영 중에 고친 작업 파일 ${edited.length}개(${edited.map((e) => e.path).join(', ')})는 보관본에 복사하고 되돌렸습니다`);
       if (kept.length) parts.push(`빼 둔 변경 ${kept.length}개(${kept.map((k) => k.path).join(', ')})는 되돌리지 못해 보관본에 있습니다`);
-      vscode.window.showWarningMessage(`#${task.no}: ${parts.join('. ')}.`, '보관본 열기')
-        .then((a) => { if (a && res.stash) vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(res.stash)); });
+      vscode.window.showWarningMessage(`#${task.no}: ${parts.join('. ')}.`, '보관본 보기')
+        .then((a) => { if (a && res.stash) vscode.commands.executeCommand('svnwt.saved.show', task.scopeId, `stash/${path.basename(res.stash)}`); });
     } else if (!quiet) {
       vscode.window.setStatusBarMessage(`#${task.no} 로컬 반영을 되돌렸습니다${res.restored ? ` (빼 둔 변경 ${res.restored}개 복구)` : ''}`, 6000);
     }

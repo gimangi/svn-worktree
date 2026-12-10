@@ -1688,6 +1688,174 @@ class Service {
     }, { op: `${scope.id}: SVN 남은 변경 버리기` });
   }
 
+  // ------------------------------------------------------------ 보관본: local content svnwt took off the working copy
+  /** Set folders of the scope (cheap: three readdir, no file read), the one a 로컬 반영 / 커밋 준비 uses now left out. */
+  _savedDirs(scope) {
+    const m = this._commitMarker(scope);
+    const busy = m && m.stash ? key(m.stash) : null;
+    const out = [];
+    for (const sub of ['stash', 'backups', 'discarded']) {
+      let names = [];
+      try { names = fs.readdirSync(path.join(scope.home, sub), { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch (_) { /* none */ }
+      for (const name of names) {
+        const dir = path.join(scope.home, sub, name);
+        if (key(dir) !== busy) out.push({ sub, name, dir });
+      }
+    }
+    return out;
+  }
+
+  /** How many 보관본 the scope has (for the tree / Agents window rows: no file is read). */
+  savedCount(scopeRef) { return this._savedDirs(this.resolveScope(scopeRef)).length; }
+
+  /**
+   * Every copy svnwt keeps of working-copy content it took away: set-aside changes a 로컬 반영 / 커밋 준비 could not
+   * put back (stash/), what a changelist overwrote (backups/), changes thrown away (discarded/). Newest first.
+   * files[].path is relative to the scope folder; copy null = the saved state is "deleted".
+   * @returns {Array<{id:string, kind:'test'|'commit'|'overwrite'|'discard', at:string, task:object|null, dir:string, legacy?:boolean, diff?:string, files:Array<{path:string, item:string, copy:string|null, base?:string|null, changelist?:string|null, edited?:boolean}>}>}
+   */
+  listSaved(scopeRef) {
+    const scope = this.resolveScope(scopeRef);
+    const walk = (d, acc = []) => {
+      let ents = [];
+      try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch (_) { return acc; }
+      for (const e of ents) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p, acc); else if (e.isFile()) acc.push(p); }
+      return acc;
+    };
+    // folder names start with the time: 2026-12-10T03-12-45-123Z[-<task id>]
+    const atOf = (name) => { const s = name.slice(0, 24); const iso = s.replace(/^(\d{4}-\d\d-\d\dT\d\d)-(\d\d)-(\d\d)-(\d{3}Z)$/, '$1:$2:$3.$4'); return iso === s ? null : iso; };
+    const taskOf = (id) => {
+      if (!id) return null;
+      const t = this._listTaskFiles(scope).find((x) => x.id === id);
+      return t ? { id: t.id, no: t.no, title: t.title } : { id };
+    };
+    const out = [];
+    for (const { sub, name, dir } of this._savedDirs(scope)) {
+      if (sub === 'stash') {
+        const man = store.readJson(path.join(dir, 'manifest.json'), null);
+        const set = { id: `stash/${name}`, kind: (man && man.kind) || 'test', at: (man && man.at) || atOf(name), task: (man && man.task) || taskOf(name.slice(25)), dir, files: [] };
+        if (man && man.files) {
+          set.files = man.files.map((f) => ({ ...f, copy: f.copy ? path.join(dir, f.copy) : null, base: f.base ? path.join(dir, f.base) : null }));
+        } else {
+          // kept by a version before the manifest: only the copies of edited task files carry their path
+          set.legacy = true;
+          const ed = path.join(dir, 'edited-during-test');
+          set.files = walk(ed).map((p) => ({ path: relPosix(ed, p), item: 'modified', copy: p, edited: true }));
+        }
+        if (fs.existsSync(path.join(dir, 'working-copy.diff'))) set.diff = path.join(dir, 'working-copy.diff');
+        if (set.files.length || set.legacy) out.push(set);
+      } else if (sub === 'backups') {
+        const files = walk(dir).map((p) => ({ path: relPosix(dir, p), item: 'modified', copy: p }));
+        if (files.length) out.push({ id: `backups/${name}`, kind: 'overwrite', at: atOf(name), task: taskOf(name.slice(25)), dir, files });
+      } else {
+        const man = store.readJson(path.join(dir, 'manifest.json'), {}) || {};
+        const items = new Map((man.files || []).map((c) => [c.path, c]));
+        const root = path.join(dir, 'files');
+        const files = walk(root).map((p) => {
+          const rel = relPosix(root, p);
+          const c = items.get(rel) || {};
+          return { path: rel, item: c.item || 'unversioned', changelist: c.changelist || null, copy: p };
+        });
+        if (files.length) out.push({ id: `discarded/${name}`, kind: man.replaced ? 'replaced' : 'discard', at: man.at || atOf(name), task: null, dir, files });
+      }
+    }
+    return out.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+  }
+
+  /**
+   * Put saved files back on the working copy (all of the set when `paths` is not given). A file that changed since
+   * is merged with the saved change; when that does not work it is left alone and listed in `conflicts`, unless
+   * `force`: then its current content is saved as a new 보관본 first. What went back leaves the set.
+   */
+  async restoreSaved(scopeRef, setId, paths = null, { force = false } = {}) {
+    const scope = this.resolveScope(scopeRef);
+    this._assertNoCommitInProgress(scope);
+    this._assertNoUnsavedWc(scope, '보관본을 꺼내지');
+    const svn = await this.svn();
+    return this._scopeLock(scope, `${scope.id}: 보관본 꺼내기`, async () => {
+      this._assertNoCommitInProgress(scope); // again: a 로컬 반영 may have held the lock until now
+      const set = this.listSaved(scope.id).find((s) => s.id === setId);
+      if (!set) throw new Error('보관본이 없습니다. 이미 꺼냈거나 지웠습니다.');
+      const want = paths ? new Set(paths) : null;
+      const restored = [];
+      const same = [];
+      const conflicts = [];
+      const errors = [];
+      const toAdd = [];
+      const toDelete = [];
+      const lists = new Map();
+      let replaced = null; // the 보관본 of what `force` overwrote
+      const forced = [];
+      for (const f of set.files.filter((x) => !want || want.has(x.path))) {
+        const abs = fromPosix(scope.svnPath, f.path);
+        const saved = f.copy ? readFileOrNull(f.copy) : null;
+        if (f.copy && saved === null) { errors.push(`${f.path}: 보관본 파일이 없습니다`); continue; }
+        const cur = readFileOrNull(abs);
+        if (bufEq(cur, saved)) { same.push(f.path); continue; }
+        const base = f.base ? readFileOrNull(f.base) : await svn.catBase(abs);
+        let out; // Buffer / string: write it; null: delete it; undefined: conflict
+        if (cur === null || (base !== null && bufEq(cur, base))) out = saved;
+        else if (saved !== null && base !== null) {
+          const mm = await this._merge3(scope, cur, base, saved);
+          if (mm.action === 'write') out = mm.content;
+          else if (mm.action === 'none') { same.push(f.path); continue; }
+        }
+        if (out === undefined) {
+          if (!force) { conflicts.push(f.path); continue; }
+          if (!replaced) replaced = store.ensureDir(path.join(scope.home, 'discarded', now().replace(/[:.]/g, '-')));
+          const dst = fromPosix(path.join(replaced, 'files'), f.path);
+          store.ensureDir(path.dirname(dst));
+          fs.writeFileSync(dst, cur);
+          forced.push(f.path);
+          out = saved;
+        }
+        try {
+          if (out === null) {
+            if (base !== null) toDelete.push(abs); else fs.unlinkSync(abs);
+          } else {
+            store.ensureDir(path.dirname(abs));
+            fs.writeFileSync(abs, out);
+            if (['added', 'replaced'].includes(f.item)) toAdd.push(abs);
+            if (f.changelist) { if (!lists.has(f.changelist)) lists.set(f.changelist, []); lists.get(f.changelist).push(abs); }
+          }
+        } catch (e) { errors.push(`${f.path}: ${e.code || e.message}`); continue; }
+        restored.push(f.path);
+      }
+      if (replaced) store.writeJson(path.join(replaced, 'manifest.json'), { scope: scope.id, svnPath: scope.svnPath, at: now(), replaced: setId, files: forced.map((p) => ({ path: p, item: 'modified' })) });
+      if (toAdd.length) { try { await svn.withTargets(['add', '--force', '--parents', '--depth', 'empty'], toAdd); } catch (e) { errors.push(e.message); } }
+      if (toDelete.length) { try { await svn.withTargets(['delete', '--force'], toDelete); } catch (e) { errors.push(e.message); } }
+      for (const [cl, ps] of lists) { try { await svn.withTargets(['changelist', cl], ps, { okCodes: [1] }); } catch (e) { errors.push(e.message); } }
+      this._dropSaved(set, [...restored, ...same]);
+      store.touchEvents({ scope: scope.id });
+      return { scope: scope.id, set: setId, restored, same, conflicts, errors, replaced };
+    }, { op: `${scope.id}: 보관본 꺼내기` });
+  }
+
+  /** Delete a 보관본 (the whole set). */
+  deleteSaved(scopeRef, setId) {
+    const scope = this.resolveScope(scopeRef);
+    const set = this._savedDirs(scope).find((d) => `${d.sub}/${d.name}` === setId);
+    if (!set) return { deleted: false };
+    fs.rmSync(set.dir, { recursive: true, force: true });
+    store.touchEvents({ scope: scope.id });
+    return { deleted: true };
+  }
+
+  /** Take files that are back on the working copy out of their set; an emptied set goes. */
+  _dropSaved(set, done) {
+    if (!done.length) return;
+    const gone = new Set(done);
+    const drop = set.files.filter((f) => gone.has(f.path));
+    for (const f of drop) for (const p of [f.copy, f.base]) if (p) try { fs.unlinkSync(p); } catch (_) { /* gone */ }
+    const left = set.files.filter((f) => !gone.has(f.path));
+    if (set.id.startsWith('stash/') && !set.legacy) {
+      const rel = (p) => (p ? path.relative(set.dir, p) : null);
+      store.writeJson(path.join(set.dir, 'manifest.json'), { ...store.readJson(path.join(set.dir, 'manifest.json'), {}), files: left.map((f) => ({ ...f, copy: rel(f.copy), base: rel(f.base) })) });
+    }
+    if (!left.length && !set.legacy) fs.rmSync(set.dir, { recursive: true, force: true });
+    else for (const f of drop) if (f.copy) { for (let d = path.dirname(f.copy); isInside(d, set.dir) && key(d) !== key(set.dir); d = path.dirname(d)) { try { fs.rmdirSync(d); } catch (_) { break; } } }
+  }
+
   _scopeSummary(s) {
     return { id: s.id, svnPath: s.svnPath, url: s.url, revision: s.revision, mixedRevision: s.mixedRevision || null };
   }
@@ -2938,6 +3106,8 @@ class Service {
     const leave = isTest && keep && keep.length ? this._keepSet(scope, st, taskAbs, keep) : new Map();
     const left = [...leave.values()].map((e) => relPosix(root, e.path)).sort();
     const dir = store.ensureDir(path.join(scope.home, 'stash', `${now().replace(/[:.]/g, '-')}-${task.id}`));
+    // what the set is, for the 보관본 list when something is left in it (_endStash adds the files)
+    store.writeJson(path.join(dir, 'manifest.json'), { kind: isTest ? 'test' : 'commit', at: now(), task: { id: task.id, no: task.no, title: task.title }, svnPath: scope.svnPath });
     const toSave = st.filter((e) => (CHANGED.includes(e.item) || e.changelist || (e.item === 'unversioned' && (e.stray || taskAbs.has(key(e.path))))) && !(leave.size && leave.has(key(e.path))));
     step(`svn status ${st.length}개 항목, 빼 둘 변경/changelist ${toSave.length}개. 보관본 저장: ${dir}`);
     if (left.length) step(`그대로 두는 변경 ${left.length}개: ${left.slice(0, 10).join(', ')}${left.length > 10 ? ` 외 ${left.length - 10}개` : ''}`);
@@ -3046,9 +3216,10 @@ class Service {
     if (e.movedTo) ent.movedTo = e.movedTo;
     if ((changed || stray) && !isDir) {
       const cur = readFileOrNull(e.path);
-      if (cur !== null) { ent.copy = name(); fs.writeFileSync(ent.copy, cur); }
+      // the file name at the end: the 보관본 list opens these copies with the right language
+      if (cur !== null) { ent.copy = `${name()}-${path.basename(e.path)}`; fs.writeFileSync(ent.copy, cur); }
       const baseContent = ['added', 'unversioned'].includes(ent.item) ? null : await svn.catBase(e.path);
-      if (baseContent !== null) { ent.base = name(); fs.writeFileSync(ent.base, baseContent); }
+      if (baseContent !== null) { ent.base = `${name()}-base-${path.basename(e.path)}`; fs.writeFileSync(ent.base, baseContent); }
     }
     return ent;
   }
@@ -3433,6 +3604,15 @@ class Service {
     fs.rmSync(this._markerFile(scope), { force: true });
     const keepStash = kept.length || errors.length || edited.some((e) => e.copy);
     if (!keepStash) fs.rmSync(m.stash, { recursive: true, force: true });
+    else {
+      // the 보관본 list shows what is not back: the kept entries and the edited copies (svn errors only: everything)
+      const rel = (p) => (p ? path.relative(m.stash, p) : null);
+      const ent = (e) => ({ path: relPosix(root, e.path), item: e.item, copy: rel(e.copy), base: rel(e.base), changelist: e.changelist || null });
+      const files = [...kept.map(ent), ...edited.filter((e) => e.copy).map((e) => ({ path: e.path, item: 'modified', copy: rel(e.copy), edited: true }))];
+      if (!files.length) files.push(...m.entries.filter((e) => !e.isDir && e.copy).map(ent));
+      const man = store.readJson(path.join(m.stash, 'manifest.json'), null) || { kind: isTest ? 'test' : 'commit', at: m.at, task: { id: task.id, no: task.no, title: task.title }, svnPath: root };
+      try { store.writeJson(path.join(m.stash, 'manifest.json'), { ...man, endedAt: now(), files }); } catch (_) { /* the copies are there anyway */ }
+    }
     const fresh = this.resolveTask(task.id).task;
     if (isTest && !committed) {
       fresh.status = m.prevStatus === 'landed' && m.prevLanded ? 'landed' : 'active';

@@ -398,6 +398,30 @@
       },
       {
         "category": "SVN Worktree",
+        "command": "svnwt.saved.show",
+        "title": "보관본 보기…",
+        "icon": "$(inbox)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.saved.restore",
+        "title": "다시 꺼내기",
+        "icon": "$(discard)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.saved.diff",
+        "title": "working copy와 비교",
+        "icon": "$(diff)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.saved.delete",
+        "title": "보관본 지우기",
+        "icon": "$(trash)"
+      },
+      {
+        "category": "SVN Worktree",
         "command": "svnwt.discardScopeChanges",
         "title": "SVN 남은 변경 정리…",
         "icon": "$(discard)"
@@ -711,6 +735,36 @@
           "group": "inline@0"
         },
         {
+          "command": "svnwt.saved.show",
+          "when": "view == svnwt.tasks && viewItem == savedRoot",
+          "group": "inline@0"
+        },
+        {
+          "command": "svnwt.saved.restore",
+          "when": "view == svnwt.tasks && viewItem =~ /^saved(Set|File)$/",
+          "group": "inline@0"
+        },
+        {
+          "command": "svnwt.saved.delete",
+          "when": "view == svnwt.tasks && viewItem =~ /^savedSet/",
+          "group": "inline@1"
+        },
+        {
+          "command": "svnwt.saved.restore",
+          "when": "view == svnwt.tasks && viewItem =~ /^saved(Set|File)$/",
+          "group": "1@1"
+        },
+        {
+          "command": "svnwt.saved.diff",
+          "when": "view == svnwt.tasks && viewItem == savedFile",
+          "group": "1@2"
+        },
+        {
+          "command": "svnwt.saved.delete",
+          "when": "view == svnwt.tasks && viewItem =~ /^savedSet/",
+          "group": "9@1"
+        },
+        {
           "command": "svnwt.setLocalBuild",
           "when": "view == svnwt.tasks && viewItem == scope",
           "group": "5@9"
@@ -906,6 +960,18 @@
         },
         {
           "command": "svnwt.renameTask",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.saved.restore",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.saved.diff",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.saved.delete",
           "when": "false"
         },
         {

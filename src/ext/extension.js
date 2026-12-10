@@ -15,6 +15,7 @@ const setup = require('./setup');
 const { setupAgent } = require('./agentUi');
 const { createSvnWatch } = require('./svnWatch');
 const { createLocalApply } = require('./localApply');
+const { createSaved } = require('./saved');
 const { createCappedOutput } = require('./output');
 const { createMemoryGuard } = require('./memoryGuard');
 const unsaved = require('./unsaved');
@@ -38,6 +39,9 @@ let service;
 let svnWatch = null;
 let housekeeping = null; // 남은 worktree 정리, 저장 위치 이동, 커밋 완료 작업 보관 (src/ext/housekeeping.js)
 let localApply = null; // 로컬 반영 (src/ext/localApply.js)
+let saved = null; // 보관본 list (src/ext/saved.js)
+/** The 보관본 a flow just left in `dir` (stash/…, backups/…, discarded/…). */
+const showSaved = (scopeId, dir) => (saved ? saved.showFolder(scopeId, dir) : undefined);
 let memoryGuard = null; // VS Code 창 메모리 (src/ext/memoryGuard.js)
 let selfUpdate = null; // SVN 폴더에서 새 VSIX 설치 (src/ext/selfUpdate.js)
 let visualStudio = null; // 같은 PC 의 Visual Studio: MCP 등록, worktree 열기 (src/ext/visualStudio.js)
@@ -1371,7 +1375,7 @@ function registerCommands(ctx) {
     const r = await withProgress('SVN changelist 만드는 중…', () => service.landTask(t.id, { autoCommit, force, overwrite: true }));
     refreshAll();
     if (r.errors && r.errors.length) vscode.window.showWarningMessage(`일부 svn 명령 실패: ${r.errors.join(' / ')}`);
-    if (r.backupDir) vscode.window.showInformationMessage(`바꾸기 전 내용 백업: ${r.backupDir}`, '폴더 열기').then((x) => { if (x) vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(r.backupDir)); });
+    if (r.backupDir) vscode.window.showInformationMessage(`바꾸기 전 내용을 보관본에 남겼습니다 (파일 ${r.overwritten.length}개).`, '보관본 보기').then((x) => { if (x) showSaved(t.scopeId, r.backupDir); });
     const a = await vscode.window.showInformationMessage(`changelist "${r.changelist}" 준비 완료 (파일 ${r.commit.files.length}개)`, 'SVN 커밋…', '명령 복사');
     if (a === 'SVN 커밋…') vscode.commands.executeCommand('svnwt.commitSvn', t.id);
     if (a === '명령 복사') vscode.commands.executeCommand('svnwt.copyCommitCommand', t.id);
@@ -1632,14 +1636,14 @@ function registerCommands(ctx) {
     });
     if (!picks || !picks.length) return;
     const a = await vscode.window.showWarningMessage(`working copy에서 변경 ${picks.length}개를 버릴까요?`,
-      { modal: true, detail: '수정은 revert하고, 추가했거나 버전 관리 안 되는 파일은 지웁니다. 버리기 전에 svnwt 저장 폴더(discarded)에 복사해 둡니다. worktree와 git 커밋은 건드리지 않습니다.' }, '버리기');
+      { modal: true, detail: '수정은 revert하고, 추가했거나 버전 관리 안 되는 파일은 지웁니다. 버린 내용은 보관본에 남아 다시 꺼낼 수 있습니다. worktree와 git 커밋은 건드리지 않습니다.' }, '버리기');
     if (a !== '버리기') return;
     const r = await withProgress(`SVN 변경 ${picks.length}개를 버리는 중…`, () => service.discardScopeChanges(scopeId, picks.map((p) => p.c.path)));
     refreshAll();
     ReviewPanel.refreshAll();
     const msg = `SVN 변경 ${r.discarded.length - r.failed.length}개를 버렸습니다.${r.failed.length ? ` 남은 것: ${r.failed.join(', ')}` : ''}`;
-    const b = await (r.failed.length ? vscode.window.showWarningMessage(msg, '복사본 폴더 열기') : vscode.window.showInformationMessage(msg, '복사본 폴더 열기'));
-    if (b && r.backup) vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(r.backup));
+    const b = await (r.failed.length ? vscode.window.showWarningMessage(msg, '보관본 보기') : vscode.window.showInformationMessage(msg, '보관본 보기'));
+    if (b && r.backup) showSaved(scopeId, r.backup);
   });
 
   reg('svnwt.addRule', async () => {
@@ -2181,8 +2185,8 @@ function syncSelectCount() {
 
 async function afterCommit(t, res, output) {
   if (res && res.kept && res.kept.length) {
-    vscode.window.showWarningMessage(`빼 둔 변경 중 ${res.kept.length}개는 커밋된 내용과 겹쳐 되돌리지 않았습니다: ${res.kept.map((k) => k.path).join(', ')}`, '보관본 열기')
-      .then((a) => { if (a && res.stash) vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(res.stash)); });
+    vscode.window.showWarningMessage(`빼 둔 변경 중 ${res.kept.length}개는 커밋된 내용과 겹쳐 되돌리지 않았습니다: ${res.kept.map((k) => k.path).join(', ')}`, '보관본 보기')
+      .then((a) => { if (a && res.stash) showSaved(t.scopeId, res.stash); });
   }
   refreshAll();
   if (res && res.committed) offerUnblocked(t);
@@ -2728,6 +2732,9 @@ async function activate(ctx) {
   if (!process.env.SVNWT_NO_SVN_WATCH) svnWatch.start(ctx);
   localApply = createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch: watchExternalCommit, explainBlocked, attachToChat, saveUnsavedFor, unlessStale, taskState });
   localApply.start(ctx);
+  saved = createSaved({ vscode, service, refreshAll, log, saveUnsavedFor });
+  saved.start(ctx);
+  tree.saved = saved;
   selfUpdate = createSelfUpdate({ vscode, ctx, log });
   selfUpdate.start();
   memoryGuard = createMemoryGuard({ vscode, log });
@@ -2753,14 +2760,18 @@ async function activate(ctx) {
           if (m.kind === 'test') {
             if (m.phase !== 'ready') {
               const r = await service.endCommit(t.id);
-              vscode.window.showInformationMessage(`중간에 멈춘 #${t.no} 로컬 반영과 빼 둔 변경 ${r.restored}개를 되돌렸습니다.${r.kept && r.kept.length ? ` 되돌리지 못한 파일은 보관본에 있습니다: ${r.stash}` : ''}`);
+              const left = r.kept && r.kept.length && r.stash;
+              vscode.window.showInformationMessage(`중간에 멈춘 #${t.no} 로컬 반영과 빼 둔 변경 ${r.restored}개를 되돌렸습니다.${left ? ` 되돌리지 못한 파일 ${r.kept.length}개는 보관본에 있습니다.` : ''}`, ...(left ? ['보관본 보기'] : []))
+                .then((a) => { if (a) showSaved(t.scopeId, r.stash); });
             }
             continue;
           }
           if (m.kind === 'stash' && m.phase !== 'ready') {
             // VS Code stopped in the middle of "커밋 준비": put everything back
             const r = await service.endCommit(t.id);
-            vscode.window.showInformationMessage(`중간에 멈춘 #${t.no} 커밋 준비와 빼 둔 변경 ${r.restored}개를 되돌렸습니다.${r.kept && r.kept.length ? ` 되돌리지 못한 파일은 보관본에 있습니다: ${r.stash}` : ''}`);
+            const left = r.kept && r.kept.length && r.stash;
+            vscode.window.showInformationMessage(`중간에 멈춘 #${t.no} 커밋 준비와 빼 둔 변경 ${r.restored}개를 되돌렸습니다.${left ? ` 되돌리지 못한 파일 ${r.kept.length}개는 보관본에 있습니다.` : ''}`, ...(left ? ['보관본 보기'] : []))
+              .then((a) => { if (a) showSaved(t.scopeId, r.stash); });
           } else watchExternalCommit(t);
         } catch (e) { log(`resume commit: ${e.message}`); }
       }
