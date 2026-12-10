@@ -140,6 +140,7 @@ const vscode = {
   window: { tabGroups: { all: [] } },
   workspace: {
     textDocuments: [],
+    get workspaceFolders() { return workspaceDirs.map((d) => ({ uri: Uri.file(d) })); },
     onDidCloseTextDocument: () => ({ dispose: () => {} }),
     onDidOpenTextDocument: () => ({ dispose: () => {} }),
     getConfiguration: () => ({ get: (k) => settings[k] }),
@@ -206,7 +207,8 @@ const { isInside } = require('../src/core/service');
   workspaceDirs = [path.join(root, 'wc')];
 
   // the language server: definitions and references by name, over the files it was told about
-  const known = () => ['src/util.cpp', 'src/main.cpp', 'src/same.cpp'].map((r) => path.join(wc, ...r.split('/')));
+  let serverWc = wc; // the path the server has its project under
+  const known = () => ['src/util.cpp', 'src/main.cpp', 'src/same.cpp'].map((r) => path.join(serverWc, ...r.split('/')));
   const linesOf = (f) => lineMap.splitLines(fs.readFileSync(f, 'utf8'));
   const inServer = (f) => known().some((k) => k.toLowerCase() === f.toLowerCase());
   server = (command, f, pos) => {
@@ -399,6 +401,29 @@ const { isInside } = require('../src/core/service');
   assert.strictEqual(registered.tokens.length, 1, 'one registration per legend');
   assert.strictEqual(await registered.tokens[0].p.provideDocumentSemanticTokens(addedView), null);
   ok('타입 색: 작업 복사본 파일의 semantic token 을 문서의 줄로 옮겨 줌, 범례마다 provider 하나');
+
+  // ---- the window has the working copy open under another path than the real one (subst drive, junction): the
+  // server knows its files by that path only, the scope has the real one
+  const link = path.join(root, 'link');
+  const made = require('child_process').spawnSync('cmd.exe', ['/c', 'mklink', '/J', link, path.join(root, 'wc')], { encoding: 'utf8' });
+  assert.strictEqual(made.status, 0, made.stderr);
+  workspaceDirs = [link];
+  serverWc = path.join(link, 'trunk');
+  const lines = [];
+  const nav2 = createCodeNav({ vscode, service, isInside, log: (m) => lines.push(m) });
+  calls.length = 0;
+  res = await nav2.definition(mainView, new Position(4, col(mainWork, 4, 'add')));
+  assert.strictEqual(calls[0][1].toLowerCase(), path.join(link, 'trunk', 'src', 'main.cpp').toLowerCase());
+  assert.deepStrictEqual([res.length, res[0].uri.scheme, GitFs.parse(res[0].uri).rel, res[0].range.start.line], [1, SCHEME, 'src/util.cpp', 3]);
+  res = await nav2.references(mainView, new Position(4, col(mainWork, 4, 'add')));
+  assert.deepStrictEqual(res.map((l) => `${GitFs.parse(l.uri).rel}:${l.range.start.line}:${l.uri === mainView.uri ? 'doc' : l.uri.scheme}`).sort(), ['src/main.cpp:4:doc', 'src/same.cpp:0:svnwt-git', 'src/util.cpp:3:svnwt-git']);
+  assert.ok(lines.some((m) => /^코드 탐색 F12 src\/main\.cpp:5:\d+ — working copy .*link.*main\.cpp: 4:\d+ 답 1 → 1곳$/.test(m)), lines.join('\n'));
+  assert.ok(lines.some((m) => /^코드 탐색 Shift\+F12 .* → 3곳$/.test(m)), lines.join('\n'));
+  nav2.dispose();
+  fs.rmdirSync(link);
+  workspaceDirs = [path.join(root, 'wc')];
+  serverWc = wc;
+  ok('working copy 를 실제 경로와 다른 경로로 연 창 (subst·연결 폴더): 창이 연 경로로 묻고 결과는 worktree 로. F12 결과를 로그에 남김');
 
   // ---- switched off
   settings.diffCodeNavigation = false;

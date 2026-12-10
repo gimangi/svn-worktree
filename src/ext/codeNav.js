@@ -18,6 +18,8 @@
  *   the server has loaded ("by name" below): the same name used the same way elsewhere in the working copy file, else
  *   the project's symbols of that name
  * - what the task adds is not in the working copy until 로컬 반영: such names are found in their own file only
+ * - the scope keeps the real path of the working copy; a window that has it open under another one (subst drive,
+ *   network drive, junction) gets the question with the path the window uses, the only one the server knows
  *
  * Worktree files opened as files (편집 모드) get definitions, references and hovers the same way, only where the server
  * itself has nothing. No git or svn process anywhere here: file reads and requests to the language server.
@@ -49,6 +51,33 @@ function createCodeNav({ vscode, service, isInside, log = () => {} }) {
     return relOf(dir, path.resolve(file));
   };
   const lineOf = (doc) => (i) => (i >= 0 && i < doc.lineCount ? doc.lineAt(i).text : '');
+
+  // ---------------------------------------------------------------- the spelling of a path
+  // The scope has the real path of the working copy (src/core/service.js real()): a subst drive, a mapped network
+  // drive or a junction is resolved in it. A language server knows a file by the path the window opened it with, and
+  // takes the real path for a file outside its project: it then resolves names within that file only.
+  let spelled = null;
+  let spelledAt = 0;
+  /** Workspace folders whose path is not the real one: [{ opened, real }]. */
+  function spellings() {
+    if (spelled && Date.now() - spelledAt < 10000) return spelled;
+    spelled = [];
+    for (const f of vscode.workspace.workspaceFolders || []) {
+      try {
+        if (f.uri.scheme !== 'file') continue;
+        const opened = path.resolve(f.uri.fsPath);
+        const real = fs.realpathSync.native(opened);
+        if (real.toLowerCase() !== opened.toLowerCase()) spelled.push({ opened, real });
+      } catch (_) { /* a folder that is gone */ }
+    }
+    spelledAt = Date.now();
+    return spelled;
+  }
+  const below = (f, dir) => { const a = path.resolve(f).toLowerCase(); const d = dir.toLowerCase().replace(/[\\/]+$/, ''); return a === d || a.startsWith(d + path.sep); };
+  /** A real path as the window has it open (what a language server is asked with). */
+  const asOpened = (f) => { for (const s of spellings()) if (below(f, s.real)) return path.join(s.opened, path.relative(s.real, path.resolve(f))); return f; };
+  /** A path the window or a server gave as the real path (what the scope and its tasks have). */
+  const asReal = (f) => { for (const s of spellings()) if (below(f, s.opened)) return path.join(s.real, path.relative(s.opened, path.resolve(f))); return f; };
   const toRange = (r) => new vscode.Range(r.start.line, r.start.character, r.end.line, r.end.character);
 
   // ---------------------------------------------------------------- which file a document is
@@ -65,6 +94,7 @@ function createCodeNav({ vscode, service, isInside, log = () => {} }) {
     return roots;
   }
   function worktreeOf(fsPath) {
+    fsPath = asReal(fsPath);
     const p = path.resolve(fsPath).toLowerCase();
     const hit = worktrees().find((r) => p.startsWith(r.dir));
     if (!hit) return null;
@@ -117,10 +147,10 @@ function createCodeNav({ vscode, service, isInside, log = () => {} }) {
    */
   function targetsOf(src) {
     const list = [];
-    const svn = join(src.scope.svnPath, src.rel);
+    const svn = asOpened(join(src.scope.svnPath, src.rel));
     if (exists(svn)) list.push({ kind: 'svn', file: svn, known: inWorkspace(svn) });
     if (!src.view) return list.filter((t) => t.known);
-    const work = src.task ? join(src.task.workPath, src.rel) : null;
+    const work = src.task ? asOpened(join(src.task.workPath, src.rel)) : null;
     if (work && exists(work)) list.push({ kind: 'work', file: work, known: inWorkspace(work) });
     return list.sort((a, b) => Number(b.known) - Number(a.known));
   }
@@ -170,10 +200,13 @@ function createCodeNav({ vscode, service, isInside, log = () => {} }) {
       try { tdoc = await vscode.workspace.openTextDocument(vscode.Uri.file(target.file)); } catch (_) { continue; }
       const map = mapOf(doc, tdoc);
       const p = lineMap.mapPos(map, pos.line, pos.character, 'a', lineOf(doc), lineOf(tdoc));
+      const tried = { target, place: p ? `${p.line + 1}:${p.character + 1}` : null, answers: 0 };
+      (state.tried || (state.tried = [])).push(tried);
       if (!p) continue;
       if (target.kind === 'svn') state.svnAsked = true;
       let list;
-      try { list = await run(command, target, tdoc, new vscode.Position(p.line, p.character)); } catch (e) { log(`코드 탐색 ${command}: ${e.message}`); continue; }
+      try { list = await run(command, target, tdoc, new vscode.Position(p.line, p.character)); } catch (e) { tried.error = e.message; log(`코드 탐색 ${command}: ${e.message}`); continue; }
+      tried.answers = list.length;
       if (list.length) return { doc, src, target, tdoc, map, cache: new Map(), list };
     }
     return null;
@@ -216,7 +249,7 @@ function createCodeNav({ vscode, service, isInside, log = () => {} }) {
     }
     const { scope, task } = q.src;
     if (uri.scheme !== 'file' || !task) return asIs;
-    const f = uri.fsPath;
+    const f = asReal(uri.fsPath);
     if (q.target.kind === 'work') { // the worktree answered: its files stay read-only from a read-only document
       if (!q.src.view || !isInside(f, task.workPath)) return asIs;
       const rel = trueRel(task.workPath, f);
@@ -320,7 +353,7 @@ function createCodeNav({ vscode, service, isInside, log = () => {} }) {
    * Only where the window has the working copy: a server that has the worktree itself answered already.
    */
   async function askByName(doc, pos, command, token, src) {
-    const svn = join(src.scope.svnPath, src.rel);
+    const svn = asOpened(join(src.scope.svnPath, src.rel));
     if (!inWorkspace(svn)) return null;
     const text = lineOf(doc)(pos.line);
     const w = lineMap.wordAt(text, pos.character);
@@ -367,7 +400,7 @@ function createCodeNav({ vscode, service, isInside, log = () => {} }) {
     const preferred = prefer ? syms.filter((s) => prefer.has(s.kind)) : [];
     if (preferred.length) syms = preferred;
     if (!syms.length || (command === HOVER && syms.length > 1)) return null; // a hover of one of several would mislead
-    const targetOf = (s) => ({ kind: src.task && isInside(s.uri.fsPath, src.task.workPath) ? 'work' : 'svn', file: s.uri.fsPath, known: true });
+    const targetOf = (s) => ({ kind: src.task && isInside(asReal(s.uri.fsPath), src.task.workPath) ? 'work' : 'svn', file: s.uri.fsPath, known: true });
     if (command === DEFINITION || command === DECLARATION) {
       return { name, qs: syms.slice(0, MAX_SYMBOLS).map((s) => ({ ...base, target: targetOf(s), list: [new vscode.Location(s.uri, s.range)] })) };
     }
@@ -412,6 +445,22 @@ function createCodeNav({ vscode, service, isInside, log = () => {} }) {
     });
   }
 
+  // ---------------------------------------------------------------- what an F12 did, in the log
+  // "It finds nothing" on someone's PC has had causes that only that PC shows (which path the server was asked with,
+  // whether it had an answer): one line per F12 / Shift+F12 in a diff document, not for hovers.
+  let lastTrace = '';
+  let lastTraceAt = 0;
+  function trace(command, doc, pos, state, count, named) {
+    if (doc.uri.scheme !== SCHEME || !state.src) return;
+    const key = command === REFERENCES ? 'Shift+F12' : command === DEFINITION ? 'F12' : command.replace(/^vscode\.execute|Provider$/g, '');
+    const tried = (state.tried || []).map((t) => `${t.target.kind === 'svn' ? 'working copy' : 'worktree'} ${t.target.file}${t.target.known ? '' : ' (workspace 밖)'}: ${t.place ? `${t.place} 답 ${t.answers}${t.error ? ` 오류 ${t.error}` : ''}` : '대응 줄 없음'}`);
+    const line = `코드 탐색 ${key} ${state.src.rel}:${pos.line + 1}:${pos.character + 1} — ${tried.join(' · ') || '물을 파일 없음'} → ${count}곳${named ? ' (이름으로 찾음)' : ''}`;
+    if (line === lastTrace && Date.now() - lastTraceAt < 3000) return; // Ctrl + mouse over a name asks again and again
+    lastTrace = line;
+    lastTraceAt = Date.now();
+    log(line);
+  }
+
   // ---------------------------------------------------------------- providers
   const probing = new Set(); // (command, file, position) asked to the other providers: ours answers nothing meanwhile
   const probeKey = (command, doc, pos) => `${command}\n${doc.uri.toString()}\n${pos.line}:${pos.character}`;
@@ -442,11 +491,14 @@ function createCodeNav({ vscode, service, isInside, log = () => {} }) {
       const q = await ask(doc, pos, command, token, state);
       // no place in the working copy file: by the name. References: together with what the worktree file gave
       const named = state.src && !state.svnAsked && (!q || command === REFERENCES) ? await askByName(doc, pos, command, token, state.src) : null;
-      if (!named) return q ? locations(q) : null;
-      const out = q ? await locations(q) : [];
-      for (const n of named.qs) out.push(...await locations(n));
-      if (!q && command === REFERENCES) out.push(...ownUses(doc, named.qs[0].map, named.name));
-      return distinct(out);
+      let out = q ? await locations(q) : [];
+      if (named) {
+        for (const n of named.qs) out.push(...await locations(n));
+        if (!q && command === REFERENCES) out.push(...ownUses(doc, named.qs[0].map, named.name));
+        out = distinct(out);
+      }
+      if (command === DEFINITION || command === REFERENCES) trace(command, doc, pos, state, out.length, !!named);
+      return q || named ? out : null;
     } catch (e) { log(`코드 탐색 ${command}: ${e.message}`); return null; }
   };
   const definition = locationProvider(DEFINITION, true);
