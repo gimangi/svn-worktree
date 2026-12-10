@@ -64,7 +64,7 @@ function inFlight() { return [...running].map((r) => ({ line: r.line, ms: Date.n
  * Run a process and collect stdout/stderr as Buffers.
  * @param {string} cmd
  * @param {string[]} args
- * @param {{cwd?:string, env?:object, input?:Buffer|string, timeoutMs?:number}} [opts]
+ * @param {{cwd?:string, env?:object, input?:Buffer|string, timeoutMs?:number, onStdout?:(chunk:Buffer)=>void}} [opts]
  * @returns {Promise<{code:number, stdout:Buffer, stderr:Buffer}>}
  */
 function run(cmd, args, opts = {}) {
@@ -95,7 +95,7 @@ function run(cmd, args, opts = {}) {
     if (opts.timeoutMs) {
       timer = setTimeout(() => { try { child.kill(); } catch (_) { /* ignore */ } }, opts.timeoutMs);
     }
-    child.stdout.on('data', (d) => out.push(d));
+    child.stdout.on('data', (d) => { out.push(d); if (opts.onStdout) { try { opts.onStdout(d); } catch (_) { /* ignore */ } } });
     child.stderr.on('data', (d) => err.push(d));
     child.on('error', (e) => {
       if (timer) clearTimeout(timer);

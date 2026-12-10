@@ -109,6 +109,28 @@ const { GitFs, driveCases } = require('../src/ext/gitfs');
   assert.strictEqual(gitFs.following.size, 0);
   ok('없어진 작업의 파일은 감시하지 않음');
 
+  // ---- the scope folder is about to be renamed (relocateScope): the folder watch must not stop it
+  const home = path.join(dir, 'scope');
+  const wt = path.join(home, 'wt', '3-a');
+  fs.mkdirSync(wt, { recursive: true });
+  const f3 = path.join(wt, 'a.txt');
+  fs.writeFileSync(f3, 'a\n');
+  service.resolveTask = (id) => ({ task: { workPath: id === '3-a' ? wt : dir } });
+  const u3 = GitFs.uriWork('app', '3-a', 'a.txt', f3);
+  vscode.workspace.textDocuments.push({ uri: u3, isClosed: false });
+  const w3 = gitFs.watch(u3);
+  await gitFs.readFile(u3);
+  assert.strictEqual(gitFs.following.size, 1);
+  let blocked = null;
+  try { fs.renameSync(home, home + '-x'); fs.renameSync(home + '-x', home); } catch (e) { blocked = e.code; }
+  gitFs.release(home);
+  assert.strictEqual(gitFs.following.size, 0);
+  await gitFs.readFile(u3);
+  assert.strictEqual(gitFs.following.size, 0, 'no new watch there while it is being moved');
+  fs.renameSync(home, home + '-moved');
+  w3.dispose();
+  ok(`release: 폴더 감시를 끝내 이름을 바꿀 수 있음 (감시 중에는 ${blocked || '막히지 않음'})`);
+
   gitFs.dispose();
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(`\n${n} checks passed`);

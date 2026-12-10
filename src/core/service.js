@@ -22,6 +22,7 @@ const { Git } = require('./git');
 const { Svn } = require('./svn');
 const env = require('./env');
 const store = require('./store');
+const inUse = require('./inUse');
 
 const BASE_BRANCH = 'svn-base';
 const BASE_REF = 'refs/heads/' + BASE_BRANCH;
@@ -43,6 +44,30 @@ function real(p) {
   try { return path.join(fs.realpathSync.native(path.dirname(r)), path.basename(r)); } catch (_) { return r; }
 }
 const key = (p) => norm(p).toLowerCase();
+/** 1.2 GB, 340 MB, 12 KB */
+function size(n) {
+  const u = [['GB', 2 ** 30], ['MB', 2 ** 20], ['KB', 2 ** 10]].find(([, b]) => n >= b) || ['KB', 2 ** 10];
+  return `${(n / u[1]).toFixed(n >= 10 * u[1] || u[0] === 'KB' ? 0 : 1)} ${u[0]}`;
+}
+/** Bytes of the files under `dir`, links not followed, `skip` (full paths) left out. */
+async function dirBytes(dir, skip = []) {
+  let n = 0;
+  const left = new Set(skip.map((p) => key(p)));
+  const walk = async (d) => {
+    let ents = [];
+    try { ents = await fs.promises.readdir(d, { withFileTypes: true }); } catch (_) { return; }
+    const subs = [];
+    await Promise.all(ents.map(async (e) => {
+      const p = path.join(d, e.name);
+      if (left.has(key(p)) || e.isSymbolicLink()) return;
+      if (e.isDirectory()) subs.push(p);
+      else if (e.isFile()) { try { const st = await fs.promises.lstat(p); n += st.size; } catch (_) { /* gone */ } }
+    }));
+    for (const s of subs) await walk(s);
+  };
+  await walk(dir);
+  return n;
+}
 function isInside(child, parent) {
   const c = key(child);
   const p = key(parent).replace(/[\\/]+$/, '');
@@ -1046,9 +1071,12 @@ class Service {
    * scope switched to the copy, and the old folder deleted (what is still in use there: by sweepWorktrees later).
    * Until the switch nothing of the scope changes, so a failure leaves it as it was. Task ids, branches, commits and
    * uncommitted worktree files are the same afterwards; only the paths differ.
+   * onRenameBlocked({code, holders}): the folder is still in use after a few tries (holders: folderHolders). Answer
+   * 'retry', 'copy', or anything else to leave the scope where it is (throws an error with `cancelled`). Without it
+   * the folder is copied, as before.
    * @returns {Promise<{scope:string, moved:boolean, from?:string, home:string, how?:string, worktrees?:Array<{task:string, from:string, to:string}>, oldLeft?:boolean}>}
    */
-  async relocateScope(ref, { onStep } = {}) {
+  async relocateScope(ref, { onStep, onRenameBlocked } = {}) {
     const scope = this.resolveScope(ref);
     const from = scope.home;
     const root = this.storageRoot();
@@ -1066,14 +1094,11 @@ class Service {
       if (blocked) throw new Error(`지금은 저장 위치를 옮길 수 없습니다: ${blocked}. 끝난 뒤 다시 하세요.`);
       store.writeJson(journal, { scope: scope.id, from, to, phase: 'moving', pid: process.pid, host: os.hostname(), at: now() });
       let how = 'rename';
-      try {
-        step(`${from} → ${to}`);
-        fs.renameSync(from, to);
-      } catch (e) {
-        // another drive (EXDEV), or something in the folder is open in another program (EPERM / EBUSY / EACCES)
+      let renamed;
+      try { renamed = await this._renameHome(scope.id, from, to, step, onRenameBlocked); } catch (e) { fs.rmSync(journal, { force: true }); throw e; }
+      if (!renamed) {
         how = 'copy';
-        step(`폴더 이름을 바꿀 수 없어 (${e.code || e.message}) 복사로 옮김. 크기에 따라 몇 분 걸립니다`);
-        try { await this._copyHome(from, to); } catch (e2) {
+        try { await this._copyHome(from, to, (done, total) => step(`복사 중 ${size(done)} / ${size(total)} (${total ? Math.min(99, Math.floor((done * 100) / total)) : 0}%)`)); } catch (e2) {
           await removeTree(to);
           fs.rmSync(journal, { force: true });
           throw new Error(`저장 위치를 옮기지 못했습니다 (원래 위치 그대로 사용): ${e2.message}`);
@@ -1103,13 +1128,81 @@ class Service {
     return { scope: scope.id, moved: true, from, home: to, how: res.how, oldLeft, worktrees: before.map((b) => Object.assign(b, { to: after.get(b.task) })).filter((b) => b.to) };
   }
 
-  /** Copy a scope folder to another drive. Junctions are not followed (they are made again by _adoptHome). */
-  async _copyHome(from, to) {
+  /**
+   * Rename the scope folder. Windows are asked to let go of it first (events.json `releasing`: svnwt's diff watchers,
+   * see src/ext/extension.js) and an in-use folder is tried again a few times. Still in use: onRenameBlocked decides.
+   * @returns {Promise<boolean>} false: copy it instead (another drive, or the answer)
+   */
+  async _renameHome(scopeId, from, to, step, onRenameBlocked) {
+    const busy = (e) => ['EPERM', 'EBUSY', 'EACCES', 'ENOTEMPTY'].includes(e.code);
+    const attempt = async (waits) => {
+      const since = Date.now();
+      store.touchEvents({ scope: scopeId, releasing: from });
+      let err = null;
+      for (const ms of waits) {
+        if (ms) await store.sleep(ms);
+        try { fs.renameSync(from, to); return { ok: true }; } catch (e) { err = e; if (!busy(e)) break; }
+      }
+      return { ok: false, err, since };
+    };
+    step(`이름 바꾸기: ${from} → ${to}`);
+    let r = await attempt([0, 500, 1000, 1500]);
+    while (!r.ok) {
+      const code = r.err.code || r.err.message;
+      if (busy(r.err) && onRenameBlocked) {
+        step(`폴더 이름을 바꿀 수 없음 (${code}): 사용 중인 프로그램 찾는 중`);
+        const holders = await this.folderHolders(from, r.since);
+        let a = null;
+        try { a = await onRenameBlocked({ code, holders }); } catch (_) { /* cancelled */ }
+        if (a === 'retry') { step(`이름 바꾸기 다시 시도: ${from} → ${to}`); r = await attempt([0, 500, 1000]); continue; }
+        if (a !== 'copy') throw Object.assign(new Error('저장 위치를 옮기지 않았습니다. 원래 위치를 그대로 씁니다.'), { cancelled: true });
+      }
+      // another drive (EXDEV), or something in the folder is open in another program (EPERM / EBUSY / EACCES)
+      step(`폴더 이름을 바꿀 수 없어 (${code}) 복사로 옮김. 크기에 따라 몇 분 걸립니다`);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * What has `dir` open (src/core/inUse.js): VS Code windows that answered since `since` (their workspace folders
+   * and terminals there) and other processes (current folder or an open file in it).
+   * @returns {Promise<{windows:Array<{pid:number, folders:string[], terminals:Array<{name:string, pid:number|null}>}>, processes:Array<{pid:number, name:string, how:string, detail:string}>}>}
+   */
+  async folderHolders(dir, since = 0) {
+    const procs = await inUse.whoUses(dir);
+    const windows = inUse.readReplies(dir, since).map((w) => ({ pid: w.pid, folders: w.folders || [], terminals: w.terminals || [] }));
+    const shells = new Set(windows.flatMap((w) => w.terminals.map((t) => t.pid)).filter(Boolean));
+    return { windows, processes: procs.filter((p) => !shells.has(p.pid)) };
+  }
+
+  /**
+   * Copy a scope folder (another drive, or the folder in use). Junctions are not followed (they are made again by
+   * _adoptHome). onProgress(bytes copied, bytes in all), about once a second.
+   */
+  async _copyHome(from, to, onProgress) {
     if (process.platform === 'win32') {
-      const r = await proc.run('robocopy', [from, to, '/E', '/COPY:DAT', '/DCOPY:DAT', '/XJ', '/R:1', '/W:1', '/MT:8', '/NFL', '/NDL', '/NJH', '/NJS', '/NP',
-        '/XD', path.join(from, 'lock'), path.join(from, 'create.lock')]);
+      const skip = [path.join(from, 'lock'), path.join(from, 'create.lock')];
+      const total = onProgress ? await dirBytes(from, skip) : 0;
+      let done = 0;
+      let last = 0;
+      let rest = '';
+      if (onProgress) onProgress(0, total);
+      // one line per file: "\t \t\t   12345\tC:\…" (/NC /BYTES), written as it is copied
+      const onStdout = (d) => {
+        const lines = (rest + d.toString('latin1')).split('\n');
+        rest = lines.pop();
+        for (const l of lines) { const m = /^\s*(\d+)\t/.exec(l); if (m) done += Number(m[1]); }
+        if (onProgress && Date.now() - last >= 1000) { last = Date.now(); onProgress(Math.min(done, total), total); }
+      };
+      const r = await proc.run('robocopy', [from, to, '/E', '/COPY:DAT', '/DCOPY:DAT', '/XJ', '/R:1', '/W:1', '/MT:8', '/NDL', '/NJH', '/NJS', '/NP', '/NC', '/BYTES',
+        '/XD', ...skip], { onStdout });
       // 0-7: copied (with or without extras / mismatches), 8 and above: at least one file was not copied
-      if (r.code >= 8 || r.code < 0) throw new Error(`robocopy exit ${r.code} ${decode(r.stdout).trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' / ')}`);
+      if (r.code >= 8 || r.code < 0) {
+        const lines = decode(r.stdout).trim().split(/\r?\n/).filter(Boolean);
+        const errs = lines.filter((l) => !/^\s*\d+\t/.test(l));
+        throw new Error(`robocopy exit ${r.code} ${(errs.length ? errs : lines).slice(-2).join(' / ')}`);
+      }
       return;
     }
     await fs.promises.cp(from, to, { recursive: true, verbatimSymlinks: true, filter: (src) => !(path.dirname(src) === from && ['lock', 'create.lock'].includes(path.basename(src))) });

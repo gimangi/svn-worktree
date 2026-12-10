@@ -7,6 +7,7 @@ const { Service, isInside, svnWcOf } = require('../core/service');
 const env = require('../core/env');
 const proc = require('../core/proc');
 const store = require('../core/store');
+const inUse = require('../core/inUse');
 const { TaskTree, stateLabel } = require('./tree');
 const { GitFs, SCHEME } = require('./gitfs');
 const { ReviewPanel } = require('./review');
@@ -2423,6 +2424,24 @@ async function chooseInstructionsFolder(ctx, scopeId) {
   return r;
 }
 
+/**
+ * Another window (or this one) is about to rename a scope folder: stop svnwt's diff watches there and say what of
+ * this window is still in it (workspace folders, terminals), so the user is told which window to close.
+ */
+async function onReleasing(dir) {
+  if (gitFs) gitFs.release(dir);
+  const folders = (vscode.workspace.workspaceFolders || []).filter((f) => f.uri.scheme === 'file' && isInside(f.uri.fsPath, dir)).map((f) => f.uri.fsPath);
+  const terminals = [];
+  for (const t of vscode.window.terminals) {
+    const cwd = (t.shellIntegration && t.shellIntegration.cwd) || (t.creationOptions && t.creationOptions.cwd);
+    const p = cwd && (typeof cwd === 'string' ? cwd : cwd.fsPath);
+    if (!p || !isInside(p, dir)) continue;
+    const pid = await Promise.race([Promise.resolve(t.processId).catch(() => null), new Promise((r) => setTimeout(() => r(null), 500))]);
+    terminals.push({ name: t.name, pid: pid || null });
+  }
+  inUse.writeReply(dir, { folders, terminals });
+}
+
 // ------------------------------------------------------------------ activation
 function watchEvents(ctx) {
   let timer = null;
@@ -2453,14 +2472,23 @@ function watchEvents(ctx) {
   ctx.subscriptions.push({ dispose: () => { clearTimeout(timer); clearTimeout(settle); } });
   const file = store.eventsFile();
   store.ensureDir(path.dirname(file));
+  // a scope folder about to be renamed (relocateScope): let go of it at once, not after the refresh's debounce
+  let lastReleasing = 0;
+  const releasing = () => {
+    const ev = store.readJson(file, null);
+    const dir = ev && ev.detail && ev.detail.releasing;
+    if (!dir || ev.at === lastReleasing || Date.now() - ev.at > 60 * 1000) return;
+    lastReleasing = ev.at;
+    onReleasing(dir).catch((e) => log(`저장 위치 이동 준비: ${e.message}`));
+  };
   try {
-    const w = fs.watch(path.dirname(file), (ev, name) => { if (!name || name === path.basename(file)) fire(); });
+    const w = fs.watch(path.dirname(file), (ev, name) => { if (!name || name === path.basename(file)) { releasing(); fire(); } });
     ctx.subscriptions.push({ dispose: () => w.close() });
   } catch (e) { log(`fs.watch 실패, polling 사용: ${e.message}`); }
   const iv = setInterval(() => {
     try {
       const m = fs.statSync(file).mtimeMs;
-      if (m !== lastMtime) { if (lastMtime) fire(); lastMtime = m; }
+      if (m !== lastMtime) { if (lastMtime) { releasing(); fire(); } lastMtime = m; }
     } catch (_) { /* no file yet */ }
   }, 5000);
   ctx.subscriptions.push({ dispose: () => clearInterval(iv) });

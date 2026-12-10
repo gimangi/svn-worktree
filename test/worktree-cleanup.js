@@ -10,6 +10,7 @@ require('./hide-windows');
  *  - read-only files go; junctions are removed as links (what they point to stays)
  *  - a task whose creation fails or stops half way leaves nothing
  *  - scope data an older version put next to / inside a working copy is moved (rename, or copy when in use)
+ *  - a folder still in use: who has it (process, VS Code window), cancel, or retry once it is closed; copy progress
  */
 const fs = require('fs');
 const os = require('os');
@@ -22,6 +23,7 @@ process.env.SVNWT_HOME = path.join(ROOT, 'home');
 const { Service } = require('../src/core/service');
 const { Git } = require('../src/core/git');
 const store = require('../src/core/store');
+const inUse = require('../src/core/inUse');
 const env = require('../src/core/env');
 
 const W = (p, s) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
@@ -33,7 +35,7 @@ const inside = (child, parent) => path.resolve(child).toLowerCase().startsWith(p
 /** A process whose current directory is `dir`: Windows then refuses to delete or rename the folder. */
 function hold(dir) {
   const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 300000)'], { cwd: dir, windowsHide: true, stdio: 'ignore', env: Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1' }) });
-  return { release: () => new Promise((r) => { child.once('exit', () => setTimeout(r, 300)); child.kill(); }) };
+  return { pid: child.pid, release: () => new Promise((r) => { child.once('exit', () => setTimeout(r, 300)); child.kill(); }) };
 }
 
 async function main() {
@@ -265,8 +267,10 @@ async function main() {
   const V = await s.createTask(Q.id, { title: 'linked copy' });
   h = hold(V.workPath);
   await sleep(500);
-  const mv3 = await new Service().relocateScope('app3');
+  const steps3 = [];
+  const mv3 = await new Service().relocateScope('app3', { onStep: (m) => steps3.push(m) });
   assert.strictEqual(mv3.how, 'copy');
+  assert(steps3.some((m) => /^복사 중 \d+ KB \/ \d+ (KB|MB) \(\d+%\)$/.test(m)), steps3.join(' | '));
   s = new Service();
   const v = s.resolveTask(V.id).task;
   assert(fs.lstatSync(path.join(v.worktree, 'trunk', 'common')).isSymbolicLink(), 'the link was made again in the copy');
@@ -278,9 +282,47 @@ async function main() {
   assert.strictEqual(svn('status', wc2).trim(), '', 'working copy unchanged');
   ok('copy of a scope with linked folders: links are made again, the working copy behind them is untouched');
 
+  // ---------------------------------------------------------------- in use: who has it, cancel, retry once closed
+  const sibling5 = path.join(ROOT, 'wc2.svnwt', 'app5');
+  await s.removeScope('app3', { force: true });
+  s._pickHome = () => sibling5;
+  const Z = (await s.initScope(path.join(wc2, 'trunk', 'app'), { name: 'app5' })).scope;
+  delete s._pickHome;
+  const Zt = await s.createTask(Z.id, { title: 'held' });
+  h = hold(Zt.workPath);
+  await sleep(500);
+  // a VS Code window with the worktree open answers the "releasing" event (src/ext/extension.js onReleasing)
+  const evFile = store.eventsFile();
+  const win = fs.watch(path.dirname(evFile), () => {
+    const e = store.readJson(evFile, null);
+    if (e && e.detail && e.detail.releasing) inUse.writeReply(e.detail.releasing, { folders: [Zt.workPath], terminals: [{ name: 'pwsh', pid: h.pid }] });
+  });
+  const asked = [];
+  await assert.rejects(new Service().relocateScope('app5', { onRenameBlocked: async (b) => { asked.push(b); return undefined; } }), (e) => e.cancelled === true);
+  assert.strictEqual(asked.length, 1);
+  assert.deepStrictEqual(asked[0].holders.windows.map((w) => w.folders), [[Zt.workPath]], JSON.stringify(asked[0]));
+  assert(!asked[0].holders.processes.some((p) => p.pid === h.pid), 'a VS Code terminal is not listed twice');
+  s = new Service();
+  assert.strictEqual(s.resolveScope('app5').home, sibling5, 'cancelled: the scope stays where it was');
+  assert(!fs.existsSync(path.join(process.env.SVNWT_HOME, 'relocate-app5.json')));
+  win.close();
+  fs.rmSync(path.join(process.env.SVNWT_HOME, 'releasing'), { recursive: true, force: true });
+  const steps5 = [];
+  let asked5 = null;
+  const mv5 = await new Service().relocateScope('app5', {
+    onStep: (m) => steps5.push(m),
+    onRenameBlocked: async (b) => { asked5 = b; await h.release(); return 'retry'; },
+  });
+  assert(asked5 && asked5.holders.processes.some((p) => p.pid === h.pid && p.how === 'cwd'), JSON.stringify(asked5));
+  assert.strictEqual(mv5.how, 'rename', `closed, then tried again: renamed, not copied ${JSON.stringify(mv5)} ${steps5.join(' | ')}`);
+  assert(!steps5.some((m) => /복사/.test(m)), steps5.join(' | '));
+  assert.strictEqual(new Service().resolveTask(Zt.id).task.workPath.toLowerCase().startsWith(mv5.home.toLowerCase()), true);
+  ok('folder in use: the process and the VS Code window holding it are named; cancel keeps it, retry renames it');
+
   // ---------------------------------------------------------------- VS Code closed in the middle of a move
   const sibling4 = path.join(ROOT, 'wc2.svnwt', 'app4');
-  await s.removeScope('app3', { force: true });
+  s = new Service();
+  await s.removeScope('app5', { force: true });
   s._pickHome = () => sibling4;
   const X = (await s.initScope(path.join(wc2, 'trunk', 'common'), { name: 'app4' })).scope;
   delete s._pickHome;

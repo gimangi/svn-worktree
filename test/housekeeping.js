@@ -27,7 +27,7 @@ function setup({ settings = {} } = {}) {
   const folders = [];
   const terminals = [];
   const folderEvents = [];
-  const ask = (kind) => (message, ...rest) => new Promise((resolve) => { asked.push({ message, buttons: rest.filter((x) => typeof x === 'string'), answer: resolve, kind }); });
+  const ask = (kind) => (message, ...rest) => new Promise((resolve) => { asked.push({ message, buttons: rest.filter((x) => typeof x === 'string'), opts: rest.find((x) => x && typeof x === 'object') || {}, answer: resolve, kind }); });
   const vscode = {
     ConfigurationTarget: { Global: 1 },
     Uri: { file: (p) => ({ scheme: 'file', fsPath: p }) },
@@ -57,10 +57,15 @@ function setup({ settings = {} } = {}) {
     storageRoot: () => svc.root,
     setStorageRoot: async (dir) => { calls.storage.push(dir); if (/inside-wc/.test(dir)) throw new Error('저장 폴더는 SVN working copy 밖이어야 합니다.'); return { storageRoot: dir || svc.root, changed: !!dir }; },
     misplacedScopes: () => svc.misplaced,
-    relocateScope: async (id) => {
+    relocateScope: async (id, opts = {}) => {
       calls.relocate.push({ id, foldersAtThatTime: folders.map((f) => f.uri.fsPath) });
       const s = svc.misplaced.find((x) => x.id === id);
       if (s.fails) throw new Error('복사 실패');
+      if (s.holders) {
+        const a = await opts.onRenameBlocked({ code: 'EPERM', holders: s.holders });
+        calls.relocate[calls.relocate.length - 1].answer = a;
+        if (a !== 'retry' && a !== 'copy') throw Object.assign(new Error('저장 위치를 옮기지 않았습니다. 원래 위치를 그대로 씁니다.'), { cancelled: true });
+      }
       svc.misplaced = svc.misplaced.filter((x) => x.id !== id);
       return { scope: id, moved: true, from: s.home, home: path.join(svc.root, id), how: 'rename', oldLeft: false };
     },
@@ -229,6 +234,33 @@ async function main() {
     assert(x.asked.some((a) => a.kind === 'error' && /복사 실패/.test(a.message)));
     assert.deepStrictEqual(x.folders.map((f) => f.uri.fsPath), [path.join(ROOT, 'wc.svnwt', 'first', 'wt', '1-a'), path.join(home, 'wt', '2-b')], 'a failed move puts the folder back where it was');
     ok('move refused or failed: said why, the window is as before');
+  }
+  {
+    const x = setup();
+    const home = path.join(ROOT, 'wc.svnwt', 'held');
+    const holders = {
+      windows: [{ pid: 11, folders: [path.join(home, 'wt', '4-c')], terminals: [{ name: 'pwsh', pid: 12 }] }],
+      processes: [{ pid: 13, name: 'devenv.exe', how: 'file', detail: 'Microsoft Visual Studio 2022' }, { pid: 14, name: 'cmd.exe', how: 'cwd', detail: path.join(home, 'wt', '4-c') }],
+    };
+    x.svc.misplaced = [{ id: 'held', name: 'held', home, insideWc: null, blocked: null, holders }];
+    const p = x.hk.relocate(['held']);
+    await settle();
+    const q = x.asked.find((a) => a.kind === 'warn');
+    assert(q && /held: 다른 프로그램이 svnwt 데이터 폴더를 쓰고 있습니다/.test(q.message), JSON.stringify(x.asked));
+    assert.deepStrictEqual(q.buttons, ['다시 시도', '복사해서 옮기기']);
+    assert.strictEqual(q.opts.modal, true);
+    assert.deepStrictEqual(q.opts.detail.split('\n\n')[0].split('\n'), ['VS Code 창: 4-c', 'VS Code 터미널: pwsh', 'Microsoft Visual Studio 2022 (PID 13)', 'cmd.exe (PID 14)']);
+    q.answer(undefined); // the modal's 취소
+    await p;
+    assert.strictEqual(x.calls.relocate[0].answer, null);
+    assert(!x.asked.some((a) => a.kind === 'error'), 'cancelled: no error');
+    x.svc.misplaced[0].holders = holders;
+    const p2 = x.hk.relocate(['held']);
+    await settle();
+    x.asked.filter((a) => a.kind === 'warn')[1].answer('다시 시도');
+    await p2;
+    assert.strictEqual(x.calls.relocate[1].answer, 'retry');
+    ok('folder in use: asked with retry / copy, cancel says nothing more');
   }
 
   fs.rmSync(ROOT, { recursive: true, force: true });

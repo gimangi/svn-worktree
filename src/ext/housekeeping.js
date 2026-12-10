@@ -125,6 +125,20 @@ function createHousekeeping({ vscode, service, isInside, log, refreshAll, withSt
     }
   }
 
+  /** The scope folder is still in use after a few tries: say by what, then retry once it is closed, or copy. */
+  async function askBlocked(cur, { holders }) {
+    const lines = [];
+    for (const w of holders.windows) {
+      for (const f of w.folders) lines.push(`VS Code 창: ${path.basename(f)}`);
+      for (const t of w.terminals) lines.push(`VS Code 터미널: ${t.name}`);
+    }
+    for (const p of holders.processes) lines.push(`${p.how === 'file' && p.detail ? p.detail : p.name} (PID ${p.pid})`);
+    const shown = lines.length > 8 ? [...lines.slice(0, 7), `외 ${lines.length - 7}개`] : lines;
+    const detail = `${shown.length ? shown.join('\n') : '사용 중인 프로그램을 찾지 못했습니다.'}\n\n닫고 다시 시도하면 바로 옮겨집니다. 복사는 크기에 따라 몇 분 걸립니다.`;
+    const a = await vscode.window.showWarningMessage(`${cur.name || cur.id}: 다른 프로그램이 svnwt 데이터 폴더를 쓰고 있습니다.`, { modal: true, detail }, '다시 시도', '복사해서 옮기기');
+    return a === '다시 시도' ? 'retry' : a === '복사해서 옮기기' ? 'copy' : null;
+  }
+
   /** Move the given scopes' data to the storage folder, one after another. */
   async function relocate(ids) {
     const moved = [];
@@ -151,10 +165,10 @@ function createHousekeeping({ vscode, service, isInside, log, refreshAll, withSt
       };
       let r;
       try {
-        r = await withSteps(`${cur.name || id}: svnwt 데이터를 옮기는 중…`, false, () => service.relocateScope(id));
+        r = await withSteps(`${cur.name || id}: svnwt 데이터를 옮기는 중…`, false, () => service.relocateScope(id, { onRenameBlocked: (b) => askBlocked(cur, b) }));
       } catch (e) {
         await addBack((p) => p);
-        vscode.window.showErrorMessage(e.message);
+        if (!e.cancelled) vscode.window.showErrorMessage(e.message);
         continue;
       }
       if (!r.moved) { await addBack((p) => p); continue; }

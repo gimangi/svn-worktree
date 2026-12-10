@@ -5,6 +5,12 @@ const path = require('path');
 
 const SCHEME = 'svnwt-git';
 
+function within(p, dir) {
+  const a = path.resolve(p).toLowerCase();
+  const b = path.resolve(dir).toLowerCase().replace(/[\\/]+$/, '');
+  return a === b || a.startsWith(b + path.sep);
+}
+
 /**
  * Read-only file system exposing git blobs: svnwt-git:/<scopeId>/<rev>/<rel path>
  * rev "empty" => empty file (added/deleted side of a diff).
@@ -112,10 +118,12 @@ class GitFs {
     const key = this._key(uri);
     let f = this.following.get(key);
     if (f) { f.uri = uri; return f; }
-    f = { uri, watcher: null, timer: null, refs: 0 };
+    const dir = path.dirname(file);
+    f = { uri, dir, watcher: null, timer: null, refs: 0 };
+    if (this._paused && Date.now() < this._paused.until && within(dir, this._paused.dir)) return f; // being moved: see release
     const name = path.basename(file).toLowerCase();
     try {
-      f.watcher = fs.watch(path.dirname(file), { persistent: false }, (_ev, changed) => {
+      f.watcher = fs.watch(dir, { persistent: false }, (_ev, changed) => {
         if (changed && String(changed).toLowerCase() !== name) return;
         clearTimeout(f.timer);
         f.timer = setTimeout(() => {
@@ -141,6 +149,20 @@ class GitFs {
     clearTimeout(f.timer);
     if (f.watcher) try { f.watcher.close(); } catch (_) { /* closed */ }
     return false;
+  }
+
+  /**
+   * A scope folder is about to be renamed (relocateScope): a folder watch inside it keeps Windows from renaming it.
+   * Stop those watches and start none there for a minute; the next read after the move watches the new path.
+   */
+  release(dir) {
+    this._paused = { dir, until: Date.now() + 60 * 1000 };
+    for (const [k, f] of this.following) {
+      if (!f.dir || !within(f.dir, dir)) continue;
+      clearTimeout(f.timer);
+      if (f.watcher) try { f.watcher.close(); } catch (_) { /* closed */ }
+      this.following.delete(k);
+    }
   }
 
   /** Blobs never change. A worktree file: see _follow. */
