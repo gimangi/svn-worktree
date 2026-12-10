@@ -11,6 +11,7 @@ require('../hide-windows');
  * 3. A new commit to one block of a marked file: 확인 후 바뀜, "바뀐 부분" opens the diff since the mark; the other
  *    blocks stay read, so reading the changed one marks the file again.
  * 4. 커밋 준비 with files left asks first; the review comment shows on its file row.
+ * 5. Alt+↓ past the last file: with every file 확인함 it asks "모두 확인했습니다" (Enter = 리뷰 닫기), else only goes around.
  */
 const fs = require('fs');
 const os = require('os');
@@ -347,6 +348,50 @@ async function main() {
     await sleep(500);
     const prepared = await d.webview(`(doc) => doc.querySelector('.next-title').textContent`, 8000, P);
     check('Esc on that question: nothing prepared', !/커밋 준비됨/.test(prepared), prepared);
+
+    // ---------------------------------------------------------------- 5. Alt+↓ around to the first file
+    const lastFile = files[files.length - 1];
+    const pick = () => d.eval(`(() => { const w = document.querySelector('.quick-input-widget'); if (!w || w.style.display === 'none') return ''; const t = w.querySelector('.quick-input-title'); return (t ? t.textContent : '') + ' | ' + [...w.querySelectorAll('.monaco-list-row')].map((r) => r.textContent.trim()).join(' / '); })()`);
+    /** Alt+↓ until the diff of the first file is in front. */
+    const around = async () => {
+      await focusDiff();
+      for (let i = 0; i < 15; i++) {
+        await d.key('ArrowDown', { alt: true });
+        for (let k = 0; k < 4; k++) { await sleep(250); if (/ 1\/4\)/.test(await diffTab())) return true; }
+      }
+      return false;
+    };
+    // files left (two holds): around as before, nothing asked
+    await openFile(lastFile);
+    let came = await around();
+    await sleep(800);
+    let asked = await pick();
+    check('Alt+↓ past the last file with files left: the first file, no question', came && asked === '' && /첫 파일로 돌아왔습니다/.test(await status()), asked);
+    await backToReview();
+    await clickRow(NOTE, 'td.vck');
+    await untilRows((x) => stateOf(x, NOTE) === 'ok', 'the hold of the note turned into 확인');
+    await clickRow(MAIN, 'td.vck');
+    await untilRows((x) => x.every((y) => /v-ok/.test(y.cls)), 'every file 확인함');
+    // every file 확인함: the same key asks, with 리뷰 닫기 first
+    await openFile(lastFile);
+    came = await around();
+    for (let i = 0; i < 20 && !(asked = await pick()); i++) await sleep(250);
+    check('Alt+↓ past the last file with every file 확인함: "모두 확인했습니다", 리뷰 닫기 first', came && new RegExp(`#${task.no} 모두 확인했습니다 \\| .*리뷰 닫기 / .*리뷰 화면으로`).test(asked), asked);
+    await shot('5-all-done');
+    // Alt+↓ again: the question goes away and the diff moves on
+    await d.key('ArrowDown', { alt: true });
+    let tabNow = '';
+    for (let i = 0; i < 20 && !/ 2\/4\)/.test(tabNow); i++) { await sleep(250); tabNow = await diffTab(); }
+    asked = await pick();
+    check('Alt+↓ on the question: it goes away, the diff moves on to the next file', asked === '' && / 2\/4\)/.test(tabNow), `${tabNow} · ${asked}`);
+    // around once more, Enter at once: the diff and the review are closed
+    came = await around();
+    for (let i = 0; i < 20 && !(asked = await pick()); i++) await sleep(250);
+    await d.key('Enter');
+    const taskTabs = () => d.eval(`[...document.querySelectorAll('.tabs-container .tab')].map((t) => t.getAttribute('aria-label') || '').filter((l) => /#${task.no}[ )]/.test(l))`);
+    let left = await taskTabs();
+    for (let i = 0; i < 20 && left.length; i++) { await sleep(250); left = await taskTabs(); }
+    check('Enter on the question: the diff and the review are closed', came && !!asked && left.length === 0 && (await pick()) === '', left.join(' / '));
   } catch (e) {
     await shot('error');
     check('ran to the end', false, e.message.split('\n')[0]);

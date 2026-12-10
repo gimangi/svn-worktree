@@ -381,6 +381,16 @@ async function confirmLeft(t) {
   } catch (_) { return true; }
 }
 
+/** Every file of the task is 확인함 (the status bar's 모두 확인함). Not an archived task: it has no marks. */
+async function allViewed(taskId) {
+  try {
+    const r = await rangeOf(taskId);
+    if (r.task.status === 'archived' || !r.files.length) return false;
+    const n = sumOf(taskId, r.files).n;
+    return n.ok === n.total;
+  } catch (_) { return false; }
+}
+
 /**
  * reg: extension.js's command registration. lend: { service, nav, syncNav, step, openDiff, isTaskDiff, openChanges,
  * askRequestText, sendTaskRequest, refreshTree }.
@@ -426,4 +436,4 @@ function register(ctx, reg, lend) {
   onDiff();
 }
 
-module.exports = { register, onDiff, confirmLeft, counts, isLow };
+module.exports = { register, onDiff, confirmLeft, allViewed, counts, isLow };

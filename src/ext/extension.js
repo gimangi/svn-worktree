@@ -703,8 +703,49 @@ async function moveDiffToNewWindow() {
   }
 }
 
+/**
+ * "모두 확인했습니다": Alt+↓ / Alt+Shift+↓ came around to the first file and every file of the task is 확인함.
+ * A list whose first row is 리뷰 닫기, so Enter closes the review at once. Alt+↓ / Alt+↑ go on in the diff
+ * (their keys also fire while the list has the focus: stepChange / stepDiff take the list away first).
+ */
+let doneAsk = null;
+function hideDoneAsk() { if (doneAsk) doneAsk.hide(); }
+function offerCloseReview(taskId) {
+  hideDoneAsk();
+  let task;
+  try { task = service.resolveTask(taskId).task; } catch (_) { return; }
+  const qp = vscode.window.createQuickPick();
+  doneAsk = qp;
+  qp.title = `#${task.no} 모두 확인했습니다`;
+  qp.placeholder = 'Alt+↓: 계속 보기';
+  qp.items = [
+    { label: '$(close) 리뷰 닫기', run: () => closeReviewOf(task.id) },
+    { label: '$(git-pull-request) 리뷰 화면으로', run: () => ReviewPanel.show(ctxApi, task.id, {}) },
+  ];
+  qp.onDidAccept(() => {
+    const it = qp.selectedItems[0] || qp.activeItems[0];
+    qp.hide();
+    if (it) Promise.resolve().then(() => it.run()).catch((e) => log('리뷰 닫기: ' + e.message));
+  });
+  qp.onDidHide(() => { if (doneAsk === qp) doneAsk = null; qp.dispose(); });
+  qp.show();
+}
+/** 리뷰 닫기: the task's review, its diff tabs (not one with unsaved edits) and its multi-file diffs. */
+async function closeReviewOf(taskId) {
+  const { scope, task } = service.resolveTask(taskId);
+  const mine = (tab) => {
+    const k = taskDiffOf(tab);
+    if (k) return k.scopeId === scope.id && k.no === String(task.no) && !tab.isDirty;
+    return changesTaskOf(tab) === task.id;
+  };
+  for (const p of new Set([...ReviewPanel.panels.values(), ReviewPanel.preview])) if (p && !p.disposed && p.taskId === task.id) p.panel.dispose();
+  const tabs = vscode.window.tabGroups.all.flatMap((g) => g.tabs.filter(mine));
+  if (tabs.length) await vscode.window.tabGroups.close(tabs);
+}
+
 /** 이전/다음 파일. edge: put the cursor on that file's 'first' / 'last' change (change walking across files). */
 async function stepDiff(delta, edge) {
+  hideDoneAsk();
   // in a multi-file diff every file is on the page: never jump from it to the single diff that was open before
   if (changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab)) return;
   await syncDiffNav();
@@ -726,8 +767,11 @@ async function stepDiff(delta, edge) {
     { preview: true, viewColumn: home ? home.viewColumn : vscode.ViewColumn.Active });
   if (right.scheme === 'file') unsaved.warnStale({ uri: right }, { force: true });
   updateDiffNavContext();
-  if (n > 1 && ((delta > 0 && i === 0) || (delta < 0 && i === n - 1))) vscode.window.setStatusBarMessage(delta > 0 ? '첫 파일로 돌아왔습니다.' : '마지막 파일로 넘어갔습니다.', 3000);
+  const around = delta > 0 && i === 0; // past the last file
+  const done = around && await viewedUi.allViewed(task.id);
+  if (!done && n > 1 && (around || (delta < 0 && i === n - 1))) vscode.window.setStatusBarMessage(delta > 0 ? '첫 파일로 돌아왔습니다.' : '마지막 파일로 넘어갔습니다.', 3000);
   if (edge) await gotoChange(edge, hunks);
+  if (done) offerCloseReview(task.id);
 }
 
 /** The diff's text editor that has the focus (either side), once the diff opened. */
@@ -755,6 +799,7 @@ async function gotoChange(edge, pending) {
 }
 /** 다음/이전 변경 (Alt+↓ / Alt+↑): past the last change of a file it continues in the next file. */
 async function stepChange(delta) {
+  hideDoneAsk();
   if (!(await syncDiffNav())) return;
   const ed = await diffEditor();
   const hunks = await changesOf(diffNav);
@@ -766,7 +811,11 @@ async function stepChange(delta) {
       ? (diffNav.fresh && at(hunks[0]) <= cur ? hunks[0] : hunks.find((h) => at(h) > cur))
       : hunks.slice().reverse().find((h) => at(h) < cur);
     if (target) { revealChange(ed, target); return; }
-    if (diffNav.files.length < 2) { revealChange(ed, delta > 0 ? hunks[0] : hunks[hunks.length - 1]); return; }
+    if (diffNav.files.length < 2) {
+      revealChange(ed, delta > 0 ? hunks[0] : hunks[hunks.length - 1]);
+      if (delta > 0 && await viewedUi.allViewed(diffNav.taskId)) offerCloseReview(diffNav.taskId);
+      return;
+    }
   }
   await stepDiff(delta, delta > 0 ? 'first' : 'last');
 }
