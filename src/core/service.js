@@ -1619,8 +1619,14 @@ class Service {
     // data folders of svnwt itself (a scope kept inside this working copy by an older version): never listed as a
     // local change, so "다른 로컬 변경 정리" cannot delete another scope's repository and worktrees
     const own = this.listScopes().map((s) => s.home).filter(Boolean);
+    // files and folders 자동 반영 put there (src/core/live.js): svnwt's, not left over
+    const live = new Set();
+    for (const t of Object.values((store.readJson(path.join(scope.home, 'live.json'), null) || {}).tasks || {})) {
+      for (const p of [...Object.keys(t.files || {}), ...(t.dirs || [])]) live.add(p.toLowerCase());
+    }
     for (const e of await svn.status(scope.svnPath)) {
       if (!CHANGED.includes(e.item) && e.props !== 'modified') continue;
+      if (live.size && live.has(relPosix(scope.svnPath, e.path).toLowerCase())) continue;
       if (e.item === 'unversioned' && own.some((h) => isInside(h, e.path) || isInside(e.path, h))) continue;
       if (key(e.path) === key(scope.svnPath) && e.item !== 'modified' && e.props !== 'modified') continue;
       const byList = e.changelist ? byCl.get(e.changelist) : null;

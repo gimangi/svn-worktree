@@ -151,7 +151,7 @@ async function main() {
     rules: [{ id: 'r1' }, { id: 'r2' }],
     commit: { demo: { task: '2-t' } },
   });
-  assert.deepStrictEqual(scopeWcState(svc, 'demo'), { local: null, commit: { task: '2-t' } });
+  assert.deepStrictEqual(scopeWcState(svc, 'demo'), { local: null, commit: { task: '2-t' }, live: null });
   rows = taskListRows(svc);
   assert.deepStrictEqual(rows.map((x) => (x.kind === 'task' ? `${x.label} | ${x.description}` : x.kind === 'separator' ? `--${x.label}` : `${x.command}${x.description ? ' | ' + x.description : ''}`)), [
     '--demo · SVN r7',

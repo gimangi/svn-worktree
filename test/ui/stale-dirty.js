@@ -74,7 +74,7 @@ function launch(folder) {
   fs.mkdirSync(user, { recursive: true });
   fs.writeFileSync(path.join(user, 'settings.json'), JSON.stringify({
     'workbench.startupEditor': 'none', 'security.workspace.trust.enabled': false, 'telemetry.telemetryLevel': 'off', 'update.mode': 'none',
-    'extensions.autoCheckUpdates': false, 'window.restoreWindows': 'none', 'svnwt.svnWatch': false, 'extensions.ignoreRecommendations': true,
+    'extensions.autoCheckUpdates': false, 'window.restoreWindows': 'none', 'svnwt.svnWatch': false, 'svnwt.localApply.live': false, 'extensions.ignoreRecommendations': true,
     'git.openRepositoryInParentFolders': 'never', 'chat.commandCenter.enabled': false, 'files.autoSave': 'off', 'files.hotExit': 'off', 'window.dialogStyle': 'custom',
   }, null, 2));
   const env = { ...process.env };

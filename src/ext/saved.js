@@ -8,13 +8,14 @@ const fs = require('fs');
 const path = require('path');
 
 const SCHEME = 'svnwt-saved';
-const KIND = { test: '로컬 반영', commit: '커밋 준비', overwrite: 'changelist 만들기', discard: '변경 버리기', replaced: '보관본 꺼내기' };
+const KIND = { test: '로컬 반영', commit: '커밋 준비', overwrite: 'changelist 만들기', discard: '변경 버리기', replaced: '보관본 꺼내기', live: '자동 반영' };
 const KIND_TIP = {
   test: '로컬 반영을 되돌릴 때 원래 자리로 돌려놓지 못한 로컬 변경',
   commit: '커밋 준비를 끝낼 때 원래 자리로 돌려놓지 못한 로컬 변경',
   overwrite: 'changelist를 만들 때 작업 내용으로 덮어쓴 파일의 원래 내용',
   discard: '버린 로컬 변경',
   replaced: '보관본을 꺼낼 때 덮어쓴 working copy 내용',
+  live: '자동 반영에서 뺄 때 working copy에서 고쳐져 있던 작업 파일',
 };
 const ITEM_ICON = { added: 'diff-added', unversioned: 'diff-added', deleted: 'diff-removed', missing: 'diff-removed' };
 

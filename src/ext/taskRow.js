@@ -5,6 +5,7 @@
  * No `vscode` here (test/agents-window.js).
  */
 const viewed = require('../core/viewed');
+const { liveRecord } = require('../core/live');
 const STATUS_LABEL = {
   active: '진행 중',
   landed: '커밋 대기',
@@ -37,9 +38,11 @@ function stateLabel(t, { local = null, prepared = false } = {}) {
 function scopeWcState(service, scopeId) {
   let local = null;
   let commit = null;
+  let live = null;
   try { local = service.testState(scopeId); } catch (_) { /* none */ }
   try { commit = service.commitState(scopeId); } catch (_) { /* none */ }
-  return { local, commit };
+  try { live = liveRecord(service.resolveScope(scopeId)); } catch (_) { /* none */ }
+  return { local, commit, live };
 }
 
 /**
@@ -50,7 +53,7 @@ function scopeWcState(service, scopeId) {
  * @returns {{state:string, label:string, description:string, icon:string[], contextValue:string}}
  *   contextValue: task.<state>[.empty][.busy][.leftovers][.waiting][.running] (the menus in package.json match on it)
  */
-function taskRow(service, scope, t, tasks, { local, commit }) {
+function taskRow(service, scope, t, tasks, { local, commit, live = null }) {
   const onWc = (local && local.task) || (commit && commit.task) || null;
   const mineLocal = local && local.task === t.id ? local : null;
   const prepared = !mineLocal && !!commit && commit.task === t.id;
@@ -59,6 +62,12 @@ function taskRow(service, scope, t, tasks, { local, commit }) {
   const label = stateLabel(t, { local: mineLocal, prepared });
   const nFiles = t.landed && t.landed.files ? t.landed.files.length : null;
   let description = label + (state === 'landed' && nFiles !== null ? ` · ${nFiles}파일` : '') + (mineLocal && mineLocal.ready && mineLocal.by === 'agent' ? ' · 에이전트 테스트' : '');
+  // 자동 반영 (src/core/live.js): on the working copy with the other tasks, or kept out by a collision
+  if (live && t.status === 'active' && !mineLocal && !prepared) {
+    const out = live.out && live.out[t.id];
+    if (live.tasks && live.tasks[t.id]) description += ' · 로컬 반영됨';
+    else if (out && out.by !== 'user') description += ` · 충돌: ${out.with.map((w) => (w === 'local' ? '로컬 변경' : `#${(tasks.find((x) => x.id === w) || {}).no || '?'}`)).join(', ')}`;
+  }
   // how far the user got reading the diff (확인 / 보류, counted by the review: src/core/viewed.js)
   if (open) {
     try {

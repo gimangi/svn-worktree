@@ -15,6 +15,8 @@ const setup = require('./setup');
 const { setupAgent } = require('./agentUi');
 const { createSvnWatch } = require('./svnWatch');
 const { createLocalApply } = require('./localApply');
+const { createLiveUi } = require('./live');
+const { createLive } = require('../core/live');
 const { createSaved } = require('./saved');
 const { createCappedOutput } = require('./output');
 const { createMemoryGuard } = require('./memoryGuard');
@@ -40,6 +42,7 @@ let service;
 let svnWatch = null;
 let housekeeping = null; // 남은 worktree 정리, 저장 위치 이동, 커밋 완료 작업 보관 (src/ext/housekeeping.js)
 let localApply = null; // 로컬 반영 (src/ext/localApply.js)
+let liveUi = null; // 자동 반영 (src/ext/live.js)
 let saved = null; // 보관본 list (src/ext/saved.js)
 /** The 보관본 a flow just left in `dir` (stash/…, backups/…, discarded/…). */
 const showSaved = (scopeId, dir) => (saved ? saved.showFolder(scopeId, dir) : undefined);
@@ -2618,6 +2621,7 @@ function watchEvents(ctx) {
     service.harvestExamples().catch((e) => log(`리뷰 예시: ${e.message}`)); // committed tasks -> examples (once each)
     unsaved.warnStale();
     if (localApply) localApply.tick();
+    if (liveUi) liveUi.tick();
     try { await autoAddWorktrees(ctx); } catch (e) { log(`autoAdd: ${e.message}`); }
   };
   const fire = () => {
@@ -2842,8 +2846,10 @@ async function activate(ctx) {
   };
   svnWatch = createSvnWatch({ vscode, service, refreshAll, log, onCommitted });
   if (!process.env.SVNWT_NO_SVN_WATCH) svnWatch.start(ctx);
-  localApply = createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch: watchExternalCommit, explainBlocked, attachToChat, saveUnsavedFor, unlessStale, taskState });
+  localApply = createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch: watchExternalCommit, explainBlocked, attachToChat, saveUnsavedFor, unlessStale, taskState, liveFirst: (t) => (liveUi ? liveUi.applyFirst(t) : false) });
   localApply.start(ctx);
+  liveUi = createLiveUi({ vscode, service, live: createLive(service), refreshAll, log, output, withCancel, unlessStale, applyLegacy: (t) => localApply.applyLocal(t, { legacy: true }) });
+  liveUi.start(ctx);
   saved = createSaved({ vscode, service, refreshAll, log, saveUnsavedFor });
   saved.start(ctx);
   tree.saved = saved;

@@ -9,7 +9,7 @@
  */
 const path = require('path');
 
-function createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch, explainBlocked, attachToChat, saveUnsavedFor, unlessStale, taskState }) {
+function createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch, explainBlocked, attachToChat, saveUnsavedFor, unlessStale, taskState, liveFirst = null }) {
   let item = null;
   let timer = null;
   let busy = false;
@@ -150,8 +150,10 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
   }
 
   /** "이 작업을 로컬에 반영" (the user's own: not asked again). Already applied at an older commit: re-apply. */
-  async function applyLocal(t) {
+  // With 자동 반영 on, this is a switch to the task (src/ext/live.js); `legacy`: the 로컬 반영 that sets local changes aside.
+  async function applyLocal(t, { legacy = false } = {}) {
     if (!t) return undefined;
+    if (!legacy && liveFirst && (await liveFirst(t))) return undefined;
     const pending = service.pendingCommits().find((m) => m.kind === 'stash' && service.resolveTask(m.task).task.scopeId === t.scopeId);
     if (pending) { vscode.window.showWarningMessage(`#${service.resolveTask(pending.task).task.no} 작업이 커밋 준비된 상태입니다. 커밋하거나 커밋 준비를 취소한 뒤 반영하세요.`); return undefined; }
     const st = stateOf(t);
