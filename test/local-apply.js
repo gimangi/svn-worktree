@@ -113,6 +113,95 @@ async function main() {
   execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Remove-Item -LiteralPath $env:T -Recurse -Force'], { env: { ...process.env, T: sites }, stdio: 'ignore' });
   s.setLocalBuild(scope.id, null);
   ok('build: several .sln at any depth below the scope found; the ones holding the changes, else all, built in turn');
+
+  // 3c) IIS (w3wp.exe) holding the site's DLLs: app_offline.htm while MSBuild retries, the build goes through
+  const iis = require('../src/core/iisUnlock');
+  const proj = path.join(app, 'Web.csproj');
+  const TARGETS = 'C:\\Program Files\\Microsoft Visual Studio\\18\\Professional\\MSBuild\\Current\\Bin\\Microsoft.Common.CurrentVersion.targets(4807,5)';
+  const en = iis.parseLock(`${TARGETS}: warning MSB3026: Could not copy "obj\\Debug\\Web.dll" to "bin\\Web.dll". Beginning retry 1 in 1000ms. The process cannot access the file '${app}\\bin\\Web.dll' because it is being used by another process. The file is locked by: "IIS Worker Process (4321), Microsoft Visual Studio 2026 (77)" [${proj}]`, 'C:\\');
+  assert.deepStrictEqual(en, { dest: path.join(app, 'bin', 'Web.dll'), project: proj, lockers: [{ name: 'IIS Worker Process', pid: 4321 }, { name: 'Microsoft Visual Studio 2026', pid: 77 }] });
+  const ko = iis.parseLock(`  ${TARGETS}: error MSB3027: "obj\\Debug\\Web.dll"을(를) "bin\\Debug\\net8.0\\Web.dll"(으)로 복사할 수 없습니다. 재시도 횟수 10을(를) 초과했습니다. 실패했습니다. 파일이 "w3wp.exe (1234)"에 의해 잠겨 있습니다. [${proj}]`, 'C:\\');
+  assert.deepStrictEqual(ko && [ko.dest, ko.lockers[0].name], [path.join(app, 'bin', 'Debug', 'net8.0', 'Web.dll'), 'w3wp.exe']);
+  const old = iis.parseLock(`${TARGETS}: error MSB3021: Unable to copy file "obj\\Debug\\Web.dll" to "bin\\Web.dll". The process cannot access the file 'bin\\Web.dll' because it is being used by another process. [${proj}]`, 'C:\\');
+  assert(old && old.dest === path.join(app, 'bin', 'Web.dll') && !old.lockers.length, JSON.stringify(old));
+  assert.strictEqual(iis.parseLock(`${TARGETS}: error CS1002: ; expected [${proj}]`, 'C:\\'), null);
+  ok('IIS lock: MSB3021 / MSB3026 / MSB3027 lines (English, Korean, without a locker) give the locked file and who holds it');
+
+  const fakeJs = path.join(ROOT, 'fake-locked-build.js');
+  const runs = path.join(ROOT, 'fake-runs.log');
+  fs.writeFileSync(fakeJs, `
+const fs = require('fs'); const path = require('path');
+const [mode, proj, rel, site] = process.argv.slice(2);
+const off = () => fs.existsSync(path.join(site, 'app_offline.htm'));
+fs.appendFileSync(${JSON.stringify(runs)}, mode + ' offline=' + off() + '\\n');
+const T = ${JSON.stringify(TARGETS)};
+const who = mode === 'vs' ? 'Microsoft Visual Studio 2026 (999999)' : 'IIS Worker Process (999999)';
+const msg = (kind, code) => T + ': ' + kind + ' ' + code + ': Could not copy "obj\\\\Debug\\\\Web.dll" to "' + rel + '". The file is locked by: "' + who + '" [' + proj + ']';
+if (off()) { console.log('copied'); process.exit(0); }
+if (mode !== 'retry') { console.log(msg('error', 'MSB3027')); process.exit(1); }
+console.log(msg('warning', 'MSB3026'));
+const t0 = Date.now();
+const iv = setInterval(() => {
+  if (off()) { clearInterval(iv); console.log('copied after retry'); process.exit(0); }
+  if (Date.now() - t0 > 8000) { clearInterval(iv); console.log(msg('error', 'MSB3027')); process.exit(1); }
+}, 100);
+`);
+  const fakeBuild = async (mode, rel = 'bin\\Web.dll', site = app) => {
+    fs.rmSync(runs, { force: true });
+    s.setLocalBuild(scope.id, `"${process.execPath}" "${fakeJs}" ${mode} "${proj}" ${rel} "${site}"`);
+    const b = await s.runLocalBuild(scope.id);
+    return { b, runs: fs.existsSync(runs) ? R(runs).trim().split('\n') : [] };
+  };
+  const forget = () => { const sc = s.resolveScope(scope.id); delete sc.localBuildOffline; s._saveScope(sc); };
+  const offFile = path.join(app, 'app_offline.htm');
+  const leftRecords = () => fs.readdirSync(s.resolveScope(scope.id).home).filter((x) => /^app-offline-/.test(x));
+
+  let fb = await fakeBuild('retry');
+  assert(fb.b.ok && fb.runs.length === 1, JSON.stringify(fb));
+  assert(fb.b.tail.some((l) => /IIS 사이트를 빌드 동안 내림/.test(l)) && fb.b.tail.includes('copied after retry'), JSON.stringify(fb.b.tail));
+  assert.deepStrictEqual(fb.b.iisOffline, [app]);
+  assert(!fs.existsSync(offFile) && !leftRecords().length, 'site back up after the build');
+  assert.deepStrictEqual(s.resolveScope(scope.id).localBuildOffline, [app], 'the site folder is remembered');
+  ok('IIS lock while MSBuild retries: the site goes down (app_offline.htm), the same build goes through, the site is back up');
+
+  fb = await fakeBuild('fail');
+  assert(fb.b.ok && fb.runs.length === 1 && fb.runs[0] === 'fail offline=true', JSON.stringify(fb));
+  assert(!fs.existsSync(offFile));
+  ok('IIS lock next time: the remembered site goes down before the build, no retry needed');
+
+  forget();
+  fb = await fakeBuild('fail');
+  assert(fb.b.ok && fb.runs.join('|') === 'fail offline=false|fail offline=true', JSON.stringify(fb));
+  assert(fb.b.tail.some((l) => /다시 빌드합니다/.test(l)), JSON.stringify(fb.b.tail));
+  assert(!fs.existsSync(offFile));
+  ok('IIS lock that failed the build anyway: built once more after the site went down');
+
+  forget();
+  const core = path.join(app, 'bin', 'Debug', 'net8.0');
+  W(path.join(core, 'web.config'), '<configuration/>\r\n');
+  fb = await fakeBuild('retry', 'bin\\Debug\\net8.0\\Web.dll', core);
+  assert(fb.b.ok, JSON.stringify(fb));
+  assert.deepStrictEqual(fb.b.iisOffline, [core, app], 'ASP.NET Core: IIS pointed at the output folder');
+  assert(!fs.existsSync(path.join(core, 'app_offline.htm')) && !fs.existsSync(offFile));
+  ok('ASP.NET Core with IIS pointed at bin\\Debug\\net8.0: that folder (its web.config) goes down too');
+
+  forget();
+  fb = await fakeBuild('vs');
+  assert(!fb.b.ok && fb.runs.length === 1 && !fb.b.iisOffline.length && !fs.existsSync(offFile), JSON.stringify(fb));
+  ok('locked by something else (Visual Studio): no site taken down, no second build');
+
+  forget();
+  W(offFile, 'user maintenance page');
+  fb = await fakeBuild('fail');
+  assert(fb.b.ok && R(offFile) === 'user maintenance page', 'the user\'s own app_offline.htm is left as it is');
+  fs.rmSync(offFile);
+  W(offFile, `<!-- ${iis.MARK} -->`);
+  fs.writeFileSync(path.join(s.resolveScope(scope.id).home, 'app-offline-999999-x.json'), JSON.stringify({ pid: 999999, files: [offFile] }));
+  assert.deepStrictEqual(s.clearAppOffline(scope.id), [offFile]);
+  assert(!fs.existsSync(offFile) && !leftRecords().length);
+  ok('app_offline.htm of a build whose process is gone is removed; the user\'s own one is never touched');
+  forget();
+  s.setLocalBuild(scope.id, null);
   delete process.env.SVNWT_MSBUILD;
   process.env.SVNWT_MSBUILD = path.join(ROOT, 'none.exe');
   const nb = await s.localApply(T.id);

@@ -23,6 +23,7 @@ const { Svn } = require('./svn');
 const env = require('./env');
 const store = require('./store');
 const inUse = require('./inUse');
+const iisUnlock = require('./iisUnlock');
 
 const BASE_BRANCH = 'svn-base';
 const BASE_REF = 'refs/heads/' + BASE_BRANCH;
@@ -4066,6 +4067,13 @@ class Service {
     const lines = [];
     let pending = Buffer.alloc(0);
     const out = fs.openSync(logFile, 'w');
+    let onLine = null;
+    const say = (l) => {
+      lines.push(l);
+      if (lines.length > 200) lines.shift();
+      try { fs.writeSync(out, l + '\r\n'); } catch (_) { /* log only */ }
+      if (onOutput) { try { onOutput(l); } catch (_) { /* ignore */ } }
+    };
     const emit = (buf, flush) => {
       pending = Buffer.concat([pending, buf]);
       const cut = flush ? pending.length : pending.lastIndexOf(0x0a) + 1;
@@ -4074,28 +4082,89 @@ class Service {
       pending = pending.subarray(cut);
       for (const l of text.split(/\r?\n/)) {
         if (!l && flush) continue;
-        lines.push(l);
-        if (lines.length > 200) lines.shift();
-        try { fs.writeSync(out, l + '\r\n'); } catch (_) { /* log only */ }
-        if (onOutput) { try { onOutput(l); } catch (_) { /* ignore */ } }
+        say(l);
+        if (onLine) { try { onLine(l); } catch (_) { /* ignore */ } }
       }
     };
-    const code = await new Promise((resolve) => {
+    let stopped = false;
+    const runOnce = () => new Promise((resolve) => {
       const child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${command}"`], { cwd: scope.svnPath, windowsHide: true, windowsVerbatimArguments: true });
       const stop = () => { try { execFile('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true }, () => {}); } catch (_) { /* gone */ } };
       const iv = setInterval(() => {
-        if ((token && token.cancelled) || Date.now() - t0 > timeoutMin * 60000) { lines.push(token && token.cancelled ? '(빌드 취소)' : `(빌드 시간 초과: ${timeoutMin}분)`); stop(); }
+        if ((token && token.cancelled) || Date.now() - t0 > timeoutMin * 60000) { stopped = true; lines.push(token && token.cancelled ? '(빌드 취소)' : `(빌드 시간 초과: ${timeoutMin}분)`); stop(); }
       }, 500);
       child.stdout.on('data', (d) => emit(d));
       child.stderr.on('data', (d) => emit(d));
       child.on('error', (e) => { lines.push(`빌드 명령 실행 실패: ${e.message}`); clearInterval(iv); resolve(-1); });
-      child.on('close', (c) => { clearInterval(iv); resolve(c === null ? -1 : c); });
+      child.on('close', (c) => { clearInterval(iv); emit(Buffer.alloc(0), true); resolve(c === null ? -1 : c); });
     });
-    emit(Buffer.alloc(0), true);
-    try { fs.closeSync(out); } catch (_) { /* ignore */ }
+
+    // IIS (w3wp.exe) holding the site's DLLs: the site goes down (app_offline.htm) while MSBuild retries the copy, and
+    // stays down for the whole build next time. A build that failed on it anyway runs once more when the files are free.
+    const offline = new iisUnlock.Offline(scope.home);
+    this.clearAppOffline(scope.id);
+    const stopAt = scope.wcRoot || scope.svnPath;
+    const sites = new Map(); // key -> folder: taken down by this build
+    const down = (dir, why) => {
+      if (sites.has(key(dir))) return;
+      sites.set(key(dir), dir);
+      if (offline.put(dir)) say(`${why}IIS 사이트를 빌드 동안 내림 (${iisUnlock.FILE}): ${dir}`);
+    };
+    const known = (scope.localBuildOffline || []).filter((d) => fs.existsSync(path.join(d, 'web.config')));
+    for (const d of known) down(d, '');
+    const locked = new Map(); // dest key -> dest held by IIS
+    const checks = [];
+    onLine = (l) => {
+      const lk = iisUnlock.parseLock(l, scope.svnPath);
+      if (!lk || locked.has(key(lk.dest)) || checks.some((c) => c.dest === key(lk.dest))) return;
+      const c = { dest: key(lk.dest) };
+      c.p = iisUnlock.heldByIis(lk).then((iis) => {
+        if (!iis) return;
+        const dirs = iisUnlock.siteDirs(lk.dest, lk.project, stopAt);
+        if (!dirs.length) { say(`IIS가 잡고 있는 파일: ${lk.dest} (web.config가 있는 사이트 폴더를 찾지 못함)`); return; }
+        locked.set(key(lk.dest), lk.dest);
+        for (const d of dirs) down(d, `IIS가 잡고 있는 파일: ${lk.dest}. `);
+      }).catch(() => {});
+      checks.push(c);
+    };
+    let code;
+    let left = [];
+    try {
+      code = await runOnce();
+      await Promise.all(checks.map((c) => c.p));
+      if (code !== 0 && locked.size && !stopped) {
+        const free = await iisUnlock.waitFree([...locked.values()], { token });
+        if (free && !stopped && !(token && token.cancelled)) {
+          say('IIS가 파일을 놓아 다시 빌드합니다.');
+          code = await runOnce();
+        } else if (!free) {
+          say(`IIS가 파일을 놓지 않습니다: ${[...locked.values()].join(', ')}. IIS 관리자에서 앱 풀을 재생한 뒤 다시 빌드하세요.`);
+        }
+      }
+    } finally {
+      onLine = null;
+      left = offline.remove();
+      try { fs.closeSync(out); } catch (_) { /* ignore */ }
+    }
+    if (left.length) this._step(`[로컬 빌드] ${iisUnlock.FILE}을 지우지 못함 (다음에 다시 시도): ${left.join(', ')}`);
+    const used = [...sites.values()];
+    if (used.some((d) => !known.some((k) => key(k) === key(d))) || known.length !== (scope.localBuildOffline || []).length) {
+      const fresh = this.resolveScope(scope.id);
+      fresh.localBuildOffline = [...new Map([...known, ...used].map((d) => [key(d), d])).values()];
+      this._saveScope(fresh);
+    }
     const ms = Date.now() - t0;
     this._step(`[로컬 빌드] ${code === 0 ? '성공' : `실패 (exit ${code})`} ${(ms / 1000).toFixed(1)}s — 로그 ${logFile}`);
-    return { ok: code === 0, code, ms, command, logFile, tail: lines.slice(-40) };
+    return { ok: code === 0, code, ms, command, logFile, tail: lines.slice(-40), iisOffline: used };
+  }
+
+  /** app_offline.htm a build left (VS Code closed or crashed while building): removed, the site is up again. */
+  clearAppOffline(scopeRef = null) {
+    const scopes = scopeRef ? [this.resolveScope(scopeRef)] : this.listScopes();
+    const removed = [];
+    for (const s of scopes) if (s.home) removed.push(...iisUnlock.clearLeftovers(s.home));
+    for (const f of removed) this._step(`[로컬 빌드] 남아 있던 ${iisUnlock.FILE} 지움: ${f}`);
+    return removed;
   }
 
   /**

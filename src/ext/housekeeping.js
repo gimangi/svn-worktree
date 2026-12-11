@@ -1,6 +1,7 @@
 'use strict';
 /**
  * Keeps svnwt's own folders from piling up, in the background (nothing to look for by hand):
+ *  - app_offline.htm a 로컬 반영 build put in an IIS site folder and could not remove (VS Code closed mid-build),
  *  - worktree folders that could not be deleted when their task was archived (a terminal, a build or an editor was
  *    still in them) are deleted once nothing uses them,
  *  - scope data an older version put next to the working copy (<working copy>.svnwt) is offered to be moved to the
@@ -38,6 +39,7 @@ function createHousekeeping({ vscode, service, isInside, log, refreshAll, withSt
       lastLeft = left;
       if (r.removed.length) refreshAll();
     } catch (e) { log(`폴더 정리: ${e.message}`); } finally { sweeping = false; }
+    try { service.clearAppOffline(); } catch (e) { log(`app_offline.htm 정리: ${e.message}`); }
   }
 
   /** Terminals started in a folder keep it from being deleted or renamed (their current directory). */
