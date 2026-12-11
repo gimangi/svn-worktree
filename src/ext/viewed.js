@@ -7,9 +7,11 @@
  *   the review comes back.
  * - blocks: the unit of the check. A change block is read once all its lines were on screen for a moment (Alt+↓/↑,
  *   scroll, minimap alike): a ✓ beside its first line and a green band beside its other lines (○ and amber while
- *   it is not), the same colours in the scroll bar. A file whose blocks
- *   are all read becomes 확인함 by itself (not a held file, not one whose mark the user took off). Review comments
- *   of the latest review show at their lines.
+ *   it is not, ‖ and purple while held), the same colours in the scroll bar. A file whose blocks are all read
+ *   becomes 확인함 by itself (not one with a held block). Review comments of the latest review show at their lines.
+ * - a block by hand: 블록 확인 / 블록 보류 / 블록 확인 취소 for the block at the cursor (the blocks of the selection;
+ *   else the one on screen nearest to the cursor): Space and Shift+Space (toggles), the title bar, the right-click
+ *   menu. A block made unread by hand is not read again while it stays on screen.
  * - 커밋 준비 asks once when files are left (only on a task where marks were used).
  */
 const vscode = require('vscode');
@@ -54,7 +56,9 @@ async function current() {
 }
 
 // ------------------------------------------------------------------ change blocks read, review comments in the diff
-let blocks = null; // { taskId, f, right (uri string), hunks, seen:Set of ids, lines:Map id->Set, timer }
+// { taskId, f, right / left (uri strings), hunks, seen / held: Sets of ids, lines: Map id->Set, skip: ids made unread by
+// hand while on screen (not read again until they left the screen), timer }
+let blocks = null;
 let deco = null; // decoration types, made in register (the icons are files of the extension)
 const commentDeco = vscode.window.createTextEditorDecorationType({
   after: { color: new vscode.ThemeColor('editorCodeLens.foreground'), margin: '0 0 0 2em', fontStyle: 'italic' },
@@ -63,6 +67,9 @@ const commentDeco = vscode.window.createTextEditorDecorationType({
 const hunkKey = (h) => h.id;
 const hunkLines = (h) => [h.new, h.new + Math.max(1, h.newLen) - 1];
 const rightEditor = () => (blocks ? vscode.window.visibleTextEditors.find((e) => e.document.uri.toString() === blocks.right) : null);
+/** Lines of a block on the right side or on the left one. */
+const sideLines = (h, left) => (left ? [h.old, h.old + Math.max(1, h.oldLen) - 1] : hunkLines(h));
+const stateOfBlock = (k) => (blocks.held.has(k) ? 'hold' : blocks.seen.has(k) ? 'ok' : 'todo');
 
 function drawBlocks() {
   const ed = rightEditor();
@@ -70,8 +77,9 @@ function drawBlocks() {
   const max = ed.document.lineCount;
   const at = (x) => Math.max(0, Math.min(max, x) - 1);
   const first = (h) => { const a = at(hunkLines(h)[0]); return new vscode.Range(a, 0, a, 0); };
-  const read = blocks.hunks.filter((h) => blocks.seen.has(hunkKey(h)));
-  const unread = blocks.hunks.filter((h) => !blocks.seen.has(hunkKey(h)));
+  const read = blocks.hunks.filter((h) => stateOfBlock(hunkKey(h)) === 'ok');
+  const unread = blocks.hunks.filter((h) => stateOfBlock(hunkKey(h)) === 'todo');
+  const held = blocks.hunks.filter((h) => stateOfBlock(hunkKey(h)) === 'hold');
   const whole = (h) => { const [a, b] = hunkLines(h).map(at); return new vscode.Range(a, 0, b, 0); };
   // the lines after the first one (which has the ✓ / ○): one range a line, the icon is drawn per range
   const rest = (hs) => hs.flatMap((h) => { const [a, b] = hunkLines(h).map(at); const r = []; for (let l = a + 1; l <= b; l++) r.push(new vscode.Range(l, 0, l, 0)); return r; });
@@ -81,16 +89,24 @@ function drawBlocks() {
   ed.setDecorations(deco.unreadBar, rest(unread));
   ed.setDecorations(deco.readRuler, read.map(whole));
   ed.setDecorations(deco.unreadRuler, unread.map(whole));
+  ed.setDecorations(deco.held, held.map(first));
+  ed.setDecorations(deco.heldBar, rest(held));
+  ed.setDecorations(deco.heldRuler, held.map(whole));
 }
 
-/** Lines of the not yet read blocks that are on screen now. */
+/** Lines of the not yet read blocks that are on screen now (not held ones, not ones made unread while on screen). */
 function addVisible(ed, only) {
   const vis = ed.visibleRanges.map((r) => [r.start.line + 1, r.end.line + 1]);
   const page = vis.reduce((n, [s, e]) => n + e - s + 1, 0);
   for (const h of blocks.hunks) {
     const k = hunkKey(h);
-    if (blocks.seen.has(k)) continue;
+    if (blocks.seen.has(k) || blocks.held.has(k)) continue;
     const [a, b] = hunkLines(h);
+    if (blocks.skip.has(k)) {
+      // made unread by hand: read again once it has left the screen and comes back
+      if (!vis.some(([s, e]) => a <= e && b >= s)) blocks.skip.delete(k);
+      continue;
+    }
     if (only === 'tall' && b - a + 1 <= page) continue;
     let got = blocks.lines.get(k);
     for (const [s, e] of vis) {
@@ -111,7 +127,7 @@ function noteVisible() {
   const fresh = blocks.hunks.filter((h) => {
     const [a, b] = hunkLines(h);
     const got = blocks.lines.get(hunkKey(h));
-    return !blocks.seen.has(hunkKey(h)) && got && got.size >= b - a + 1;
+    return stateOfBlock(hunkKey(h)) === 'todo' && !blocks.skip.has(hunkKey(h)) && got && got.size >= b - a + 1;
   }).map(hunkKey);
   if (fresh.length) {
     for (const k of fresh) { blocks.seen.add(k); blocks.lines.delete(k); }
@@ -127,7 +143,7 @@ function noteVisible() {
 function markRead() {
   const b = blocks;
   const c = shown && shown.c;
-  if (!b || !c || !b.hunks.length || b.seen.size < b.hunks.length) return false;
+  if (!b || !c || !b.hunks.length || b.held.size || b.hunks.some((h) => !b.seen.has(hunkKey(h)))) return false;
   if (c.task.id !== b.taskId || c.f.path !== b.f.path || c.nav.right !== b.right || c.task.status === 'archived') return false;
   try {
     if (!viewed.autoMark(viewed.read(api.service, c.task.id), c.f)) return false;
@@ -139,7 +155,10 @@ function markRead() {
 }
 
 function onScroll(e) {
-  if (!blocks || e.textEditor.document.uri.toString() !== blocks.right) return;
+  if (!blocks) return;
+  const u = e.textEditor.document.uri.toString();
+  if (u === blocks.right || u === blocks.left) blockContext(); // the block nearest to the cursor may be another one now
+  if (u !== blocks.right) return;
   // a block taller than the screen cannot stay on it: its lines count as they pass
   if (blocks.hunks.length) addVisible(e.textEditor, 'tall');
   clearTimeout(blocks.timer);
@@ -155,17 +174,27 @@ async function trackBlocks(c, st) {
   let hunks = [];
   try { hunks = c.f.binary ? [] : await api.service.changeLines(c.task.id, c.f.path, c.f.from); } catch (_) { /* none */ }
   const all = hunks.map(hunkKey);
-  let seen = new Set(viewed.seenBlocks(viewed.read(api.service, c.task.id), c.f, all));
+  const same = blocks && blocks.right === right && blocks.taskId === c.task.id;
+  const skip = same ? new Set([...blocks.skip].filter((k) => all.includes(k))) : new Set();
+  const data = viewed.read(api.service, c.task.id);
+  let seen = new Set(viewed.seenBlocks(data, c.f, all));
+  const held = new Set(viewed.heldBlocks(data, c.f, all));
   // a file marked 확인함 (by hand, in the list): its blocks are read
   if (st === 'ok' && seen.size < all.length) {
     seen = new Set(all);
     try { viewed.seeBlocks(api.service, c.task.id, c.f, all, all); } catch (_) { /* read-only home */ }
   }
-  const same = blocks && blocks.right === right && blocks.taskId === c.task.id;
+  // a mark taken off by hand before 0.5.24 kept its blocks read: they are unread now, the ones on screen stay so
+  if (viewed.unmarkedBefore(data, c.f)) {
+    try { viewed.setBlocks(api.service, c.task.id, c.f, all, null, all); } catch (_) { /* read-only home */ }
+    seen = new Set();
+    for (const k of all) skip.add(k);
+  }
   if (blocks) clearTimeout(blocks.timer);
-  const lines = same ? new Map([...blocks.lines].filter(([k]) => all.includes(k) && !seen.has(k))) : new Map();
-  blocks = { taskId: c.task.id, f: c.f, right, hunks, seen, lines, timer: null };
+  const lines = same ? new Map([...blocks.lines].filter(([k]) => all.includes(k) && !seen.has(k) && !skip.has(k))) : new Map();
+  blocks = { taskId: c.task.id, f: c.f, right, left: c.nav.left, hunks, seen, held, lines, skip, timer: null };
   drawBlocks();
+  blockContext();
   drawComments(c);
   blocks.timer = setTimeout(noteVisible, DWELL_MS);
 }
@@ -196,9 +225,10 @@ function showBar() {
   const { c, sum } = shown;
   const n = sum.n;
   const st = sum.by[c.f.path].state;
-  const b = blocks && blocks.right === c.nav.right && blocks.hunks.length > 1 ? ` · 블록 ${blocks.seen.size}/${blocks.hunks.length}` : '';
-  bar.text = `$(checklist) ${n.ok === n.total ? '모두 확인함' : `확인 ${n.ok}/${n.total}`}${st === 'hold' ? ' · 보류' : st === 'changed' ? ' · 확인 후 바뀜' : ''}${b}`;
-  bar.tooltip = `#${c.task.no} 남은 파일${n.hold ? ` · 보류 ${n.hold}` : ''}\nAlt+Enter 확인하고 다음 파일 · Alt+Shift+Enter 보류${b ? '\n블록: 읽은 변경 블록은 줄 번호 옆에 ✓. 다 읽으면 파일이 확인함이 됨' : ''}`;
+  const mine = blocks && blocks.right === c.nav.right;
+  const b = mine && (blocks.hunks.length > 1 || blocks.held.size) ? ` · 블록 ${blocks.seen.size}/${blocks.hunks.length}${blocks.held.size ? ` · 블록 보류 ${blocks.held.size}` : ''}` : '';
+  bar.text = `$(checklist) ${n.ok === n.total ? '모두 확인함' : `확인 ${n.ok}/${n.total}`}${st === 'hold' && !(mine && blocks.held.size) ? ' · 보류' : st === 'changed' ? ' · 확인 후 바뀜' : ''}${b}`;
+  bar.tooltip = `#${c.task.no} 남은 파일${n.hold ? ` · 보류 ${n.hold}` : ''}\nSpace 블록 확인/확인 취소 · Shift+Space 블록 보류\nAlt+Enter 파일 확인하고 다음 파일 · Alt+Shift+Enter 파일 보류`;
   bar.show();
 }
 
@@ -210,6 +240,8 @@ async function onDiff() {
   try { c = await current(); } catch (_) { /* task gone */ }
   if (my !== seq) return;
   if (!c || c.task.status === 'archived') {
+    lastBlockState = '';
+    vscode.commands.executeCommand('setContext', 'svnwt.blockState', '');
     vscode.commands.executeCommand('setContext', 'svnwt.diffViewed', false);
     vscode.commands.executeCommand('setContext', 'svnwt.diffHeld', false);
     vscode.commands.executeCommand('setContext', 'svnwt.diffMarks', false);
@@ -260,6 +292,7 @@ async function toggleFile(taskId, rel, hold) {
   let note = null;
   if (next === 'hold') { const a = await askNote(r.task, f); if (!a) return; note = a.note; }
   viewed.mark(api.service, taskId, [f], next, r.tip, note);
+  if (!next) skipShown(taskId, f.path);
   changed(taskId);
 }
 
@@ -271,7 +304,88 @@ async function toggleMany(taskId, rels) {
   if (!fs.length) return;
   const all = fs.every((f) => sum.by[f.path].state === 'ok');
   viewed.mark(api.service, taskId, fs, all ? null : 'ok', r.tip);
+  if (all) for (const f of fs) skipShown(taskId, f.path);
   changed(taskId);
+}
+
+/** A file's 확인 was taken off: its blocks on screen in the diff are not read again until they leave the screen. */
+function skipShown(taskId, rel) {
+  if (!blocks || blocks.taskId !== taskId || blocks.f.path !== rel) return;
+  for (const h of blocks.hunks) { blocks.skip.add(hunkKey(h)); blocks.lines.delete(hunkKey(h)); }
+}
+
+// ------------------------------------------------------------------ a block by hand: 확인 / 보류 / 확인 취소
+/** The editor of the diff in front that has the focus (either side), else its right side. */
+function blockEditor() {
+  if (!blocks) return null;
+  const ed = vscode.window.activeTextEditor;
+  const u = ed && ed.document.uri.toString();
+  if (u === blocks.right || u === blocks.left) return { ed, left: u === blocks.left && u !== blocks.right };
+  const r = rightEditor();
+  return r ? { ed: r, left: false } : null;
+}
+
+/** The blocks a command is for: those the selection touches, else the block on screen nearest to the cursor. */
+function targetBlocks() {
+  const be = blockEditor();
+  if (!be || !blocks.hunks.length) return [];
+  const { ed, left } = be;
+  const span = (h) => sideLines(h, left);
+  const hit = blocks.hunks.filter((h) => ed.selections.some((sel) => {
+    const a = sel.start.line + 1;
+    const z = sel.end.line + 1 - (sel.end.line > sel.start.line && sel.end.character === 0 ? 1 : 0);
+    const [x, y] = span(h);
+    return x <= z && y >= a;
+  }));
+  if (hit.length) return hit;
+  const cur = ed.selection.active.line + 1;
+  const vis = ed.visibleRanges.map((r) => [r.start.line + 1, r.end.line + 1]);
+  const onScreen = blocks.hunks.filter((h) => { const [x, y] = span(h); return vis.some(([s, e]) => x <= e && y >= s); });
+  if (!onScreen.length) return [];
+  const dist = (h) => { const [x, y] = span(h); return cur < x ? x - cur : cur > y ? cur - y : 0; };
+  return [onScreen.reduce((m, h) => (dist(h) < dist(m) ? h : m))];
+}
+
+/** Context key svnwt.blockState for the title bar: 'ok' | 'hold' | 'todo' for the block(s) at the cursor, '' = none. */
+let lastBlockState = null;
+function blockContext() {
+  let v = '';
+  try {
+    const ts = blocks ? targetBlocks() : [];
+    const sts = new Set(ts.map((h) => stateOfBlock(hunkKey(h))));
+    v = !ts.length ? '' : sts.size === 1 ? [...sts][0] : 'todo';
+  } catch (_) { v = ''; }
+  if (v === lastBlockState) return;
+  lastBlockState = v;
+  vscode.commands.executeCommand('setContext', 'svnwt.blockState', v);
+}
+
+const BLOCK_DONE = { ok: '블록 확인', hold: '블록 보류', null: '블록 확인 취소' };
+/**
+ * Set the blocks at the cursor: state 'ok' | 'hold' | null. Space / Shift+Space toggle by the context key svnwt.blockState
+ * (package.json: 블록 확인 ↔ 블록 확인 취소, 블록 보류 ↔ 블록 보류 풀기). A block made
+ * unread stays unread while on screen; the file follows (확인함 when every block is read, 보류 with a held block).
+ */
+async function setBlocksInDiff(state) {
+  const c = shown && shown.c;
+  const b = blocks;
+  if (!c || !b || c.task.id !== b.taskId || c.f.path !== b.f.path) return;
+  if (c.task.status === 'archived') { vscode.window.showInformationMessage('보관한 작업에는 확인 표시를 할 수 없습니다.'); return; }
+  const ts = targetBlocks();
+  if (!ts.length) { vscode.window.setStatusBarMessage(b.hunks.length ? '화면에 변경 블록이 없습니다.' : '변경 블록이 없습니다.', 3000); return; }
+  const ids = ts.map(hunkKey);
+  const was = ids.map(stateOfBlock);
+  const next = state;
+  let r;
+  try { r = viewed.setBlocks(api.service, b.taskId, b.f, ids, next, b.hunks.map(hunkKey)); } catch (e) { vscode.window.showErrorMessage(e.message); return; }
+  b.seen = new Set(r.seen);
+  b.held = new Set(r.held);
+  for (const k of ids) { b.lines.delete(k); if (next) b.skip.delete(k); else b.skip.add(k); }
+  drawBlocks();
+  blockContext();
+  const at = ts.map((h) => { const [x, y] = hunkLines(h); return x === y ? `${x}` : `${x}-${y}`; }).join(', ');
+  vscode.window.setStatusBarMessage(`${!next && was.every((x) => x === 'hold') ? '블록 보류 풀기' : BLOCK_DONE[next]} · ${at}줄`, 3000);
+  if (!markRead()) changed(b.taskId);
 }
 
 /** In the diff: mark the file 확인 / 보류 (or take the mark off). A new mark moves on to the next open file. */
@@ -284,6 +398,7 @@ async function toggleInDiff(hold) {
   let note = null;
   if (next === 'hold') { const a = await askNote(c.task, c.f); if (!a) return; note = a.note; }
   viewed.mark(api.service, c.task.id, [c.f], next, c.tip, note);
+  if (!next) skipShown(c.task.id, c.f.path);
   changed(c.task.id);
   if (!next) { vscode.window.setStatusBarMessage(hold ? '보류 풀기' : '확인 취소', 2000); return; }
   const sum = sumOf(c.task.id, c.files);
@@ -356,7 +471,8 @@ async function askHolds(taskId) {
   const sum = sumOf(taskId, r.files);
   const held = r.files.filter((f) => sum.by[f.path].state === 'hold');
   if (!held.length) { vscode.window.showInformationMessage(`#${r.task.no}: 보류한 파일이 없습니다.`); return; }
-  const lines = held.map((f) => `- ${f.path}${sum.by[f.path].note ? `: ${sum.by[f.path].note}` : ''}`).join('\n');
+  const at = await viewed.heldLines(api.service, taskId, held);
+  const lines = held.map((f) => `- ${f.path}${at[f.path] ? ` (${at[f.path]}줄)` : ''}${sum.by[f.path].note ? `: ${sum.by[f.path].note}` : ''}`).join('\n');
   const value = `리뷰 중에 보류한 파일입니다. 메모에 답하고, 고칠 것이 있으면 고친 뒤 커밋해 주세요.\n${lines}`;
   const asked = await api.askRequestText(r.task, { title: `#${r.task.no} 보류 질문 (${held.length})`, placeHolder: '요청', value });
   if (!asked) return;
@@ -411,9 +527,21 @@ function register(ctx, reg, lend) {
     unreadBar: vscode.window.createTextEditorDecorationType({ gutterIconPath: icon('block-unread-bar.svg'), gutterIconSize: '100% 100%' }),
     readRuler: ruler('#3fb950'),
     unreadRuler: ruler('#d29922'),
+    held: vscode.window.createTextEditorDecorationType({ gutterIconPath: icon('block-hold.svg'), gutterIconSize: 'contain' }),
+    heldBar: vscode.window.createTextEditorDecorationType({ gutterIconPath: icon('block-hold-bar.svg'), gutterIconSize: '100% 100%' }),
+    heldRuler: ruler('#a371f7'),
   };
   ctx.subscriptions.push(bar, ...Object.values(deco), commentDeco);
   ctx.subscriptions.push(vscode.window.onDidChangeTextEditorVisibleRanges(onScroll));
+  // the title bar's block buttons follow the cursor (right-click moves it too)
+  let selTimer = null;
+  ctx.subscriptions.push(vscode.window.onDidChangeTextEditorSelection((e) => {
+    if (!blocks) return;
+    const u = e.textEditor.document.uri.toString();
+    if (u !== blocks.right && u !== blocks.left) return;
+    clearTimeout(selTimer);
+    selTimer = setTimeout(blockContext, 30);
+  }));
   // the read-only right side follows the file on disk (an agent at work): its blocks are read again
   let docTimer = null;
   ctx.subscriptions.push(vscode.workspace.onDidChangeTextDocument((e) => {
@@ -433,6 +561,10 @@ function register(ctx, reg, lend) {
   reg('svnwt.viewedRemaining', () => remaining());
   reg('svnwt.viewedOpenLeft', async (taskId) => { const c = taskId ? null : await current(); const id = taskId || (c && c.task.id); if (id) await openLeft(id); });
   reg('svnwt.viewedAskHolds', (taskId) => askHolds(taskId));
+  reg('svnwt.blockOk', () => setBlocksInDiff('ok'));
+  reg('svnwt.blockHold', () => setBlocksInDiff('hold'));
+  reg('svnwt.blockUnread', () => setBlocksInDiff(null));
+  reg('svnwt.blockUnhold', () => setBlocksInDiff(null));
   onDiff();
 }
 

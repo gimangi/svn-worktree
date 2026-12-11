@@ -186,15 +186,15 @@ async function scenarios(d, ctx) {
     for (let i = 0; i < 30 && !(await groupsNow()).some((x) => x.sbs); i++) await sleep(250);
     assert((await groupsNow()).some((x) => x.sbs), 'diff is not side by side');
     const btns = await titleButtons();
-    // at most 7 extension buttons fit, other extensions' included: 이전 변경 and 이전 변경 파일 are in the "…" menu
-    assert(!btns.some((x) => /^이전 변경/.test(x)), JSON.stringify(btns));
-    for (const re of [/^다음 변경 파일/, /^리뷰 화면으로/, /^편집 모드/]) assert(btns.some((x) => re.test(x)), JSON.stringify(btns));
+    // at most 7 extension buttons fit, other extensions' included: 이전 변경 and the file steps are in the "…" menu
+    assert(!btns.some((x) => /^이전 변경|^다음 변경 파일/.test(x)), JSON.stringify(btns));
+    for (const re of [/^블록 (확인|확인 취소)( \(|$)/, /^블록 보류/, /^리뷰 화면으로/, /^편집 모드/]) assert(btns.some((x) => re.test(x)), JSON.stringify(btns));
     return { note: `탭 그룹: ${g.tabs.join(' | ')} · 버튼: ${btns.join(', ')}` };
   });
-  await step({ scenario: S2, action: 'diff 제목줄 버튼 툴팁', expect: '다음 변경 · 다음 파일 · 편집 모드 버튼에 단축키가 함께 표시됨 (Alt+↓, Alt+Shift+↓, Alt+E)' }, async () => {
+  await step({ scenario: S2, action: 'diff 제목줄 버튼 툴팁', expect: '다음 변경 · 블록 확인 · 편집 모드 버튼에 단축키가 함께 표시됨 (Alt+↓, Space, Alt+E)' }, async () => {
     const labels = await d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].map((a) => a.getAttribute('aria-label') || a.getAttribute('title') || '').filter(Boolean)`);
     const find = (re) => labels.find((x) => re.test(x)) || '';
-    const want = [[/^다음 변경 \(/, /\(Alt\+DownArrow\)$/], [/^다음 변경 파일/, /\(Shift\+Alt\+DownArrow\)$/], [/^편집 모드/, /\(Alt\+E\)$/]];
+    const want = [[/^다음 변경 \(/, /\(Alt\+DownArrow\)$/], [/^블록 (확인|확인 취소) \(/, /\(Space\)$/], [/^편집 모드/, /\(Alt\+E\)$/]];
     for (const [name, key] of want) assert(key.test(find(name)), `no key in tooltip ${name}: ${JSON.stringify(labels)}`);
     return { note: labels.filter((x) => /변경|리뷰 화면/.test(x)).join(' · ') };
   });

@@ -7,12 +7,15 @@
  * Blocks are the unit: a block read in the diff is remembered by its content (service.changeLines ids), so it stays
  * read while other parts of the file change, and counts as not read again once its own lines change. A file whose
  * blocks are all read becomes "확인함" by itself (src/ext/viewed.js); the mark can also be set and taken off by hand.
+ * A block is 확인 (read), 보류 (held for another look) or neither, set by hand in the diff too (setBlocks). A held
+ * block makes its file 보류; taking a file's 확인 off makes its blocks unread again, so the diff shows what the
+ * file shows.
  *
  * A mark remembers the file's blobs ("<base blob>:<task blob>", Git.rawStatus) and the task tip of that moment.
  * When either blob differs later (a new commit changed the file, a rebase brought another SVN base of it) the
  * mark no longer holds: the file counts as "확인 후 바뀜", and what changed since can be shown (tip ↔ now).
- * A hold stays until the user lifts it. A mark taken off by hand is not set again by itself for the same blobs
- * (entry.x).
+ * A hold stays until the user lifts it. (entry.x: a mark taken off by hand before 0.5.24, which kept the blocks read;
+ * the diff turns it into unread blocks.)
  *
  * `sum` keeps the last counts for the task tree, which does not read the changed files.
  */
@@ -77,15 +80,16 @@ function summary(files, data, { isLow = lowMatcher() } = {}) {
   for (const f of files) {
     const e = data.files[f.path] || {};
     const moved = !!(e.k && f.blobs && e.k !== f.blobs);
+    const held = (e.h && e.h.p) || [];
     let state = 'todo';
-    if (e.s === 'hold') state = 'hold';
+    if (e.s === 'hold' || held.length) state = 'hold';
     else if (e.s === 'ok') state = moved ? 'changed' : 'ok';
     n[state] += 1;
     const low = lowWhy(f, isLow);
     if (low) n.low += 1;
     // the counts as the diff last wrote them: valid while the file is the same (ids with "," are from 0.5.16: line positions)
     const h = e.h && e.h.k && e.h.k === f.blobs && e.h.t ? { seen: Math.min(e.h.t, (e.h.s || []).filter((k) => !String(k).includes(',')).length), total: e.h.t } : null;
-    by[f.path] = { state, since: moved && e.tip ? e.tip : null, note: e.s === 'hold' && e.n ? e.n : null, low, blocks: h };
+    by[f.path] = { state, since: moved && e.tip ? e.tip : null, note: e.s === 'hold' && e.n ? e.n : null, low, blocks: h, held: held.length };
   }
   n.left = n.total - n.ok;
   return { by, n, last: data.last };
@@ -103,17 +107,51 @@ function edit(service, ref, files, fn) {
   store.writeJson(fileOf(scope, task.id), d);
 }
 
-/** Mark files (entries of taskInfo().files) ok / hold (note: why it was held), or drop their mark (state null). */
+/**
+ * Mark files (entries of taskInfo().files) ok / hold (note: why it was held), or drop their mark (state null).
+ * 확인 by hand lifts the holds of its blocks. Dropping a 확인: its blocks are not read any more. Dropping a hold
+ * (the file's or its blocks'): the blocks held are neither.
+ */
 function mark(service, ref, files, state, tip, note = null) {
   const at = new Date().toISOString();
   edit(service, ref, files, (e, f) => {
     const was = e.s;
     delete e.s; delete e.k; delete e.tip; delete e.at; delete e.n; delete e.x;
-    // taken off by hand: reading its blocks does not mark this version of the file again
-    if (!state) { if (was === 'ok' && f.blobs) e.x = f.blobs; return; }
+    if (e.h && state !== 'hold') {
+      delete e.h.p;
+      if (!state && was === 'ok') e.h.s = [];
+    }
+    if (!state) return;
     Object.assign(e, { s: state, k: f.blobs || null, tip: tip || null, at });
     if (state === 'hold' && note) e.n = String(note).slice(0, 500);
   });
+}
+
+/**
+ * Blocks set by hand in the diff: 'ok' (확인), 'hold' (보류) or null (neither: 확인 취소, 보류 풀기). `all`: ids of
+ * every block the diff has now (service.changeLines); ids not in it are dropped. A file 확인함 loses its mark when
+ * one of its blocks is no longer 확인 (as does a mark taken off before 0.5.24, entry.x). Returns { seen, held } ids.
+ */
+function setBlocks(service, ref, f, ids, state, all) {
+  const now = new Set(all);
+  let out = null;
+  edit(service, ref, [f], (e) => {
+    const h = e.h || {};
+    const s = new Set((h.s || []).filter((k) => now.has(k)));
+    const p = new Set((h.p || []).filter((k) => now.has(k)));
+    for (const k of ids) {
+      if (!now.has(k)) continue;
+      s.delete(k); p.delete(k);
+      if (state === 'ok') s.add(k);
+      else if (state === 'hold') p.add(k);
+    }
+    e.h = { k: f.blobs || null, s: [...s], t: all.length };
+    if (p.size) e.h.p = [...p];
+    if (state !== 'ok' && e.s === 'ok') { delete e.s; delete e.k; delete e.tip; delete e.at; }
+    delete e.x;
+    out = { seen: [...s], held: [...p] };
+  });
+  return out;
 }
 
 /**
@@ -124,9 +162,12 @@ function seeBlocks(service, ref, f, ids, all) {
   let seen = 0;
   const now = new Set(all);
   edit(service, ref, [f], (e) => {
+    const p = ((e.h && e.h.p) || []).filter((k) => now.has(k));
+    const held = new Set(p);
     const s = new Set(((e.h && e.h.s) || []).filter((k) => now.has(k)));
-    for (const k of ids) if (now.has(k)) s.add(k);
+    for (const k of ids) if (now.has(k) && !held.has(k)) s.add(k); // a held block is not read by being on screen
     e.h = { k: f.blobs || null, s: [...s], t: all.length };
+    if (p.length) e.h.p = p;
     seen = s.size;
   });
   return seen;
@@ -139,10 +180,36 @@ function seenBlocks(data, f, all) {
   return ((e && e.h && e.h.s) || []).filter((k) => now.has(k));
 }
 
-/** May reading every block mark this file by itself? Not a held file, not one whose mark the user took off. */
+/** Ids of the blocks held in a file, of the blocks it has now (`all`). */
+function heldBlocks(data, f, all) {
+  const e = data.files[f.path];
+  const now = new Set(all);
+  return ((e && e.h && e.h.p) || []).filter((k) => now.has(k));
+}
+
+/** path -> "75-77, 145": lines (task side) of the held blocks of each file (service.changeLines). */
+async function heldLines(service, ref, files) {
+  const data = read(service, ref);
+  const out = {};
+  for (const f of files) {
+    const e = data.files[f.path];
+    if (!e || !e.h || !e.h.p || !e.h.p.length) continue;
+    let hunks = [];
+    try { hunks = await service.changeLines(ref, f.path, f.from); } catch (_) { continue; }
+    const ids = new Set(heldBlocks(data, f, hunks.map((h) => h.id)));
+    const at = hunks.filter((h) => ids.has(h.id)).map((h) => { const y = h.new + Math.max(1, h.newLen) - 1; return y === h.new ? `${h.new}` : `${h.new}-${y}`; });
+    if (at.length) out[f.path] = at.join(', ');
+  }
+  return out;
+}
+
+/** A mark taken off by hand before 0.5.24 (its blocks stayed read): the diff makes them unread. */
+const unmarkedBefore = (data, f) => { const e = data.files[f.path]; return !!(e && e.x && e.x === f.blobs && !e.s); };
+
+/** May reading every block mark this file by itself? Not a held file (or one with a held block), not one marked already. */
 function autoMark(data, f) {
   const e = data.files[f.path] || {};
-  if (e.s === 'hold') return false;
+  if (e.s === 'hold' || (e.h && e.h.p && e.h.p.length)) return false;
   if (e.s === 'ok' && (!e.k || !f.blobs || e.k === f.blobs)) return false; // marked already
   return !(e.x && e.x === f.blobs);
 }
@@ -169,8 +236,8 @@ function remember(service, ref, n) {
   return true;
 }
 
-/** Has the user marked anything in this task (a mark or hold, now or before)? */
-const used = (data) => Object.values(data.files).some((e) => e.s);
+/** Has the user marked anything in this task (a mark or hold of a file or a block)? */
+const used = (data) => Object.values(data.files).some((e) => e.s || (e.h && e.h.p && e.h.p.length));
 
 /**
  * Index of the next file to look at after `from` (wrapping): not ok and not on hold; low priority files only when
@@ -188,4 +255,4 @@ function nextOpen(files, sum, from) {
   return -1;
 }
 
-module.exports = { read, readOf, summary, mark, seeBlocks, seenBlocks, autoMark, setLast, remember, used, nextOpen, lowMatcher, LOW_DEFAULT };
+module.exports = { read, readOf, summary, mark, setBlocks, seeBlocks, seenBlocks, heldBlocks, heldLines, unmarkedBefore, autoMark, setLast, remember, used, nextOpen, lowMatcher, LOW_DEFAULT };

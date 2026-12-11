@@ -441,25 +441,25 @@
       {
         "category": "SVN Worktree",
         "command": "svnwt.viewedMark",
-        "title": "확인 표시",
+        "title": "파일 확인",
         "icon": "$(circle-large-outline)"
       },
       {
         "category": "SVN Worktree",
         "command": "svnwt.viewedUnmark",
-        "title": "확인 취소",
+        "title": "파일 확인 취소",
         "icon": "$(pass-filled)"
       },
       {
         "category": "SVN Worktree",
         "command": "svnwt.viewedHold",
-        "title": "보류",
+        "title": "파일 보류",
         "icon": "$(debug-pause)"
       },
       {
         "category": "SVN Worktree",
         "command": "svnwt.viewedUnhold",
-        "title": "보류 풀기",
+        "title": "파일 보류 풀기",
         "icon": "$(debug-continue)"
       },
       {
@@ -493,6 +493,30 @@
         "category": "SVN Worktree",
         "command": "svnwt.viewedAskHolds",
         "title": "보류 질문"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.blockOk",
+        "title": "블록 확인",
+        "icon": "$(check)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.blockUnread",
+        "title": "블록 확인 취소",
+        "icon": "$(pass-filled)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.blockHold",
+        "title": "블록 보류",
+        "icon": "$(debug-pause)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.blockUnhold",
+        "title": "블록 보류 풀기",
+        "icon": "$(debug-continue)"
       },
       {
         "category": "SVN Worktree",
@@ -1075,6 +1099,22 @@
           "when": "false"
         },
         {
+          "command": "svnwt.blockOk",
+          "when": "svnwt.diffMarks"
+        },
+        {
+          "command": "svnwt.blockUnread",
+          "when": "svnwt.diffMarks"
+        },
+        {
+          "command": "svnwt.blockHold",
+          "when": "svnwt.diffMarks"
+        },
+        {
+          "command": "svnwt.blockUnhold",
+          "when": "svnwt.diffMarks"
+        },
+        {
           "command": "svnwt.nextFile",
           "when": "svnwt.diffNav"
         },
@@ -1161,6 +1201,21 @@
       ],
       "editor/context": [
         {
+          "command": "svnwt.blockOk",
+          "when": "svnwt.diffMarks",
+          "group": "navigation@-3"
+        },
+        {
+          "command": "svnwt.blockHold",
+          "when": "svnwt.diffMarks",
+          "group": "navigation@-2"
+        },
+        {
+          "command": "svnwt.blockUnread",
+          "when": "svnwt.diffMarks",
+          "group": "navigation@-1"
+        },
+        {
           "command": "svnwt.askAboutSelection",
           "when": "svnwt.inTask",
           "group": "navigation@0"
@@ -1180,7 +1235,7 @@
         {
           "command": "svnwt.prevChange",
           "when": "svnwt.diffNav",
-          "group": "1_view@2"
+          "group": "1_view@3"
         },
         {
           "command": "svnwt.nextChange",
@@ -1190,17 +1245,37 @@
         {
           "command": "svnwt.nextFile",
           "when": "svnwt.diffNav",
+          "group": "1_view@4"
+        },
+        {
+          "command": "svnwt.blockOk",
+          "when": "svnwt.diffMarks && svnwt.blockState != 'ok'",
           "group": "navigation@-3"
+        },
+        {
+          "command": "svnwt.blockUnread",
+          "when": "svnwt.diffMarks && svnwt.blockState == 'ok'",
+          "group": "navigation@-3"
+        },
+        {
+          "command": "svnwt.blockHold",
+          "when": "svnwt.diffMarks && svnwt.blockState != 'hold'",
+          "group": "navigation@-2"
+        },
+        {
+          "command": "svnwt.blockUnhold",
+          "when": "svnwt.diffMarks && svnwt.blockState == 'hold'",
+          "group": "navigation@-2"
         },
         {
           "command": "svnwt.viewedMark",
           "when": "svnwt.diffMarks && !svnwt.diffViewed",
-          "group": "navigation@-2"
+          "group": "1_view@1"
         },
         {
           "command": "svnwt.viewedUnmark",
           "when": "svnwt.diffMarks && svnwt.diffViewed",
-          "group": "navigation@-2"
+          "group": "1_view@1"
         },
         {
           "command": "svnwt.viewedRemaining",
@@ -1210,17 +1285,17 @@
         {
           "command": "svnwt.viewedHold",
           "when": "svnwt.diffMarks && !svnwt.diffHeld",
-          "group": "1_view@1"
+          "group": "1_view@2"
         },
         {
           "command": "svnwt.viewedUnhold",
           "when": "svnwt.diffMarks && svnwt.diffHeld",
-          "group": "1_view@1"
+          "group": "1_view@2"
         },
         {
           "command": "svnwt.prevFile",
           "when": "svnwt.diffNav",
-          "group": "1_view@3"
+          "group": "1_view@5"
         },
         {
           "command": "svnwt.backToReview",
@@ -1420,8 +1495,25 @@
         },
         "svnwt.reviewLowFiles": {
           "type": "array",
-          "items": { "type": "string" },
-          "default": ["**/*.designer.cs","**/*.designer.vb","**/*.g.cs","**/*.g.i.cs","**/*.resx","**/*.edmx","**/*.edmx.diagram","**/Service References/**/Reference.cs","**/*.min.js","**/*.min.css","**/*.map","**/package-lock.json","**/yarn.lock","**/pnpm-lock.yaml"],
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "**/*.designer.cs",
+            "**/*.designer.vb",
+            "**/*.g.cs",
+            "**/*.g.i.cs",
+            "**/*.resx",
+            "**/*.edmx",
+            "**/*.edmx.diagram",
+            "**/Service References/**/Reference.cs",
+            "**/*.min.js",
+            "**/*.min.css",
+            "**/*.map",
+            "**/package-lock.json",
+            "**/yarn.lock",
+            "**/pnpm-lock.yaml"
+          ],
           "markdownDescription": "리뷰 화면 맨 아래 *볼 필요가 적은 파일*에 접어 둘 파일 (glob, 대소문자 무시). 공백만 바뀐 파일도 여기에 들어갑니다. diff의 `Alt+Enter`는 이 파일들을 마지막에 엽니다."
         },
         "svnwt.diffPlacement": {
@@ -1547,6 +1639,26 @@
         "command": "svnwt.viewedHold",
         "key": "shift+alt+enter",
         "when": "svnwt.diffMarks && editorFocus && !findInputFocussed"
+      },
+      {
+        "command": "svnwt.blockOk",
+        "key": "space",
+        "when": "svnwt.diffMarks && !svnwt.diffEditing && editorTextFocus && editorReadonly && !findInputFocussed && !suggestWidgetVisible && svnwt.blockState != 'ok'"
+      },
+      {
+        "command": "svnwt.blockUnread",
+        "key": "space",
+        "when": "svnwt.diffMarks && !svnwt.diffEditing && editorTextFocus && editorReadonly && !findInputFocussed && !suggestWidgetVisible && svnwt.blockState == 'ok'"
+      },
+      {
+        "command": "svnwt.blockHold",
+        "key": "shift+space",
+        "when": "svnwt.diffMarks && !svnwt.diffEditing && editorTextFocus && editorReadonly && !findInputFocussed && !suggestWidgetVisible && svnwt.blockState != 'hold'"
+      },
+      {
+        "command": "svnwt.blockUnhold",
+        "key": "shift+space",
+        "when": "svnwt.diffMarks && !svnwt.diffEditing && editorTextFocus && editorReadonly && !findInputFocussed && !suggestWidgetVisible && svnwt.blockState == 'hold'"
       },
       {
         "command": "svnwt.diffEdit",

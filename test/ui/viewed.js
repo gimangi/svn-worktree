@@ -6,8 +6,10 @@ require('../hide-windows');
  *
  * 1. Review: a mark column; clicking a mark / Space = 확인, H = 보류; "확인 n/N" and the bar.
  * 2. Diff, by change block: a block on screen for a moment is read (✓ beside it); Alt+↓ and scrolling read the
- *    next ones; the file becomes 확인함 by itself with its last block. Not a held file, not a file whose mark was
- *    taken off by hand: those take Alt+Enter, which also moves on to the next open file.
+ *    next ones; the file becomes 확인함 by itself with its last block, not a held file. A block by hand: Space
+ *    확인 ↔ 확인 취소 (not read again while on screen), Shift+Space 보류 (the file is 보류), the right-click menu,
+ *    the title bar buttons following the block at the cursor. Alt+Enter on a marked file takes its 확인 off and
+ *    makes its blocks unread; on an open file it marks it and moves on.
  * 3. A new commit to one block of a marked file: 확인 후 바뀜, "바뀐 부분" opens the diff since the mark; the other
  *    blocks stay read, so reading the changed one marks the file again.
  * 4. 커밋 준비 with files left asks first; the review comment shows on its file row.
@@ -155,7 +157,38 @@ async function main() {
     await sleep(400);
   };
   /** The block marks drawn beside the lines of the right side: how many ✓ and ○ are on screen. */
-  const gutter = () => d.eval(`(() => { const m = [...document.querySelectorAll('.monaco-diff-editor .editor.modified .margin *')].filter((e) => e.getBoundingClientRect().width > 0).map((e) => getComputedStyle(e).backgroundImage); const n = (name) => m.filter((x) => x.includes(name + '.svg')).length; return { read: n('block-read'), unread: n('block-unread'), readBar: n('block-read-bar'), unreadBar: n('block-unread-bar') }; })()`);
+  const gutter = () => d.eval(`(() => { const m = [...document.querySelectorAll('.monaco-diff-editor .editor.modified .margin *')].filter((e) => e.getBoundingClientRect().width > 0).map((e) => getComputedStyle(e).backgroundImage); const n = (name) => m.filter((x) => x.includes(name + '.svg')).length; return { read: n('block-read'), unread: n('block-unread'), readBar: n('block-read-bar'), unreadBar: n('block-unread-bar'), held: n('block-hold') }; })()`);
+  const untilGutter = async (pred) => { let g; for (let i = 0; i < 20 && !pred(g = await gutter()); i++) await sleep(250); return g; };
+  const untilActs = async (name) => { let a = []; for (let i = 0; i < 20 && !a.includes(name); i++) { await sleep(250); a = await actions(); } return a; };
+  /** Space / Shift+Space in the editor (the driver's key() knows letters and named keys only). */
+  const space = async (shift = false) => {
+    const k = { modifiers: shift ? 8 : 0, key: ' ', code: 'Space', windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32 };
+    await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...k });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...k });
+    await sleep(300);
+  };
+  /** Right-click on the first line of the diff's right side: the labels of the context menu. */
+  const contextMenu = async () => {
+    const b = await editorBox();
+    await d.mouse('mouseMoved', b.x + 60, b.y + 8);
+    await d.mouse('mousePressed', b.x + 60, b.y + 8, 'right');
+    await d.mouse('mouseReleased', b.x + 60, b.y + 8, 'right');
+    let items = [];
+    for (let i = 0; i < 20 && !items.length; i++) {
+      await sleep(250);
+      items = await d.eval(`(() => { const hosts = [document, ...[...document.querySelectorAll('.shadow-root-host')].map((h) => h.shadowRoot).filter(Boolean)]; return hosts.flatMap((r) => [...r.querySelectorAll('.monaco-menu .action-label')]).map((a) => a.textContent.trim()).filter(Boolean); })()`);
+    }
+    return items;
+  };
+  const clickMenu = async (label) => {
+    const p = await d.eval(`(() => { const hosts = [document, ...[...document.querySelectorAll('.shadow-root-host')].map((h) => h.shadowRoot).filter(Boolean)]; const a = hosts.flatMap((r) => [...r.querySelectorAll('.monaco-menu .action-item')]).find((x) => { const l = x.querySelector('.action-label'); return l && l.textContent.trim() === ${JSON.stringify(label)}; }); if (!a) return null; const b = a.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`);
+    if (!p) return false;
+    await d.mouse('mouseMoved', p.x, p.y);
+    await sleep(150);
+    await d.mouse('mousePressed', p.x, p.y);
+    await d.mouse('mouseReleased', p.x, p.y);
+    return true;
+  };
   const waitTab = async (re, label) => {
     let t = '';
     for (let i = 0; i < 60 && !re.test(t); i++) { await sleep(250); t = await diffTab(); }
@@ -219,20 +252,52 @@ async function main() {
     await openFile(EXTRA);
     let st = await untilStatus(/확인 2\/4/, 'one block on screen: the file is marked by itself');
     let acts = [];
-    for (let i = 0; i < 40 && !acts.includes('확인 취소'); i++) { await sleep(250); acts = await actions(); }
+    for (let i = 0; i < 40 && !acts.includes('블록 확인 취소'); i++) { await sleep(250); acts = await actions(); }
     let g = await gutter();
     console.log('title bar:', acts.join(' | '));
-    check('a block on screen for a moment is read (✓ beside it); its file becomes 확인함 by itself', acts.includes('확인 취소') && /확인 2\/4/.test(st) && g.read >= 1 && g.unread === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
+    check('a block on screen for a moment is read (✓ beside it); its file becomes 확인함 by itself', acts.includes('블록 확인 취소') && /확인 2\/4/.test(st) && g.read >= 1 && g.unread === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
     await shot('2-one-block');
-    const navButtons = acts.filter((a) => a !== 'More Actions...' && a !== '기타 작업...' && !/Split|분할/.test(a));
-    check('diff: at most 7 svnwt buttons in the title bar (이전 변경 파일 moved to "…")', navButtons.length <= 7 && !acts.includes('이전 변경 파일'), navButtons.join(' | '));
-    // the mark taken off by hand is not set again by reading
+    // VS Code's own: "…", Split Editor, the diff editor's Previous / Next Change
+    const navButtons = acts.filter((a) => a !== 'More Actions...' && a !== '기타 작업...' && !/Split|분할|^(Previous|Next) Change$|^(이전|다음) 변경 내용$/.test(a));
+    check('diff: at most 6 svnwt buttons in the title bar, the block buttons among them (파일 확인 / 다음 파일 in "…")',
+      navButtons.length <= 6 && acts.includes('블록 보류') && !acts.includes('파일 확인 취소') && !acts.includes('다음 변경 파일'), navButtons.join(' | '));
+    const tips = await d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].map((a) => a.getAttribute('aria-label') || '').filter((x) => /^블록/.test(x))`);
+    check('the block buttons show their keys (Space, Shift+Space)', tips.includes('블록 확인 취소 (Space)') && tips.includes('블록 보류 (Shift+Space)'), tips.join(' | '));
+    // a block by hand: Space takes its 확인 off, and it is not read again while it stays on screen
+    await focusDiff();
+    await space();
+    await untilStatus(/확인 1\/4/, 'Space: 블록 확인 취소');
+    await sleep(2000);
+    st = await marksBar();
+    g = await untilGutter((x) => x.unread >= 1);
+    acts = await untilActs('블록 확인');
+    check('Space on a read block: 블록 확인 취소, the file is not 확인함, the block stays unread on screen', /확인 1\/4/.test(st) && g.unread >= 1 && g.read === 0 && acts.includes('블록 확인'), `${st} · ✓ ${g.read} ○ ${g.unread} · ${acts.join(' | ')}`);
+    await space();
+    st = await untilStatus(/확인 2\/4/, 'Space again: 블록 확인, the file 확인함');
+    check('Space again: 블록 확인, the file is 확인함 again', /확인 2\/4/.test(st), st);
+    await space(true);
+    st = await untilStatus(/보류/, 'Shift+Space: 블록 보류');
+    g = await untilGutter((x) => x.held >= 1);
+    acts = await untilActs('블록 보류 풀기');
+    check('Shift+Space: 블록 보류, the file is 보류 (‖ beside the block, 블록 보류 풀기 in the title bar)', /확인 1\/4/.test(st) && /블록 보류 1/.test(st) && g.held >= 1 && acts.includes('블록 보류 풀기'), `${st} · ‖ ${g.held} · ${acts.join(' | ')}`);
+    await shot('2-block-held');
+    // the right-click menu: the three of them, for the block clicked on
+    const menu = await contextMenu();
+    check('right-click: 블록 확인 / 블록 보류 / 블록 확인 취소 in the menu', ['블록 확인', '블록 보류', '블록 확인 취소'].every((x) => menu.includes(x)), menu.slice(0, 8).join(' | '));
+    const menuKeys = await d.eval(`(() => { const hosts = [document, ...[...document.querySelectorAll('.shadow-root-host')].map((h) => h.shadowRoot).filter(Boolean)]; return hosts.flatMap((r) => [...r.querySelectorAll('.monaco-menu .action-item')]).map((a) => a.textContent.trim()).filter((x) => /^블록/.test(x)); })()`);
+    console.log('menu:', menuKeys.join(' | '));
+    await shot('2-context-menu');
+    await clickMenu('블록 확인');
+    st = await untilStatus(/확인 2\/4/, 'right-click 블록 확인: the hold is lifted, the file 확인함').catch((e) => e.message);
+    check('right-click 블록 확인: the hold is lifted, the file is 확인함', /확인 2\/4/.test(st) && !/보류/.test(st), st);
+    // Alt+Enter on a marked file: its 확인 is taken off and its blocks are unread, not read again while on screen
     await focusDiff();
     await d.key('Enter', { alt: true });
     await untilStatus(/확인 1\/4/, 'Alt+Enter takes the mark off');
     await sleep(2000);
     st = await marksBar();
-    check('Alt+Enter on a marked file: 확인 취소, and reading does not mark it again', /확인 1\/4/.test(st), st);
+    g = await untilGutter((x) => x.unread >= 1);
+    check('Alt+Enter on a marked file: 파일 확인 취소, its block is unread (○) and stays so on screen', /확인 1\/4/.test(st) && g.unread >= 1 && g.read === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
 
     // a long file, three blocks: the first is on screen, Alt+↓ goes to the second, scrolling to the third
     check('back to the review with Esc', await backToReview());
@@ -259,8 +324,7 @@ async function main() {
       await sleep(1500);
     }
     await untilStatus(/확인 2\/4/, 'scrolled to the last block: the file is marked');
-    acts = [];
-    for (let i = 0; i < 20 && !acts.includes('확인 취소'); i++) { await sleep(250); acts = await actions(); }
+    acts = await untilActs('블록 확인 취소');
     st = await marksBar();
     g = await gutter();
     const focusAfter = await d.eval(`(() => { const a = document.activeElement; return a ? a.tagName + '.' + String(a.className).slice(0, 60) : ''; })()`);
@@ -269,7 +333,7 @@ async function main() {
     await sleep(800);
     const ln = (/Ln (\d+)/.exec(await status()) || [])[1];
     check('after the file is marked by itself the diff keeps the keyboard (Alt+↑ moves on)', ln === '3', `Ln ${ln} · focus ${focusAfter}`);
-    check('scrolling to the last block: read, and the file becomes 확인함', /확인 2\/4/.test(st) && acts.includes('확인 취소') && g.read >= 1 && g.unread === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
+    check('scrolling to the last block: read, and the file becomes 확인함', /확인 2\/4/.test(st) && acts.includes('블록 확인 취소') && g.read >= 1 && g.unread === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
     await shot('2-all-blocks');
 
     // a held file is not marked by reading it
@@ -281,12 +345,15 @@ async function main() {
     st = await marksBar();
     check('a held file stays 보류 while its blocks are read', /확인 2\/4/.test(st) && /보류/.test(st), st);
 
-    // Alt+Enter: marks the file by hand; no open file is left (NOTE and LONG ok, MAIN on hold): the review comes back
+    // opened again, the file whose 확인 was taken off is read again; Space takes its block off again, then
+    // Alt+Enter marks the file by hand; no open file is left (NOTE and LONG ok, MAIN on hold): the review comes back
     await backToReview();
     await openFile(EXTRA);
-    await sleep(1500);
-    const stillOff = /확인 2\/4/.test(await marksBar());
+    st = await untilStatus(/확인 3\/4/, 'opened again: read again').catch((e) => e.message);
+    check('the file unmarked by hand, opened again: its block is read again', /확인 3\/4/.test(st), st);
     await focusDiff();
+    await space();
+    const stillOff = /확인 2\/4/.test(await untilStatus(/확인 2\/4/, 'Space: 블록 확인 취소').catch(() => ''));
     await d.key('Enter', { alt: true });
     r = await untilRows((x) => stateOf(x, EXTRA) === 'ok', 'Alt+Enter marks');
     let back = false;

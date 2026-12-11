@@ -13,7 +13,7 @@ const SEVERITY = { blocker: ['차단', 'bad'], major: ['중요', 'bad'], minor: 
 const REVIEWER = { copilot: 'Copilot', agent: '에이전트' };
 const STATUS_CLASS = { active: 'info', landed: 'warn', committed: 'ok', archived: 'muted' };
 // shown as the tooltip of the small "단축키" link next to the file list
-const KEYS_TIP = '리뷰 화면: ↑↓ 이동 · Enter 열기 · Space 확인 · H 보류\ndiff: Alt+↓ / Alt+↑ 다음·이전 변경 (파일 끝에서 다음 파일로)\nAlt+Shift+↓ / Alt+Shift+↑ 다음·이전 파일 · Alt+Enter 확인하고 다음 파일 · Alt+Shift+Enter 보류\nAlt+E 편집 모드 (편집 중 Alt+↑/↓는 줄 이동) · Esc 리뷰 화면\n누르면 단축키 보기·바꾸기';
+const KEYS_TIP = '리뷰 화면: ↑↓ 이동 · Enter 열기 · Space 확인 · H 보류\ndiff: Alt+↓ / Alt+↑ 다음·이전 변경 (파일 끝에서 다음 파일로)\nSpace 블록 확인/확인 취소 · Shift+Space 블록 보류 (우클릭 메뉴에도 있음)\nAlt+Shift+↓ / Alt+Shift+↑ 다음·이전 파일 · Alt+Enter 파일 확인하고 다음 파일 · Alt+Shift+Enter 파일 보류\nAlt+E 편집 모드 (편집 중 Alt+↑/↓는 줄 이동) · Esc 리뷰 화면\n누르면 단축키 보기·바꾸기';
 const PV_TIP = '미리보기 탭이라 다른 작업을 열면 이 탭이 바뀝니다. 누르면 이 탭을 유지합니다.';
 /** "#6" of a task id like "6-readme" (what the tree shows). */
 const taskNo = (id) => { const m = /^(\d+)-/.exec(String(id || '')); return m ? '#' + m[1] : String(id || ''); };
@@ -493,7 +493,7 @@ class ReviewPanel {
     const cmStale = !!(latestRev && latestRev.commit && latestRev.commit !== info.tip);
     const row = (f, { inGroup = null } = {}) => {
       const v = vOf(f);
-      const mark = !vs ? '' : v.state === 'hold' ? ` <span class="badge warn">보류</span>${v.note ? ` <span class="muted note">${esc(v.note)}</span>` : ''}`
+      const mark = !vs ? '' : v.state === 'hold' ? ` <span class="badge warn">${v.held ? `블록 보류 ${v.held}` : '보류'}</span>${v.note ? ` <span class="muted note">${esc(v.note)}</span>` : ''}`
         : v.state === 'changed' ? ` <span class="badge info">확인 후 바뀜</span>${v.since ? ' <a href="#" class="since" title="확인한 때와 지금 비교">바뀐 부분</a>' : ''}` : '';
       const low = vs && v.low ? ` <span class="badge muted">${v.low === 'whitespace' ? '공백만' : '생성'}</span>` : '';
       const cms = cmOf.get(f.path) || (f.from && cmOf.get(f.from)) || [];
@@ -591,7 +591,7 @@ class ReviewPanel {
     if (!vs || !vs.n.total) return '';
     const n = vs.n;
     const all = n.ok === n.total;
-    const tip = 'Space 확인 · H 보류 · diff에서 Alt+Enter 확인하고 다음 파일';
+    const tip = 'Space 확인 · H 보류 · diff에서 Space 블록 확인 · Shift+Space 블록 보류';
     const counts = `<span class="vprog${all ? ' done' : ''}" title="${esc(tip)}">${all ? '모두 확인함' : `확인 ${n.ok}/${n.total}`}${n.hold ? ` · 보류 ${n.hold}` : ''}${n.changed ? ` · 바뀜 ${n.changed}` : ''}</span>`;
     const filter = this.onlyLeft ? ' · <a href="#" data-cmd="onlyLeft" class="vfilter">모두 보기</a>'
       : n.ok && !all ? ` · <a href="#" data-cmd="onlyLeft" class="vfilter">남은 ${n.left}개만</a>` : '';

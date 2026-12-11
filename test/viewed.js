@@ -175,13 +175,14 @@ async function main() {
   viewed.mark(s, T.id, [fm], 'ok', info.tip);
   assert(!viewed.autoMark(viewed.read(s, T.id), fm), 'marked already');
   viewed.mark(s, T.id, [fm], null);
-  assert(!viewed.autoMark(viewed.read(s, T.id), fm), 'the mark was taken off by hand: not set again for this version');
-  assert(viewed.autoMark(viewed.read(s, T.id), { ...fm, blobs: 'other' }), 'the file changed: reading it marks it again');
-  assert.deepStrictEqual(viewed.seenBlocks(viewed.read(s, T.id), fm, all).sort(), [...all].sort(), 'taking the mark off keeps the blocks read');
+  assert.deepStrictEqual(viewed.seenBlocks(viewed.read(s, T.id), fm, all), [], 'taking the 확인 off: its blocks are unread again');
+  assert(viewed.autoMark(viewed.read(s, T.id), fm), 'and reading them again marks the file');
+  viewed.seeBlocks(s, T.id, fm, all, all);
   viewed.mark(s, T.id, [fm], 'hold', info.tip);
   assert(!viewed.autoMark(viewed.read(s, T.id), fm), 'a held file is not marked by reading');
   viewed.mark(s, T.id, [fm], null);
   assert(viewed.autoMark(viewed.read(s, T.id), fm), 'a hold lifted: reading marks it');
+  assert.strictEqual(viewed.seenBlocks(viewed.read(s, T.id), fm, all).length, 3, 'lifting a file hold keeps its blocks read');
   viewed.mark(s, T.id, [fm], 'ok', 'old-tip');
   assert(viewed.autoMark(viewed.read(s, T.id), { ...fm, blobs: 'other' }), '확인 후 바뀜: reading the rest marks it again');
   viewed.mark(s, T.id, [fm], null);
@@ -191,7 +192,56 @@ async function main() {
   assert(twice.length === 2 && twice[1] === twice[0] + '~2', JSON.stringify(twice));
   M(['top', 'l1', 'L2', 'l3', 'l4', 'l5', 'l6', 'l7', 'L8 again', 'l9']);
   viewed.mark(s, T.id, [by('b.js')], null);
-  ok('reading every block marks the file: not a held one, not one unmarked by hand; equal blocks get their own ids');
+  ok('reading every block marks the file, not a held one; taking 확인 off makes the blocks unread; equal blocks get their own ids');
+
+  // ---------------------------------------------------------------- a block by hand: 확인 / 보류 / 확인 취소
+  info = await s.taskInfo(T.id, { checkSvn: false });
+  hunks = await s.changeLines(T.id, 'm.cs');
+  fm = by('m.cs');
+  all = hunks.map((h) => h.id);
+  const [b1, b2, b3] = all;
+  viewed.mark(s, T.id, [fm], null);
+  viewed.seeBlocks(s, T.id, fm, all, all);
+  viewed.mark(s, T.id, [fm], 'ok', info.tip);
+  let r = viewed.setBlocks(s, T.id, fm, [b2], 'hold', all);
+  assert.deepStrictEqual([r.seen.sort(), r.held], [[b1, b3].sort(), [b2]]);
+  let data = viewed.read(s, T.id);
+  sum = viewed.summary(info.files, data);
+  assert.strictEqual(sum.by['m.cs'].state, 'hold', 'a held block: the file is 보류 (its 확인 is gone)');
+  assert.strictEqual(sum.by['m.cs'].held, 1);
+  assert(viewed.used(data) && !viewed.autoMark(data, fm), 'a file with a held block is not marked by reading');
+  viewed.seeBlocks(s, T.id, fm, all, all);
+  assert.deepStrictEqual(viewed.heldBlocks(viewed.read(s, T.id), fm, all), [b2], 'a held block is not read by being on screen');
+  assert.deepStrictEqual(await viewed.heldLines(s, T.id, [fm]), { 'm.cs': String(hunks[1].new) }, 'lines of the held block');
+  const got2 = await require('../src/mcp/tools').TOOLS.find((x) => x.name === 'svnwt_task_review_get').handler(s, { task: T.id });
+  assert(got2.userReview.heldForAnotherLook.some((h) => h.file === 'm.cs' && h.lines === String(hunks[1].new)), JSON.stringify(got2.userReview));
+  r = viewed.setBlocks(s, T.id, fm, [b2], 'ok', all);
+  assert(r.held.length === 0 && r.seen.length === 3, '블록 확인 lifts its hold');
+  data = viewed.read(s, T.id);
+  assert.strictEqual(viewed.summary(info.files, data).by['m.cs'].state, 'todo');
+  assert(viewed.autoMark(data, fm), 'every block read, none held: the diff marks the file');
+  viewed.mark(s, T.id, [fm], 'ok', info.tip);
+  r = viewed.setBlocks(s, T.id, fm, [b1, b3], null, all);
+  assert.deepStrictEqual(r.seen, [b2], '블록 확인 취소: those blocks are unread');
+  assert.strictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['m.cs'].state, 'todo', 'and the file is not 확인함 any more');
+  viewed.setBlocks(s, T.id, fm, [b1], 'hold', all);
+  viewed.mark(s, T.id, [fm], null);
+  assert.deepStrictEqual(viewed.heldBlocks(viewed.read(s, T.id), fm, all), [], 'lifting the file hold lifts its blocks');
+  viewed.setBlocks(s, T.id, fm, [b3], 'hold', all);
+  viewed.mark(s, T.id, [fm], 'ok', info.tip);
+  assert.deepStrictEqual(viewed.heldBlocks(viewed.read(s, T.id), fm, all), [], '파일 확인 by hand lifts the holds of its blocks');
+  // a mark taken off before 0.5.24 kept the blocks read (entry.x): the diff turns them unread
+  const vf = path.join(scope.home, 'tasks', T.id + '.viewed.json');
+  const raw = JSON.parse(R(vf));
+  raw.files['m.cs'] = { x: fm.blobs, h: { k: fm.blobs, s: all, t: 3 } };
+  W(vf, JSON.stringify(raw));
+  data = viewed.read(s, T.id);
+  assert(viewed.unmarkedBefore(data, fm) && !viewed.autoMark(data, fm));
+  viewed.setBlocks(s, T.id, fm, all, null, all);
+  data = viewed.read(s, T.id);
+  assert(!viewed.unmarkedBefore(data, fm) && viewed.autoMark(data, fm) && !viewed.seenBlocks(data, fm, all).length);
+  viewed.mark(s, T.id, [fm], null);
+  ok('blocks by hand: 보류 makes the file 보류 and is not read by being on screen, 확인 lifts it, 확인 취소 takes the file 확인 off; old unmarked entries');
 
   // ---------------------------------------------------------------- files rarely read
   W(path.join(T.workPath, 'Form1.Designer.cs'), 'partial class Form1 {}\r\n');

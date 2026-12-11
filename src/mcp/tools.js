@@ -8,14 +8,17 @@ const viewed = require('../core/viewed');
 
 /**
  * What the user marked while reading the diff in the review panel (src/core/viewed.js): files set aside for another
- * look with their notes, files that changed after the user had checked them. {} when the user marked nothing.
+ * look with their notes and the lines of the blocks held, files that changed after the user had checked them.
+ * {} when the user marked nothing.
  */
-function userMarks(svc, task, files) {
+async function userMarks(svc, task, files) {
   try {
     const data = viewed.read(svc, task);
     if (!viewed.used(data)) return {};
     const sum = viewed.summary(files, data);
-    const held = files.filter((f) => sum.by[f.path].state === 'hold').map((f) => ({ file: f.path, ...(sum.by[f.path].note ? { note: sum.by[f.path].note } : {}) }));
+    const heldFiles = files.filter((f) => sum.by[f.path].state === 'hold');
+    const at = await viewed.heldLines(svc, task, heldFiles);
+    const held = heldFiles.map((f) => ({ file: f.path, ...(at[f.path] ? { lines: at[f.path] } : {}), ...(sum.by[f.path].note ? { note: sum.by[f.path].note } : {}) }));
     const changed = files.filter((f) => sum.by[f.path].state === 'changed').map((f) => f.path);
     return { userReview: { checked: sum.n.ok, of: sum.n.total, ...(held.length ? { heldForAnotherLook: held } : {}), ...(changed.length ? { changedAfterUserChecked: changed } : {}) } };
   } catch (_) { return {}; }
@@ -360,7 +363,7 @@ const TOOLS = [
   },
   {
     name: 'svnwt_task_review_get',
-    description: 'Get everything needed to review a task like a pull request (only when the user asks for a review): goal, commits, files, full diff, project instructions, `mustCheck` (the items the review has to go through) and `howToReview`. A review looks for problems in the code (read the changed files and their callers in the worktree) and checks every mustCheck item; it does not describe the change. `userReview.heldForAnotherLook` (when present) lists files the user set aside to look at again, with their notes: review those closely and answer each note in a comment on that file. Then call svnwt_task_review_submit.',
+    description: 'Get everything needed to review a task like a pull request (only when the user asks for a review): goal, commits, files, full diff, project instructions, `mustCheck` (the items the review has to go through) and `howToReview`. A review looks for problems in the code (read the changed files and their callers in the worktree) and checks every mustCheck item; it does not describe the change. `userReview.heldForAnotherLook` (when present) lists files the user set aside to look at again, with their notes and `lines` (the blocks held, task side): review those closely and answer each note in a comment on that file. Then call svnwt_task_review_submit.',
     inputSchema: { type: 'object', required: ['task'], properties: { task: TASK, maxChars: { type: 'number', description: 'Diff truncation (default 80000).' } } },
     async handler(svc, a) {
       const { info, instructions, items } = await reviewItems(svc, a.task);
@@ -382,7 +385,7 @@ const TOOLS = [
         // earlier corrections in the same files: the same mistake again is a problem to report
         ...(await examplesField(svc, { task: a.task, files: info.files.map((f) => f.path) })),
         // files the user held for another look (with why): look at those closely and answer the notes in comments
-        ...userMarks(svc, a.task, info.files),
+        ...(await userMarks(svc, a.task, info.files)),
         mustCheck: items,
         howToReview: REVIEW_STEPS,
       };
