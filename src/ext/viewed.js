@@ -8,7 +8,7 @@
  * - blocks: the unit of the check. A change block is read once all its lines were on screen for a moment (Alt+↓/↑,
  *   scroll, minimap alike): a ✓ beside its first line and a green band beside its other lines (○ and amber while
  *   it is not, ‖ and purple while held), the same colours in the scroll bar. A file whose blocks are all read
- *   becomes 확인함 by itself (not one with a held block). Review comments of the latest review show at their lines.
+ *   becomes 확인됨 by itself (not one with a held block). Review comments of the latest review show at their lines.
  * - a block by hand: 블록 확인 / 블록 보류 / 블록 확인 취소 for the block at the cursor (the blocks of the selection;
  *   else the one on screen nearest to the cursor): Space and Shift+Space (toggles), the title bar, the right-click
  *   menu. A block made unread by hand is not read again while it stays on screen.
@@ -139,7 +139,7 @@ function noteVisible() {
   if (!markRead() && fresh.length) refreshReview(blocks.taskId);
 }
 
-/** Every block of the file in front is read: the file becomes 확인함. Returns true when it was marked now. */
+/** Every block of the file in front is read: the file becomes 확인됨. Returns true when it was marked now. */
 function markRead() {
   const b = blocks;
   const c = shown && shown.c;
@@ -149,7 +149,7 @@ function markRead() {
     if (!viewed.autoMark(viewed.read(api.service, c.task.id), c.f)) return false;
     viewed.mark(api.service, c.task.id, [c.f], 'ok', c.tip);
   } catch (_) { return false; /* read-only home */ }
-  vscode.window.setStatusBarMessage(`$(pass) ${path.posix.basename(c.f.path)} 확인함`, 4000);
+  vscode.window.setStatusBarMessage(`$(pass) ${path.posix.basename(c.f.path)} 확인됨`, 4000);
   changed(c.task.id);
   return true;
 }
@@ -179,7 +179,7 @@ async function trackBlocks(c, st) {
   const data = viewed.read(api.service, c.task.id);
   let seen = new Set(viewed.seenBlocks(data, c.f, all));
   const held = new Set(viewed.heldBlocks(data, c.f, all));
-  // a file marked 확인함 (by hand, in the list): its blocks are read
+  // a file marked 확인됨 (by hand, in the list): its blocks are read
   if (st === 'ok' && seen.size < all.length) {
     seen = new Set(all);
     try { viewed.seeBlocks(api.service, c.task.id, c.f, all, all); } catch (_) { /* read-only home */ }
@@ -227,7 +227,7 @@ function showBar() {
   const st = sum.by[c.f.path].state;
   const mine = blocks && blocks.right === c.nav.right;
   const b = mine && (blocks.hunks.length > 1 || blocks.held.size) ? ` · 블록 ${blocks.seen.size}/${blocks.hunks.length}${blocks.held.size ? ` · 블록 보류 ${blocks.held.size}` : ''}` : '';
-  bar.text = `$(checklist) ${n.ok === n.total ? '모두 확인함' : `확인 ${n.ok}/${n.total}`}${st === 'hold' && !(mine && blocks.held.size) ? ' · 보류' : st === 'changed' ? ' · 확인 후 바뀜' : ''}${b}`;
+  bar.text = `$(checklist) ${n.ok === n.total ? '모두 확인됨' : `확인 ${n.ok}/${n.total}`}${st === 'hold' && !(mine && blocks.held.size) ? ' · 보류' : st === 'changed' ? ' · 변경됨' : ''}${b}`;
   bar.tooltip = `#${c.task.no} 남은 파일${n.hold ? ` · 보류 ${n.hold}` : ''}\nSpace 블록 확인/확인 취소 · Shift+Space 블록 보류\nAlt+Enter 파일 확인하고 다음 파일 · Alt+Shift+Enter 파일 보류`;
   bar.show();
 }
@@ -296,7 +296,7 @@ async function toggleFile(taskId, rel, hold) {
   changed(taskId);
 }
 
-/** Several files at once (a folder, the files rarely read): all 확인함, or no mark when they all were. */
+/** Several files at once (a folder, the files rarely read): all 확인됨, or no mark when they all were. */
 async function toggleMany(taskId, rels) {
   const r = await rangeOf(taskId);
   const sum = sumOf(taskId, r.files);
@@ -364,7 +364,7 @@ const BLOCK_DONE = { ok: '블록 확인', hold: '블록 보류', null: '블록 �
 /**
  * Set the blocks at the cursor: state 'ok' | 'hold' | null. Space / Shift+Space toggle by the context key svnwt.blockState
  * (package.json: 블록 확인 ↔ 블록 확인 취소, 블록 보류 ↔ 블록 보류 풀기). A block made
- * unread stays unread while on screen; the file follows (확인함 when every block is read, 보류 with a held block).
+ * unread stays unread while on screen; the file follows (확인됨 when every block is read, 보류 with a held block).
  */
 async function setBlocksInDiff(state) {
   const c = shown && shown.c;
@@ -418,22 +418,7 @@ async function goTo(nav, f) {
   else await api.openDiff(nav.taskId, f, {});
 }
 
-/** What changed in a file since it was marked: the file at the tip of that moment ↔ the worktree file. */
-async function sinceDiff(taskId, rel) {
-  const r = await rangeOf(taskId);
-  const f = r.files.find((x) => x.path === rel);
-  if (!f) return;
-  const since = sumOf(taskId, r.files).by[f.path].since;
-  const git = since ? await api.service.git(r.scope) : null;
-  if (!git || !(await git.blob(since, f.path))) {
-    vscode.window.showInformationMessage(`${path.posix.basename(f.path)}: 확인한 때의 파일이 없어 전체 diff를 엽니다.`);
-    await api.openDiff(taskId, f, {});
-    return;
-  }
-  await api.openDiff(taskId, f, { since });
-}
-
-/** Files not marked 확인함 as one multi-file diff; a file changed after its mark from the content of that moment. */
+/** Files not marked 확인됨 as one multi-file diff; a file changed after its mark from the content of that moment. */
 async function openLeft(taskId) {
   const r = await rangeOf(taskId);
   const sum = sumOf(taskId, r.files);
@@ -445,13 +430,13 @@ async function openLeft(taskId) {
   await api.openChanges(taskId, { only });
 }
 
-/** Files not marked 확인함 yet (보류 last), one opens in the diff; or all of them at once. */
+/** Files not marked 확인됨 yet (보류 last), one opens in the diff; or all of them at once. */
 async function remaining() {
   const c = await current();
   if (!c) return;
   const sum = sumOf(c.task.id, c.files);
   const ICON = { todo: '$(circle-large-outline)', changed: '$(diff)', hold: '$(debug-pause)' };
-  const DESC = { todo: '', changed: '확인 후 바뀜', hold: '보류' };
+  const DESC = { todo: '', changed: '변경됨', hold: '보류' };
   const rank = (f) => { const s = sum.by[f.path]; return (s.state === 'hold' ? 2 : 0) + (s.low ? 1 : 0); };
   const left = c.files.filter((f) => sum.by[f.path].state !== 'ok').sort((a, b) => rank(a) - rank(b));
   if (!left.length) { vscode.window.showInformationMessage(`#${c.task.no}: 모두 확인했습니다.`); return; }
@@ -497,7 +482,7 @@ async function confirmLeft(t) {
   } catch (_) { return true; }
 }
 
-/** Every file of the task is 확인함 (the status bar's 모두 확인함). Not an archived task: it has no marks. */
+/** Every file of the task is 확인됨 (the status bar's 모두 확인됨). Not an archived task: it has no marks. */
 async function allViewed(taskId) {
   try {
     const r = await rangeOf(taskId);
@@ -557,7 +542,6 @@ function register(ctx, reg, lend) {
   reg('svnwt.viewedHold', (taskId, rel) => (taskId && rel ? toggleFile(taskId, rel, true) : toggleInDiff(true)));
   reg('svnwt.viewedUnhold', () => toggleInDiff(true));
   reg('svnwt.viewedMany', (taskId, rels) => toggleMany(taskId, rels || []));
-  reg('svnwt.viewedSince', (taskId, rel) => sinceDiff(taskId, rel));
   reg('svnwt.viewedRemaining', () => remaining());
   reg('svnwt.viewedOpenLeft', async (taskId) => { const c = taskId ? null : await current(); const id = taskId || (c && c.task.id); if (id) await openLeft(id); });
   reg('svnwt.viewedAskHolds', (taskId) => askHolds(taskId));

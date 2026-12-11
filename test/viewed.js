@@ -101,7 +101,7 @@ async function main() {
   assert.strictEqual(String(await git.blob(sum.by['b.js'].since, 'b.js')), 'function b() {}\r\n', 'the content as it was when marked');
   const order = info.files.map((f) => f.path);
   assert.strictEqual(order[viewed.nextOpen(info.files, sum, order.indexOf('a.cs'))], 'b.js');
-  ok('a commit to a marked file: 확인 후 바뀜 with the tip of the mark; others keep their marks; nextOpen finds it');
+  ok('a commit to a marked file: 변경됨 with the tip of the mark; others keep their marks; nextOpen finds it');
 
   viewed.mark(s, T.id, [by('b.js')], 'ok', info.tip);
   assert.strictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['b.js'].state, 'ok');
@@ -135,7 +135,7 @@ async function main() {
   assert.strictEqual(sum.by['a.cs'].state, 'changed', JSON.stringify(sum.by));
   assert.strictEqual(sum.by['b.js'].state, 'ok');
   assert(R(path.join(T.workPath, 'a.cs')).includes('svn side'));
-  ok('SVN changed a marked file underneath: 확인 후 바뀜');
+  ok('SVN changed a marked file underneath: 변경됨');
 
   // ---------------------------------------------------------------- change blocks
   const M = (lines) => W(path.join(T.workPath, 'm.cs'), [...lines, ''].join('\r\n'));
@@ -184,7 +184,7 @@ async function main() {
   assert(viewed.autoMark(viewed.read(s, T.id), fm), 'a hold lifted: reading marks it');
   assert.strictEqual(viewed.seenBlocks(viewed.read(s, T.id), fm, all).length, 3, 'lifting a file hold keeps its blocks read');
   viewed.mark(s, T.id, [fm], 'ok', 'old-tip');
-  assert(viewed.autoMark(viewed.read(s, T.id), { ...fm, blobs: 'other' }), '확인 후 바뀜: reading the rest marks it again');
+  assert(viewed.autoMark(viewed.read(s, T.id), { ...fm, blobs: 'other' }), '변경됨: reading the rest marks it again');
   viewed.mark(s, T.id, [fm], null);
   // the same change twice in a file
   M(['l1', 'X', 'l2', 'l3', 'l4', 'l5', 'l6', 'l7', 'X', 'l8', 'l9']);
@@ -223,7 +223,7 @@ async function main() {
   viewed.mark(s, T.id, [fm], 'ok', info.tip);
   r = viewed.setBlocks(s, T.id, fm, [b1, b3], null, all);
   assert.deepStrictEqual(r.seen, [b2], '블록 확인 취소: those blocks are unread');
-  assert.strictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['m.cs'].state, 'todo', 'and the file is not 확인함 any more');
+  assert.strictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['m.cs'].state, 'todo', 'and the file is not 확인됨 any more');
   viewed.setBlocks(s, T.id, fm, [b1], 'hold', all);
   viewed.mark(s, T.id, [fm], null);
   assert.deepStrictEqual(viewed.heldBlocks(viewed.read(s, T.id), fm, all), [], 'lifting the file hold lifts its blocks');

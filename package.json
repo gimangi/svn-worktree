@@ -475,11 +475,6 @@
       },
       {
         "category": "SVN Worktree",
-        "command": "svnwt.viewedSince",
-        "title": "확인 후 바뀐 부분"
-      },
-      {
-        "category": "SVN Worktree",
         "command": "svnwt.viewedMany",
         "title": "여러 파일 확인 표시"
       },
@@ -1083,10 +1078,6 @@
           "when": "false"
         },
         {
-          "command": "svnwt.viewedSince",
-          "when": "false"
-        },
-        {
           "command": "svnwt.viewedMany",
           "when": "false"
         },
@@ -1514,7 +1505,7 @@
             "**/yarn.lock",
             "**/pnpm-lock.yaml"
           ],
-          "markdownDescription": "리뷰 화면 맨 아래 *볼 필요가 적은 파일*에 접어 둘 파일 (glob, 대소문자 무시). 공백만 바뀐 파일도 여기에 들어갑니다. diff의 `Alt+Enter`는 이 파일들을 마지막에 엽니다."
+          "markdownDescription": "리뷰 화면 맨 아래 *볼 필요가 적은 파일*에 접어 둘 파일 (glob, 대소문자 무시). 공백만 변경된 파일도 여기에 들어갑니다. diff의 `Alt+Enter`는 이 파일들을 마지막에 엽니다."
         },
         "svnwt.diffPlacement": {
           "type": "string",

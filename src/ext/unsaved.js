@@ -93,9 +93,9 @@ async function warnStale(filter = {}, { force = false } = {}) {
     let label = ' (working copy)';
     if (v.taskId) { try { const t = service.resolveTask(v.taskId).task; label = ` (#${t.no})`; } catch (_) { label = ''; } }
     const name = path.basename(v.fsPath);
-    log(`저장하지 않은 편집 중 디스크 파일이 바뀜: ${v.fsPath}`);
+    log(`저장하지 않은 편집 중 디스크 파일이 변경됨: ${v.fsPath}`);
     vscode.window.showWarningMessage(
-      `${name}${label}: 저장하지 않은 편집이 있는데 디스크의 파일이 바뀌었습니다. 이대로 저장하면 새로 들어온 내용을 덮어씁니다.`,
+      `${name}${label}: 저장하지 않은 편집이 있는데 디스크의 파일이 변경됐습니다. 이대로 저장하면 새로 들어온 내용을 덮어씁니다.`,
       '저장된 파일과 비교', '편집 버리고 다시 읽기',
     ).then(async (a) => {
       if (!a || v.doc.isClosed) return;

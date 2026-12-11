@@ -2020,7 +2020,7 @@ class Service {
     const files = paths.map((f) => relPosix(root, f));
     const list = files.length <= 5 ? files.join(', ') : `${files.slice(0, 5).join(', ')} 외 ${files.length - 5}개`;
     const e = new Error(`working copy에 VS Code에서 저장하지 않은 편집이 있어 ${what} 않았습니다: ${list}. `
-      + '저장하지 않은 채로 하면 편집기가 바뀌기 전 내용으로 남아 저장할 때 "The content of the file is newer" 오류가 납니다. 편집을 저장하거나 되돌린 뒤 다시 하세요 (에이전트는 사용자에게 요청).');
+      + '저장하지 않은 채로 하면 편집기가 변경 전 내용으로 남아 저장할 때 "The content of the file is newer" 오류가 납니다. 편집을 저장하거나 되돌린 뒤 다시 하세요 (에이전트는 사용자에게 요청).');
     e.code = 'UNSAVED';
     e.files = files;
     e.paths = paths;
@@ -3140,7 +3140,7 @@ class Service {
     } catch (e) {
       // nothing in the working copy was touched yet
       fs.rmSync(dir, { recursive: true, force: true });
-      step(e.cancelled ? '취소함 (working copy 는 바뀌지 않음)' : `실패 (working copy 는 바뀌지 않음): ${e.message}`);
+      step(e.cancelled ? '취소함 (working copy 는 변경되지 않음)' : `실패 (working copy 는 변경되지 않음): ${e.message}`);
       throw e;
     }
     // phase "stashing" until this task is on the working copy: if VS Code stops in between, the next start puts
@@ -4056,7 +4056,7 @@ class Service {
         this._step(`[로컬 빌드] 빌드 방법을 찾음: ${d.command}`);
         scope = this.resolveScope(scope.id);
       }
-      if (onOutput && d.targets.length) { try { onOutput(`빌드할 .sln: ${d.targets.join(', ')}${d.candidates.length > d.targets.length ? ` (찾은 ${d.candidates.length}개 중 바뀐 파일이 있는 것)` : ''}`); } catch (_) { /* ignore */ } }
+      if (onOutput && d.targets.length) { try { onOutput(`빌드할 .sln: ${d.targets.join(', ')}${d.candidates.length > d.targets.length ? ` (찾은 ${d.candidates.length}개 중 변경된 파일이 있는 것)` : ''}`); } catch (_) { /* ignore */ } }
     }
     const command = scope.localBuild.trim();
     if (!command) return null; // chosen: no build

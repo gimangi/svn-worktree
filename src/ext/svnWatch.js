@@ -173,7 +173,7 @@ function createSvnWatch({ vscode, service, refreshAll, log, onCommitted, stateFi
     const later = infos.flatMap((i) => i.later);
     const left = later.length ? ` 제외: ${names(later)} (${reasons(later)})` : '';
     if (ask.length === 1) return `${label(ask[0].scope)}: SVN 기준 ${moved(ask[0])}. ${names(ask[0].ready)} 작업을 새 기준으로 rebase할까요?${left}`;
-    return `SVN 기준 바뀜: ${ask.map((i) => `${label(i.scope)} ${moved(i)}`).join(', ')}. ${names(ask.flatMap((i) => i.ready))} 작업을 새 기준으로 rebase할까요?${left}`;
+    return `SVN 기준 변경됨: ${ask.map((i) => `${label(i.scope)} ${moved(i)}`).join(', ')}. ${names(ask.flatMap((i) => i.ready))} 작업을 새 기준으로 rebase할까요?${left}`;
   }
 
   /** Ask once for all the scopes; on a yes rebase what is behind at that moment (the answer may come much later). */
@@ -194,7 +194,7 @@ function createSvnWatch({ vscode, service, refreshAll, log, onCommitted, stateFi
     if (!infos.length) return false;
     if (!infos.some((i) => i.ready.length)) {
       const later = infos.flatMap((i) => i.later);
-      quiet(`SVN 기준 바뀜: ${names(later)} 나중에 rebase (${reasons(later)})`);
+      quiet(`SVN 기준 변경됨: ${names(later)} 나중에 rebase (${reasons(later)})`);
       return true;
     }
     detached(askRebase(infos));

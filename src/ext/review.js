@@ -19,7 +19,7 @@ const PV_TIP = '미리보기 탭이라 다른 작업을 열면 이 탭이 바뀝
 const taskNo = (id) => { const m = /^(\d+)-/.exec(String(id || '')); return m ? '#' + m[1] : String(id || ''); };
 const FILE_ROWS_MAX = 300; // changed files listed in the review until "모두 표시"
 // tooltip of the mark at the start of a file row (확인 / 보류, src/core/viewed.js)
-const VIEW_TIP = { todo: '확인 표시 (Space)', ok: '확인함 · 누르면 취소', changed: '확인 후 바뀜 · 누르면 다시 확인', hold: '보류 · 누르면 확인' };
+const VIEW_TIP = { todo: '확인 표시 (Space)', ok: '확인됨 · 누르면 취소', changed: '변경됨 · 누르면 다시 확인', hold: '보류 · 누르면 확인' };
 
 /**
  * PR-like review panel for one task.
@@ -170,7 +170,6 @@ class ReviewPanel {
         case 'showAllFiles': this.allFiles = true; return this.update();
         case 'viewed': return vscode.commands.executeCommand('svnwt.viewedToggle', this.taskId, m.path);
         case 'hold': return vscode.commands.executeCommand('svnwt.viewedHold', this.taskId, m.path);
-        case 'sinceDiff': return vscode.commands.executeCommand('svnwt.viewedSince', this.taskId, m.path);
         case 'onlyLeft': this.onlyLeft = !this.onlyLeft; return this.update();
         case 'viewedMany': return vscode.commands.executeCommand('svnwt.viewedMany', this.taskId, m.paths);
         case 'openLeft': return vscode.commands.executeCommand('svnwt.viewedOpenLeft', this.taskId);
@@ -359,7 +358,7 @@ class ReviewPanel {
         buttons = [['rebaseLand', 'rebase 후 커밋 준비', 'primary'], ['openChanges', '모든 변경 사항 보기']];
       }
       if (!info.baseIsLatest && !waitFor.length) {
-        notes.push(['info', `작업을 시작한 뒤 SVN 기준이 ${info.svnBaseCommitsBehind}번 바뀌었습니다.`]);
+        notes.push(['info', `작업을 시작한 뒤 SVN 기준이 ${info.svnBaseCommitsBehind}번 변경됐습니다.`]);
         links.push(['sync', '최신 SVN 기준으로 rebase']);
       }
     } else if (t.status === 'landed' && prepared) {
@@ -494,11 +493,11 @@ class ReviewPanel {
     const row = (f, { inGroup = null } = {}) => {
       const v = vOf(f);
       const mark = !vs ? '' : v.state === 'hold' ? ` <span class="badge warn">${v.held ? `블록 보류 ${v.held}` : '보류'}</span>${v.note ? ` <span class="muted note">${esc(v.note)}</span>` : ''}`
-        : v.state === 'changed' ? ` <span class="badge info">확인 후 바뀜</span>${v.since ? ' <a href="#" class="since" title="확인한 때와 지금 비교">바뀐 부분</a>' : ''}` : '';
+        : v.state === 'changed' ? ' <span class="badge info">변경됨</span>' : '';
       const low = vs && v.low ? ` <span class="badge muted">${v.low === 'whitespace' ? '공백만' : '생성'}</span>` : '';
       const cms = cmOf.get(f.path) || (f.from && cmOf.get(f.from)) || [];
       const cm = cms.length ? ` <span class="badge ${cmStale ? 'muted' : 'info'} cm" title="${esc(cms.map((c) => `${c.line ? c.line + ': ' : ''}${String(c.body).split('\n')[0]}`).join('\n'))}">코멘트 ${cms.length}</span>` : '';
-      const blk = vs && v.blocks && v.state !== 'ok' && v.blocks.total > 1 && v.blocks.seen ? ` <span class="muted blk" title="diff에서 읽은 변경 블록. 다 읽으면 확인함이 됨">블록 ${v.blocks.seen}/${v.blocks.total}</span>` : '';
+      const blk = vs && v.blocks && v.state !== 'ok' && v.blocks.total > 1 && v.blocks.seen ? ` <span class="muted blk" title="diff에서 읽은 변경 블록. 다 읽으면 확인됨">블록 ${v.blocks.seen}/${v.blocks.total}</span>` : '';
       const label = `${f.from ? `<span class="muted">${esc(f.from)} → </span>` : ''}${esc(f.path)}`;
       return `
       <tr class="file nav${vs ? ` v-${v.state}` : ''}${vs && vs.last === f.path ? ' last' : ''}${inGroup !== null ? ' in' : ''}" tabindex="0" data-file='${esc(JSON.stringify(f))}'${inGroup !== null ? ` data-in="${esc(inGroup)}"` : ''}${vs && vs.last === f.path ? ' title="마지막으로 본 파일"' : ''}>
@@ -532,7 +531,7 @@ class ReviewPanel {
     // one flat list with full paths: rows grouped under folder rows read as too much (2026-12-10)
     let fileRows = shown.map((f) => row(f)).join('');
     if (lowShown.length) {
-      fileRows += groupRow(':low', '볼 필요가 적은 파일', lowShown, { fold: true, tip: '생성 파일(svnwt.reviewLowFiles)과 공백만 바뀐 파일\nEnter 접기·펼치기 · Space 모두 확인' })
+      fileRows += groupRow(':low', '볼 필요가 적은 파일', lowShown, { fold: true, tip: '생성 파일(svnwt.reviewLowFiles)과 공백만 변경된 파일\nEnter 접기·펼치기 · Space 모두 확인' })
         + lowShown.map((f) => row(f, { inGroup: ':low' })).join('');
     }
     fileRows += moreRow;
@@ -546,7 +545,7 @@ class ReviewPanel {
       const stale = r.commit && r.commit !== info.tip ? '<span class="muted">(이전 커밋 기준)</span>' : '';
       const cm = (r.comments || []).map((c) => `
         <li class="sev-${esc(c.severity)}"><a href="#" class="loc" data-file="${esc(c.file)}" data-line="${esc(c.line || '')}">${esc(c.file)}${c.line ? ':' + esc(c.line) : ''}</a>
-        <span class="badge ${(SEVERITY[c.severity] || [])[1] || 'muted'}">${esc((SEVERITY[c.severity] || [c.severity])[0])}</span>${info.viewed && info.viewed.by[c.file] && info.viewed.by[c.file].state === 'ok' ? ' <span class="badge muted">파일 확인함</span>' : ''}
+        <span class="badge ${(SEVERITY[c.severity] || [])[1] || 'muted'}">${esc((SEVERITY[c.severity] || [c.severity])[0])}</span>${info.viewed && info.viewed.by[c.file] && info.viewed.by[c.file].state === 'ok' ? ' <span class="badge muted">파일 확인됨</span>' : ''}
         <div class="body">${esc(c.body)}</div></li>`).join('');
       const checks = r.checks || [];
       const checkLi = (c) => {
@@ -592,16 +591,16 @@ class ReviewPanel {
     const n = vs.n;
     const all = n.ok === n.total;
     const tip = 'Space 확인 · H 보류 · diff에서 Space 블록 확인 · Shift+Space 블록 보류';
-    const counts = `<span class="vprog${all ? ' done' : ''}" title="${esc(tip)}">${all ? '모두 확인함' : `확인 ${n.ok}/${n.total}`}${n.hold ? ` · 보류 ${n.hold}` : ''}${n.changed ? ` · 바뀜 ${n.changed}` : ''}</span>`;
+    const counts = `<span class="vprog${all ? ' done' : ''}" title="${esc(tip)}">${all ? '모두 확인됨' : `확인 ${n.ok}/${n.total}`}${n.hold ? ` · 보류 ${n.hold}` : ''}${n.changed ? ` · 변경됨 ${n.changed}` : ''}</span>`;
     const filter = this.onlyLeft ? ' · <a href="#" data-cmd="onlyLeft" class="vfilter">모두 보기</a>'
       : n.ok && !all ? ` · <a href="#" data-cmd="onlyLeft" class="vfilter">남은 ${n.left}개만</a>` : '';
     // once marks are in use: what is left as one multi-file diff, the held files as a question to the agent
-    const more = (n.ok || n.hold) && !all ? ' · <a href="#" data-cmd="openLeft" class="vfilter" title="확인 안 한 파일을 diff 하나로 엽니다. 확인 후 바뀐 파일은 확인한 때와 비교합니다.">남은 파일 diff</a>' : '';
+    const more = (n.ok || n.hold) && !all ? ' · <a href="#" data-cmd="openLeft" class="vfilter" title="확인 안 한 파일을 diff 하나로 엽니다. 변경됨 파일은 확인한 뒤의 변경만 보여 줍니다.">남은 파일 diff</a>' : '';
     const ask = n.hold ? ' · <a href="#" data-cmd="askHolds" class="vfilter" title="보류한 파일과 메모를 채팅 입력란에 넣습니다">보류 질문</a>' : '';
     return ` ${counts}${filter}${more}${ask}`;
   }
 
-  /** Thin bar under the file list title: share of files marked 확인함. */
+  /** Thin bar under the file list title: share of files marked 확인됨. */
   viewBar(vs) {
     if (!vs || !vs.n.total || !vs.n.ok) return '';
     return `<div class="vbar"><i style="width:${Math.round((vs.n.ok / vs.n.total) * 100)}%"></i></div>`;
@@ -713,7 +712,6 @@ class ReviewPanel {
     else if ((x = hit(e, 'tr.dir'))) toggleFold(x);
     else if ((x = hit(e, 'td.vck'))) post({ cmd: 'viewed', path: fileOf(x) });
     else if ((x = hit(e, 'a.vhold'))) { e.preventDefault(); post({ cmd: 'hold', path: fileOf(x) }); }
-    else if ((x = hit(e, 'a.since'))) { e.preventDefault(); post({ cmd: 'sinceDiff', path: fileOf(x) }); }
     else if ((x = hit(e, 'a.loc'))) { e.preventDefault(); post({ cmd: 'openFile', file: x.dataset.file, line: Number(x.dataset.line) || 0 }); }
     else if ((x = hit(e, 'a[data-cmd]'))) { e.preventDefault(); post({ cmd: x.dataset.cmd }); }
     else if ((x = hit(e, 'button[data-cmd]'))) post({ cmd: x.dataset.cmd });

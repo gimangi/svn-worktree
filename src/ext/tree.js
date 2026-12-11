@@ -130,7 +130,7 @@ class TaskTree {
           const bad = ex.filter((e) => e.kind === 'bad').length;
           const it = new vscode.TreeItem('리뷰 예시', ex.length ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
           it.description = ex.length ? `고친 예 ${bad} · 좋은 예 ${ex.length - bad}` : '아직 없음';
-          it.tooltip = '에이전트가 처음 올린 코드와 SVN에 커밋한 코드를 비교해 만듭니다.\n고친 예: 리뷰에서 바뀐 부분\n좋은 예: 바뀌지 않고 커밋한 부분\n같은 파일·폴더를 고치는 작업에 참고 자료로 전달합니다.';
+          it.tooltip = '에이전트가 처음 올린 코드와 SVN에 커밋한 코드를 비교해 만듭니다.\n고친 예: 리뷰에서 변경된 부분\n좋은 예: 변경 없이 커밋한 부분\n같은 파일·폴더를 고치는 작업에 참고 자료로 전달합니다.';
           it.iconPath = new vscode.ThemeIcon('mortar-board');
           it.id = 'examples';
           out.push({ kind: 'examples', item: it });
@@ -142,7 +142,7 @@ class TaskTree {
         return this.service.listExamples().slice().reverse().map((e) => {
           const it = new vscode.TreeItem(`${e.kind === 'bad' ? '고친 예' : '좋은 예'}: ${e.file}`);
           it.description = `#${e.taskNo} · ${String(e.at).slice(0, 10)}`;
-          it.tooltip = `${e.kind === 'bad' ? '리뷰에서 바뀐 부분' : '바뀌지 않고 커밋한 부분'}\n작업 #${e.taskNo} ${e.taskTitle || ''}\n${e.file}\n\n눌러서 보기`;
+          it.tooltip = `${e.kind === 'bad' ? '리뷰에서 변경된 부분' : '변경 없이 커밋한 부분'}\n작업 #${e.taskNo} ${e.taskTitle || ''}\n${e.file}\n\n눌러서 보기`;
           it.iconPath = new vscode.ThemeIcon(e.kind === 'bad' ? 'diff-modified' : 'pass', new vscode.ThemeColor(e.kind === 'bad' ? 'charts.orange' : 'charts.green'));
           it.contextValue = 'example';
           it.id = 'example:' + e.id;
@@ -208,7 +208,7 @@ class TaskTree {
         if (!tasks.length) {
           // no task yet: the two ways to start one, the usual one (hand it to the agent) first
           const ag = new vscode.TreeItem('에이전트에게 작업 맡기기…');
-          ag.tooltip = '작업과 worktree를 만들고 할 일을 에이전트에게 보냅니다. working copy는 바뀌지 않습니다.';
+          ag.tooltip = '작업과 worktree를 만들고 할 일을 에이전트에게 보냅니다. working copy는 변경되지 않습니다.';
           ag.command = { command: 'svnwt.agent.newTask', title: '에이전트에게 새 작업 맡기기', arguments: [el] };
           ag.iconPath = new vscode.ThemeIcon('sparkle');
           const it = new vscode.TreeItem('작업 없음. 눌러서 새 작업 만들기');

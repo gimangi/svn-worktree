@@ -141,7 +141,7 @@ function instructionFiles(ctx, { roots = [], worktrees = [] } = {}) {
       const rel = path.relative(w.path, f);
       let same = false;
       try { same = fs.readFileSync(f).equals(fs.readFileSync(path.join(w.svnPath, rel))); } catch (_) { /* not in SVN */ }
-      if (!same) push(f, `${w.label} (worktree 에서 바뀜, SVN 에 같이 커밋됨)`);
+      if (!same) push(f, `${w.label} (worktree에서 변경됨, SVN에 같이 커밋됨)`);
     }
   }
   return out;

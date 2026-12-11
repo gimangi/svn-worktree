@@ -26,7 +26,7 @@ async function removeOldId({ vscode, ctx, log }) {
     } catch (e) { log(`이전 확장 ${old} 제거 실패: ${e && e.message}`); }
   }
   if (removed.length) {
-    vscode.window.showInformationMessage('SVN Worktree: 확장 ID 가 바뀌어 이전 확장을 제거했습니다. 창을 다시 로드하면 정상 동작합니다.', '다시 로드')
+    vscode.window.showInformationMessage('확장 ID가 변경되어 이전 svnwt 확장을 제거했습니다. 창을 다시 로드하세요.', '다시 로드')
       .then((a) => { if (a) vscode.commands.executeCommand('workbench.action.reloadWindow'); }, () => {});
   }
   return removed;

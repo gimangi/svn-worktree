@@ -6,14 +6,14 @@ require('../hide-windows');
  *
  * 1. Review: a mark column; clicking a mark / Space = 확인, H = 보류; "확인 n/N" and the bar.
  * 2. Diff, by change block: a block on screen for a moment is read (✓ beside it); Alt+↓ and scrolling read the
- *    next ones; the file becomes 확인함 by itself with its last block, not a held file. A block by hand: Space
+ *    next ones; the file becomes 확인됨 by itself with its last block, not a held file. A block by hand: Space
  *    확인 ↔ 확인 취소 (not read again while on screen), Shift+Space 보류 (the file is 보류), the right-click menu,
  *    the title bar buttons following the block at the cursor. Alt+Enter on a marked file takes its 확인 off and
  *    makes its blocks unread; on an open file it marks it and moves on.
- * 3. A new commit to one block of a marked file: 확인 후 바뀜, "바뀐 부분" opens the diff since the mark; the other
- *    blocks stay read, so reading the changed one marks the file again.
+ * 3. A new commit to one block of a marked file: 변경됨 (no separate link); in the file's diff the other blocks stay
+ *    read, so reading the changed one marks the file again.
  * 4. 커밋 준비 with files left asks first; the review comment shows on its file row.
- * 5. Alt+↓ past the last file: with every file 확인함 it asks "모두 확인했습니다" (Enter = 리뷰 닫기), else only goes around.
+ * 5. Alt+↓ past the last file: with every file 확인됨 it asks "모두 확인했습니다" (Enter = 리뷰 닫기), else only goes around.
  */
 const fs = require('fs');
 const os = require('os');
@@ -231,7 +231,7 @@ async function main() {
     r = await untilRows((x) => stateOf(x, NOTE) === 'ok', 'click mark');
     const h1 = await head();
     const bar = await d.webview(`(doc) => { const b = doc.querySelector('.vbar i'); return b ? b.style.width : ''; }`, 8000, P);
-    check('click the mark: 확인함, "확인 1/N" and the bar', /확인 1\/4/.test(h1) && bar === '25%', `${h1} · bar ${bar}`);
+    check('click the mark: 확인됨, "확인 1/N" and the bar', /확인 1\/4/.test(h1) && bar === '25%', `${h1} · bar ${bar}`);
     // keyboard on a row: Space toggles, H holds
     const keyOn = (p, init) => d.webview(`(doc) => { const r = [...doc.querySelectorAll('tr.file')].find((x) => JSON.parse(x.dataset.file).path === ${JSON.stringify(p)}); r.focus(); r.dispatchEvent(new KeyboardEvent('keydown', Object.assign({ bubbles: true, cancelable: true }, ${JSON.stringify(init)}))); return true; }`, 8000, P);
     await keyOn(NOTE, { key: ' ', code: 'Space' });
@@ -248,14 +248,14 @@ async function main() {
     await shot('1-review');
 
     // ---------------------------------------------------------------- 2. diff: by change block
-    // a file of one block: read a moment after it is on screen, and with it the file is 확인함
+    // a file of one block: read a moment after it is on screen, and with it the file is 확인됨
     await openFile(EXTRA);
     let st = await untilStatus(/확인 2\/4/, 'one block on screen: the file is marked by itself');
     let acts = [];
     for (let i = 0; i < 40 && !acts.includes('블록 확인 취소'); i++) { await sleep(250); acts = await actions(); }
     let g = await gutter();
     console.log('title bar:', acts.join(' | '));
-    check('a block on screen for a moment is read (✓ beside it); its file becomes 확인함 by itself', acts.includes('블록 확인 취소') && /확인 2\/4/.test(st) && g.read >= 1 && g.unread === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
+    check('a block on screen for a moment is read (✓ beside it); its file becomes 확인됨 by itself', acts.includes('블록 확인 취소') && /확인 2\/4/.test(st) && g.read >= 1 && g.unread === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
     await shot('2-one-block');
     // VS Code's own: "…", Split Editor, the diff editor's Previous / Next Change
     const navButtons = acts.filter((a) => a !== 'More Actions...' && a !== '기타 작업...' && !/Split|분할|^(Previous|Next) Change$|^(이전|다음) 변경 내용$/.test(a));
@@ -271,10 +271,10 @@ async function main() {
     st = await marksBar();
     g = await untilGutter((x) => x.unread >= 1);
     acts = await untilActs('블록 확인');
-    check('Space on a read block: 블록 확인 취소, the file is not 확인함, the block stays unread on screen', /확인 1\/4/.test(st) && g.unread >= 1 && g.read === 0 && acts.includes('블록 확인'), `${st} · ✓ ${g.read} ○ ${g.unread} · ${acts.join(' | ')}`);
+    check('Space on a read block: 블록 확인 취소, the file is not 확인됨, the block stays unread on screen', /확인 1\/4/.test(st) && g.unread >= 1 && g.read === 0 && acts.includes('블록 확인'), `${st} · ✓ ${g.read} ○ ${g.unread} · ${acts.join(' | ')}`);
     await space();
-    st = await untilStatus(/확인 2\/4/, 'Space again: 블록 확인, the file 확인함');
-    check('Space again: 블록 확인, the file is 확인함 again', /확인 2\/4/.test(st), st);
+    st = await untilStatus(/확인 2\/4/, 'Space again: 블록 확인, the file 확인됨');
+    check('Space again: 블록 확인, the file is 확인됨 again', /확인 2\/4/.test(st), st);
     await space(true);
     st = await untilStatus(/보류/, 'Shift+Space: 블록 보류');
     g = await untilGutter((x) => x.held >= 1);
@@ -288,8 +288,8 @@ async function main() {
     console.log('menu:', menuKeys.join(' | '));
     await shot('2-context-menu');
     await clickMenu('블록 확인');
-    st = await untilStatus(/확인 2\/4/, 'right-click 블록 확인: the hold is lifted, the file 확인함').catch((e) => e.message);
-    check('right-click 블록 확인: the hold is lifted, the file is 확인함', /확인 2\/4/.test(st) && !/보류/.test(st), st);
+    st = await untilStatus(/확인 2\/4/, 'right-click 블록 확인: the hold is lifted, the file 확인됨').catch((e) => e.message);
+    check('right-click 블록 확인: the hold is lifted, the file is 확인됨', /확인 2\/4/.test(st) && !/보류/.test(st), st);
     // Alt+Enter on a marked file: its 확인 is taken off and its blocks are unread, not read again while on screen
     await focusDiff();
     await d.key('Enter', { alt: true });
@@ -333,13 +333,13 @@ async function main() {
     await sleep(800);
     const ln = (/Ln (\d+)/.exec(await status()) || [])[1];
     check('after the file is marked by itself the diff keeps the keyboard (Alt+↑ moves on)', ln === '3', `Ln ${ln} · focus ${focusAfter}`);
-    check('scrolling to the last block: read, and the file becomes 확인함', /확인 2\/4/.test(st) && acts.includes('블록 확인 취소') && g.read >= 1 && g.unread === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
+    check('scrolling to the last block: read, and the file becomes 확인됨', /확인 2\/4/.test(st) && acts.includes('블록 확인 취소') && g.read >= 1 && g.unread === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
     await shot('2-all-blocks');
 
     // a held file is not marked by reading it
     await backToReview();
     r = await untilRows((x) => stateOf(x, LONG) === 'ok', 'the review shows the file marked by reading');
-    check('the review list: the file read block by block is 확인함, the one unmarked by hand is not', stateOf(r, LONG) === 'ok' && stateOf(r, EXTRA) === 'todo', `${textOf(r, LONG)} / ${textOf(r, EXTRA)}`);
+    check('the review list: the file read block by block is 확인됨, the one unmarked by hand is not', stateOf(r, LONG) === 'ok' && stateOf(r, EXTRA) === 'todo', `${textOf(r, LONG)} / ${textOf(r, EXTRA)}`);
     await openFile(MAIN);
     await sleep(2500);
     st = await marksBar();
@@ -388,19 +388,18 @@ async function main() {
     write(LONG, again.join('\r\n') + '\r\n');
     await svc.commitTask(task.id, 'after the check');
     await d.webview(`(doc) => { const b = doc.querySelector('[data-cmd="refresh"]'); if (b) b.click(); return true; }`, 4000, P).catch(() => {});
-    r = await untilRows((x) => stateOf(x, LONG) === 'changed', '확인 후 바뀜', 20000);
-    check('a commit to a marked file: 확인 후 바뀜 with "바뀐 부분"', /확인 후 바뀜/.test(textOf(r, LONG)) && /바뀐 부분/.test(textOf(r, LONG)) && /바뀜 1/.test(await head()), textOf(r, LONG));
-    await clickRow(LONG, 'a.since');
-    const t2 = await waitTab(/확인한 때 ↔/, 'since diff');
-    // the two sides are filled a moment after the tab is there
-    let lines = '';
-    for (let i = 0; i < 40 && !/line\d/.test(lines); i++) {
-      await sleep(250);
-      lines = (await d.eval(`(() => { const e = [...document.querySelectorAll('.monaco-diff-editor .editor.original .view-lines')].find((x) => x.getBoundingClientRect().width > 0); return e ? e.innerText : ''; })()`)).replace(/\u00a0/g, ' ');
+    r = await untilRows((x) => stateOf(x, LONG) === 'changed', '변경됨', 20000);
+    check('a commit to a marked file: 변경됨, no separate link', /변경됨/.test(textOf(r, LONG)) && !/바뀐 부분|확인 후/.test(textOf(r, LONG)) && /변경됨 1/.test(await head()), textOf(r, LONG));
+    // the file opens in its usual diff: the two blocks that did not change are still read, the changed one is not
+    await openFile(LONG);
+    st = await untilStatus(/블록 2\/3|확인 2\/4/, 'the unchanged blocks stay read', 10000);
+    check('변경됨 opens the usual diff with only the changed block unread', /블록 2\/3|확인 2\/4/.test(st), st);
+    await focusDiff();
+    for (let i = 0; i < 3 && !/확인 2\/4/.test(st); i++) {
+      await d.key('ArrowDown', { alt: true });
+      st = await untilStatus(/확인 2\/4/, 'Alt+↓ to the changed block', 2500).catch(() => '');
     }
-    check('바뀐 부분: the file as marked ↔ now', !/after the check/.test(lines) && /75 \* 2/.test(lines), `${t2} · left: ${lines.slice(0, 60).replace(/\s+/g, ' ')}`);
-    await shot('3-since');
-    // the two blocks that did not change are still read: reading the changed one marks the file again
+    await shot('3-changed');
     st = await untilStatus(/확인 2\/4/, 'the changed block read: the file is marked again', 10000);
     await backToReview();
     r = await untilRows((x) => stateOf(x, LONG) === 'ok', 'the review shows it');
@@ -438,12 +437,12 @@ async function main() {
     await clickRow(NOTE, 'td.vck');
     await untilRows((x) => stateOf(x, NOTE) === 'ok', 'the hold of the note turned into 확인');
     await clickRow(MAIN, 'td.vck');
-    await untilRows((x) => x.every((y) => /v-ok/.test(y.cls)), 'every file 확인함');
-    // every file 확인함: the same key asks, with 리뷰 닫기 first
+    await untilRows((x) => x.every((y) => /v-ok/.test(y.cls)), 'every file 확인됨');
+    // every file 확인됨: the same key asks, with 리뷰 닫기 first
     await openFile(lastFile);
     came = await around();
     for (let i = 0; i < 20 && !(asked = await pick()); i++) await sleep(250);
-    check('Alt+↓ past the last file with every file 확인함: "모두 확인했습니다", 리뷰 닫기 first', came && new RegExp(`#${task.no} 모두 확인했습니다 \\| .*리뷰 닫기 / .*리뷰 화면으로`).test(asked), asked);
+    check('Alt+↓ past the last file with every file 확인됨: "모두 확인했습니다", 리뷰 닫기 first', came && new RegExp(`#${task.no} 모두 확인했습니다 \\| .*리뷰 닫기 / .*리뷰 화면으로`).test(asked), asked);
     await shot('5-all-done');
     // Alt+↓ again: the question goes away and the diff moves on
     await d.key('ArrowDown', { alt: true });

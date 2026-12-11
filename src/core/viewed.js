@@ -1,19 +1,19 @@
 'use strict';
 /**
- * What the user has looked at in a task's diff: the change blocks read in the diff, per changed file "확인함" (ok)
+ * What the user has looked at in a task's diff: the change blocks read in the diff, per changed file "확인됨" (ok)
  * or "보류" (hold, with an optional note), and the file looked at last. Kept in tasks/<id>.viewed.json (purge
  * removes it with the task's other files).
  *
  * Blocks are the unit: a block read in the diff is remembered by its content (service.changeLines ids), so it stays
  * read while other parts of the file change, and counts as not read again once its own lines change. A file whose
- * blocks are all read becomes "확인함" by itself (src/ext/viewed.js); the mark can also be set and taken off by hand.
+ * blocks are all read becomes "확인됨" by itself (src/ext/viewed.js); the mark can also be set and taken off by hand.
  * A block is 확인 (read), 보류 (held for another look) or neither, set by hand in the diff too (setBlocks). A held
  * block makes its file 보류; taking a file's 확인 off makes its blocks unread again, so the diff shows what the
  * file shows.
  *
  * A mark remembers the file's blobs ("<base blob>:<task blob>", Git.rawStatus) and the task tip of that moment.
  * When either blob differs later (a new commit changed the file, a rebase brought another SVN base of it) the
- * mark no longer holds: the file counts as "확인 후 바뀜", and what changed since can be shown (tip ↔ now).
+ * mark no longer holds: the file counts as "변경됨", and what changed since can be shown (tip ↔ now).
  * A hold stays until the user lifts it. (entry.x: a mark taken off by hand before 0.5.24, which kept the blocks read;
  * the diff turns it into unread blocks.)
  *
@@ -70,7 +70,7 @@ function read(service, ref) {
 }
 
 /**
- * State of each changed file and the counts. state: todo | ok | changed (확인 후 바뀜) | hold.
+ * State of each changed file and the counts. state: todo | ok | changed (변경됨) | hold.
  * by[path]: { state, since (tip of the mark when changed after it), note, low ('generated' | 'whitespace' | null),
  * blocks ({ seen, total } while valid) }. opts.isLow: lowMatcher(patterns).
  */
@@ -129,7 +129,7 @@ function mark(service, ref, files, state, tip, note = null) {
 
 /**
  * Blocks set by hand in the diff: 'ok' (확인), 'hold' (보류) or null (neither: 확인 취소, 보류 풀기). `all`: ids of
- * every block the diff has now (service.changeLines); ids not in it are dropped. A file 확인함 loses its mark when
+ * every block the diff has now (service.changeLines); ids not in it are dropped. A file 확인됨 loses its mark when
  * one of its blocks is no longer 확인 (as does a mark taken off before 0.5.24, entry.x). Returns { seen, held } ids.
  */
 function setBlocks(service, ref, f, ids, state, all) {

@@ -264,7 +264,7 @@ async function resumeAfterRestart(ctx, agentReady) {
   for (const r of mine) {
     let t;
     try { t = service.resolveTask(r.task).task; } catch (_) { continue; }
-    log(`#${t.no}: 창이 작업 영역으로 바뀌어 확장이 다시 시작됨 → 이어서 진행 (${r.kind})`);
+    log(`#${t.no}: 창이 작업 영역으로 전환되어 확장이 다시 시작됨 → 이어서 진행 (${r.kind})`);
     try {
       ReviewPanel.show(ctxApi, t.id, { preserveFocus: r.kind !== 'agent' });
       if (r.kind === 'created') offerCreated(t, { added: true, title: r.title, description: r.description });
@@ -273,7 +273,7 @@ async function resumeAfterRestart(ctx, agentReady) {
       else if (r.kind === 'chat') {
         // the chat request was cut off by the restart: it cannot be continued from here, only asked again
         const a = await unlessStale(vscode.window.showInformationMessage(
-          `#${t.no} 창이 작업 영역으로 바뀌어 채팅 요청이 중단됐습니다. 같은 요청으로 이어서 할까요?`, '채팅에서 이어가기', '백그라운드로 진행'), () => taskState.open(t));
+          `#${t.no} 창이 작업 영역으로 전환되어 채팅 요청이 중단됐습니다. 같은 요청으로 이어서 할까요?`, '채팅에서 이어가기', '백그라운드로 진행'), () => taskState.open(t));
         if (a === '채팅에서 이어가기') await vscode.commands.executeCommand('workbench.action.chat.open', { query: `@svnwt /continue ${t.no} ${r.prompt}` });
         if (a === '백그라운드로 진행') { const ag = await agentReady; if (ag) await ag.runBackground(t.id, r.prompt); }
       }
@@ -674,9 +674,7 @@ async function openFileDiff(taskId, f, opts = {}) {
   const { scope, task, files } = info;
   const idx = Math.max(0, files.findIndex((x) => x.path === f.path));
   const uris = diffUris(scope, task, info.base, f, info.tip, opts.edit);
-  const { right } = uris;
-  // opts.since: a tip the file was marked 확인함 at (src/ext/viewed.js): what changed after that
-  const left = opts.since ? GitFs.uri(scope.id, opts.since, f.path) : uris.left;
+  const { left, right } = uris;
   diffNav = { taskId: task.id, files, index: idx, right: right.toString(), left: left.toString(), fresh: !opts.at, edit: !!opts.edit };
   warmChanges();
   let where;
@@ -686,7 +684,7 @@ async function openFileDiff(taskId, f, opts = {}) {
   else { where = await showOptions(task.id); detach = diffPlacement() === 'window'; }
   if (opts.at) where.selection = new vscode.Range(opts.at, opts.at);
   const label = diffLabel(scope, task, f, idx, files.length, right);
-  await vscode.commands.executeCommand('vscode.diff', left, right, opts.since ? label.replace(`(r${scope.revision} ↔`, '(확인한 때 ↔') : label, where);
+  await vscode.commands.executeCommand('vscode.diff', left, right, label, where);
   if (right.scheme === 'file') unsaved.warnStale({ uri: right }, { force: true });
   if (detach) await moveDiffToNewWindow();
   updateDiffNavContext();
@@ -704,7 +702,7 @@ async function moveDiffToNewWindow() {
 }
 
 /**
- * "모두 확인했습니다": Alt+↓ / Alt+Shift+↓ came around to the first file and every file of the task is 확인함.
+ * "모두 확인했습니다": Alt+↓ / Alt+Shift+↓ came around to the first file and every file of the task is 확인됨.
  * A list whose first row is 리뷰 닫기, so Enter closes the review at once. Alt+↓ / Alt+↑ go on in the diff
  * (their keys also fire while the list has the focus: stepChange / stepDiff take the list away first).
  */
@@ -846,7 +844,7 @@ async function setDiffEdit(edit, { legacy = false } = {}) {
     if (edit && !k.canEdit) { vscode.window.showInformationMessage(task.status === 'archived' ? '보관된 작업의 diff는 편집할 수 없습니다.' : '삭제된 파일의 diff는 편집할 수 없습니다.'); return; }
     if (!edit && doc && doc.isDirty) {
       if (!(await doc.save())) { vscode.window.showWarningMessage(`${path.basename(doc.fileName)}: 저장하지 못해 편집 모드로 남습니다.`); return; }
-      vscode.window.setStatusBarMessage(`${path.basename(doc.fileName)} 저장함`, 3000);
+      vscode.window.setStatusBarMessage(`${path.basename(doc.fileName)} 저장됨`, 3000);
     }
     const info = await diffRange(task.id);
     const { left, right } = diffUris(scope, task, info.base, f, info.tip, edit);
@@ -912,7 +910,7 @@ async function openChanges(taskId, { only = null } = {}) {
 async function openCommit(taskId, sha) {
   const { scope, task } = service.resolveTask(taskId);
   const c = await service.commitFiles(task.id, sha);
-  if (!c.files.length) { vscode.window.showInformationMessage(`${c.sha.slice(0, 8)}: 바뀐 파일이 없습니다.`); return; }
+  if (!c.files.length) { vscode.window.showInformationMessage(`${c.sha.slice(0, 8)}: 변경된 파일이 없습니다.`); return; }
   const resources = c.files.map((f) => changesRow(scope, f, c.parent, GitFs.uriNamed(scope.id, c.sha, f.path)));
   await showChanges(task.id, `#${task.no} ${c.sha.slice(0, 8)} ${c.subject} (${c.files.length})`, resources);
 }
@@ -1155,7 +1153,7 @@ function registerCommands(ctx) {
     const label = { active: '진행 중', landed: '커밋 대기', committed: '커밋 완료' };
     vscode.window.showInformationMessage(r.changed.length
       ? `SVN 상태 확인: ${r.changed.map((c) => `#${c.no} ${label[c.from] || c.from} → ${label[c.to] || c.to}`).join(', ')}`
-      : `SVN 상태 확인: 바뀐 작업 없음 (${r.checked}개 확인)`);
+      : `SVN 상태 확인: 변경된 작업 없음 (${r.checked}개 확인)`);
   });
   reg('svnwt.checkEnvironment', () => checkEnvironment(true));
   reg('svnwt.checkUpdate', () => selfUpdate && selfUpdate.check(true));
@@ -1419,14 +1417,14 @@ function registerCommands(ctx) {
     } else if (!switched || overwrites.length) {
       const a = await vscode.window.showInformationMessage(`#${t.no} changelist를 만들까요?`, {
         modal: true,
-        detail: `${summary}\n\n${lines.join('\n')}${overwrites.length ? `\n\n파일 ${overwrites.length}개는 working copy에 있던 내용을 작업 내용으로 바꾸고, 원래 내용은 백업합니다.` : ''}`,
+        detail: `${summary}\n\n${lines.join('\n')}${overwrites.length ? `\n\n파일 ${overwrites.length}개는 working copy에 있던 내용을 작업 내용으로 덮어쓰고, 원래 내용은 백업합니다.` : ''}`,
       }, '만들기');
       if (a !== '만들기') return undefined;
     }
     const r = await withProgress('SVN changelist 만드는 중…', () => service.landTask(t.id, { autoCommit, force, overwrite: true }));
     refreshAll();
     if (r.errors && r.errors.length) vscode.window.showWarningMessage(`일부 svn 명령 실패: ${r.errors.join(' / ')}`);
-    if (r.backupDir) vscode.window.showInformationMessage(`바꾸기 전 내용을 보관본에 남겼습니다 (파일 ${r.overwritten.length}개).`, '보관본 보기').then((x) => { if (x) showSaved(t.scopeId, r.backupDir); });
+    if (r.backupDir) vscode.window.showInformationMessage(`덮어쓰기 전 내용을 보관본에 남겼습니다 (파일 ${r.overwritten.length}개).`, '보관본 보기').then((x) => { if (x) showSaved(t.scopeId, r.backupDir); });
     const a = await vscode.window.showInformationMessage(`changelist "${r.changelist}" 준비 완료 (파일 ${r.commit.files.length}개)`, 'SVN 커밋…', '명령 복사');
     if (a === 'SVN 커밋…') vscode.commands.executeCommand('svnwt.commitSvn', t.id);
     if (a === '명령 복사') vscode.commands.executeCommand('svnwt.copyCommitCommand', t.id);
@@ -1626,7 +1624,7 @@ function registerCommands(ctx) {
     if (!id && taskView && taskView.selection.length) id = taskIdOf(taskView.selection[0]);
     const t = id ? service.resolveTask(id).task : await pickTask(null);
     const title = await vscode.window.showInputBox({ title: `#${t.no} 작업 이름 변경`, value: t.title, valueSelection: [0, t.title.length],
-      prompt: '작업 목록, 리뷰 화면, 기본 SVN 커밋 메시지에 씁니다. 브랜치와 worktree 폴더 이름은 바뀌지 않습니다.',
+      prompt: '작업 목록, 리뷰 화면, 기본 SVN 커밋 메시지에 씁니다. 브랜치와 worktree 폴더 이름은 변경되지 않습니다.',
       validateInput: (v) => (v.trim() ? null : '이름을 입력하세요') });
     if (title === undefined || title.trim() === t.title) return;
     const r = service.renameTask(t.id, title);
@@ -1706,7 +1704,7 @@ function registerCommands(ctx) {
     if (close.length) {
       const pick = await vscode.window.showQuickPick([
         { label: '$(add) 새 규칙으로 추가', id: null },
-        ...close.map((x) => ({ label: `$(edit) ${x.text}`, description: '이 규칙을 고침', id: x.id })),
+        ...close.map((x) => ({ label: `$(edit) ${x.text}`, description: '이 규칙 수정', id: x.id })),
       ], { title: '비슷한 규칙이 있습니다', placeHolder: t, ignoreFocusOut: true });
       if (!pick) return;
       if (pick.id) replaces = [pick.id];
@@ -1746,8 +1744,8 @@ function registerCommands(ctx) {
       if (!e) return '# 삭제된 예시입니다.';
       const head = `# ${e.kind === 'bad' ? '고친 예' : '좋은 예'}: ${e.file} (작업 #${e.taskNo} ${e.taskTitle || ''}, ${String(e.at).slice(0, 10)})`;
       return e.kind === 'bad'
-        ? `${head}\n\n# 에이전트가 처음 리뷰에 올린 코드 (리뷰에서 바뀜)\n${e.before}\n\n# SVN에 커밋된 코드\n${e.after || '# (지워짐)'}\n`
-        : `${head}\n\n# 바뀌지 않고 커밋된 코드\n${e.code}\n`;
+        ? `${head}\n\n# 에이전트가 처음 리뷰에 올린 코드 (리뷰에서 변경됨)\n${e.before}\n\n# SVN에 커밋된 코드\n${e.after || '# (삭제됨)'}\n`
+        : `${head}\n\n# 변경 없이 커밋된 코드\n${e.code}\n`;
     },
   }));
   reg('svnwt.openExample', async (el) => {
@@ -2022,8 +2020,8 @@ async function explainBlocked(t, r, { afterRebase = false, what = '커밋 준비
   const head = canRebase ? `#${t.no}: SVN에 새로 커밋된 내용과 같은 줄을 고쳤습니다.`
     : afterRebase ? `#${t.no}: rebase한 뒤에도 ${what}할 수 없습니다.`
       : `#${t.no}: working copy에 올릴 수 없는 파일이 있어 ${what}하지 않았습니다.`;
-  const tail = canRebase ? 'working copy는 바뀌지 않았습니다.'
-    : `working copy는 바뀌지 않았습니다. 위 문제를 해결한 뒤 다시 ${what}하세요.`;
+  const tail = canRebase ? 'working copy는 변경되지 않았습니다.'
+    : `working copy는 변경되지 않았습니다. 위 문제를 해결한 뒤 다시 ${what}하세요.`;
   const again = `rebase 후 ${what}`;
   const a = await vscode.window.showWarningMessage(head, { modal: true, detail: `${list}\n\n${tail}` }, ...(canRebase ? [again] : []), '출력 보기');
   if (a === again && what === '로컬 반영') {
@@ -2048,7 +2046,7 @@ async function saveUnsavedFor(e) {
   const names = docs.map((d) => vscode.workspace.asRelativePath(d.uri, true));
   const a = await vscode.window.showWarningMessage('저장하지 않은 편집이 있어 진행하지 않았습니다.', {
     modal: true,
-    detail: `${names.map((n) => `· ${n}`).join('\n')}\n\n저장하지 않고 계속하면 편집기에 바뀌기 전 내용이 남아, 나중에 저장할 때 "The content of the file is newer" 오류가 납니다. 저장한 편집은 다른 로컬 변경처럼 빼 두었다가 되돌립니다.`,
+    detail: `${names.map((n) => `· ${n}`).join('\n')}\n\n저장하지 않고 계속하면 편집기에 변경 전 내용이 남아, 나중에 저장할 때 "The content of the file is newer" 오류가 납니다. 저장한 편집은 다른 로컬 변경처럼 빼 두었다가 되돌립니다.`,
   }, '저장하고 계속');
   if (!a) return 'cancelled';
   for (const d of docs) if (!(await d.save())) throw new Error(`${path.basename(d.uri.fsPath)}: 저장하지 못했습니다. 저장한 뒤 다시 하세요.`);
@@ -2068,7 +2066,7 @@ async function syncGuarded(t, opts, title) {
       const rels = docs.map((d) => path.relative(t.workPath, d.uri.fsPath).split(path.sep).join('/'));
       const a = await vscode.window.showWarningMessage(`#${t.no}: 저장하지 않은 편집이 있어 rebase하지 않았습니다.`, {
         modal: true,
-        detail: `${rels.map((r) => `· ${r}`).join('\n')}\n\n저장하지 않고 rebase하면 편집기에 바뀌기 전 내용이 남고, 그 상태로 저장하면 SVN에서 받은 변경이 지워집니다.`,
+        detail: `${rels.map((r) => `· ${r}`).join('\n')}\n\n저장하지 않고 rebase하면 편집기에 변경 전 내용이 남고, 그 상태로 저장하면 SVN에서 받은 변경이 지워집니다.`,
       }, '저장하고 git 커밋한 뒤 rebase');
       if (!a) return null;
       for (const d of docs) if (!(await d.save())) throw new Error(`${path.basename(d.uri.fsPath)}: 저장하지 못했습니다. 저장한 뒤 다시 하세요.`);

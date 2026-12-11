@@ -105,7 +105,7 @@ class Git {
 
   /**
    * nameStatus with the blob ids of both sides: `blobs` "<old>:<new>" (zeros for a missing side). Same process
-   * count as nameStatus; the review keeps a file "확인함" while its blobs stay the same.
+   * count as nameStatus; the review keeps a file "확인됨" while its blobs stay the same.
    */
   async rawStatus(from, to) {
     const parts = decode(await this.buf(['diff', '--raw', '--no-abbrev', '-z', '-M', '-l0', from, to])).split('\0');
