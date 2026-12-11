@@ -146,7 +146,7 @@ async function scenarios(d, ctx) {
     }
   };
   const cursorLine = async () => Number((/Ln (\d+)/.exec(await d.eval(`[...document.querySelectorAll('.statusbar-item')].map((e) => e.textContent).join(' | ')`)) || [])[1] || 0);
-  const titleButtons = () => d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].map((a) => a.getAttribute('aria-label') || '').filter((x) => /변경 파일|리뷰 화면|편집 모드/.test(x))`);
+  const titleButtons = () => d.eval(`[...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].map((a) => a.getAttribute('aria-label') || '').filter((x) => /변경 파일|리뷰 화면|편집 모드|^블록/.test(x))`);
   const focusDiffNow = async () => { for (let i = 0; i < 20 && !(await d.eval(`!!(document.activeElement && document.activeElement.closest('.monaco-diff-editor'))`)); i++) await sleep(250); await sleep(300); };
   const clickTitleButton = async (re) => {
     const r = await d.eval(`(() => { const a = [...document.querySelectorAll('.editor-group-container .editor-actions .action-label')].find((x) => ${re}.test(x.getAttribute('aria-label') || '')); if (!a) return null; const b = a.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`);
@@ -169,7 +169,7 @@ async function scenarios(d, ctx) {
     }
     await d.click('.context-view .monaco-menu .action-label', text);
   };
-  await step({ scenario: S2, action: '리뷰 화면에서 변경 파일 클릭', expect: '리뷰 화면과 같은 탭 그룹에 전체 폭 diff (좌우 비교), 제목줄에 편집 모드 · 다음 파일 · 리뷰 화면 (이전 변경 · 이전 파일은 … 메뉴)' }, async () => {
+  await step({ scenario: S2, action: '리뷰 화면에서 변경 파일 클릭', expect: '리뷰 화면과 같은 탭 그룹에 전체 폭 diff (좌우 비교), 제목줄에 편집 모드 · 블록 확인 · 블록 보류 · 리뷰 화면 (이전 변경 · 파일 이동은 … 메뉴)' }, async () => {
     await d.webview(`(doc) => { doc.querySelector('tr.file').click(); return true; }`, 8000, P.sub);
     const g = await activeDiff(/main\.cpp .*1\/3/);
     assert(g.tabs.some((t) => /add sub function/.test(t)), 'diff not in the review group: ' + JSON.stringify(g.tabs));
