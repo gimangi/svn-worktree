@@ -392,14 +392,28 @@ async function main() {
     check('a commit to a marked file: 변경됨, no separate link', /변경됨/.test(textOf(r, LONG)) && !/바뀐 부분|확인 후/.test(textOf(r, LONG)) && /변경됨 1/.test(await head()), textOf(r, LONG));
     // the file opens in its usual diff: the two blocks that did not change are still read, the changed one is not
     await openFile(LONG);
-    st = await untilStatus(/블록 2\/3|확인 2\/4/, 'the unchanged blocks stay read', 10000);
-    check('변경됨 opens the usual diff with only the changed block unread', /블록 2\/3|확인 2\/4/.test(st), st);
+    st = await untilStatus(/블록 2\/3/, 'the unchanged blocks stay read', 10000);
+    check('변경됨 opens the usual diff with only the changed block unread', /블록 2\/3/.test(st), st);
+    // Alt+Shift+↓: straight to the unread block (line 75), past the read one (line 3)
+    const lnNow = async () => Number((/Ln (\d+)/.exec(await status()) || [])[1]);
     await focusDiff();
-    for (let i = 0; i < 3 && !/확인 2\/4/.test(st); i++) {
-      await d.key('ArrowDown', { alt: true });
-      st = await untilStatus(/확인 2\/4/, 'Alt+↓ to the changed block', 2500).catch(() => '');
-    }
+    await d.key('ArrowDown', { alt: true, shift: true });
+    let ln = 0;
+    for (let i = 0; i < 20 && ln !== 75; i++) { await sleep(250); ln = await lnNow(); }
     await shot('3-changed');
+    st = await untilStatus(/확인 2\/4/, 'the changed block read: the file is marked again', 10000).catch((e) => e.message);
+    check('Alt+Shift+↓: to the unread block only (Ln 75, not the read one at 3); read there, the file is 확인됨 again', ln === 75 && /확인 2\/4/.test(st), `Ln ${ln} · ${st}`);
+    // the block made unread again; from a file 확인됨 Alt+Shift+↓ goes on to it in the next file
+    await space();
+    await untilStatus(/확인 1\/4/, 'Space: the block unread again');
+    await backToReview();
+    await openFile(EXTRA);
+    await focusDiff();
+    await d.key('ArrowDown', { alt: true, shift: true });
+    const t3 = await waitTab(/long\.cpp/, 'Alt+Shift+↓ to the next file with an unread block').catch((e) => e.message);
+    ln = 0;
+    for (let i = 0; i < 20 && ln !== 75; i++) { await sleep(250); ln = await lnNow(); }
+    check('Alt+Shift+↓ in a file 확인됨: the unread block of the next file', /long\.cpp/.test(t3) && ln === 75, `${t3} · Ln ${ln}`);
     st = await untilStatus(/확인 2\/4/, 'the changed block read: the file is marked again', 10000);
     await backToReview();
     r = await untilRows((x) => stateOf(x, LONG) === 'ok', 'the review shows it');

@@ -434,6 +434,18 @@
       },
       {
         "category": "SVN Worktree",
+        "command": "svnwt.nextUnread",
+        "title": "다음 안 읽은 블록",
+        "icon": "$(arrow-small-down)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.prevUnread",
+        "title": "이전 안 읽은 블록",
+        "icon": "$(arrow-small-up)"
+      },
+      {
+        "category": "SVN Worktree",
         "command": "svnwt.nextFile",
         "title": "다음 변경 파일",
         "icon": "$(chevron-down)"
@@ -1106,6 +1118,14 @@
           "when": "svnwt.diffMarks"
         },
         {
+          "command": "svnwt.nextUnread",
+          "when": "svnwt.diffNav"
+        },
+        {
+          "command": "svnwt.prevUnread",
+          "when": "svnwt.diffNav"
+        },
+        {
           "command": "svnwt.nextFile",
           "when": "svnwt.diffNav"
         },
@@ -1602,12 +1622,12 @@
         "when": "(svnwt.diffNav || (isInDiffEditor && (resourceScheme == svnwt-git || resourcePath =~ /svnwt[\\\\/](scopes[\\\\/])?[^\\\\/]+[\\\\/]wt[\\\\/]/i))) && !svnwt.diffEditing"
       },
       {
-        "command": "svnwt.nextFile",
+        "command": "svnwt.nextUnread",
         "key": "shift+alt+down",
         "when": "(svnwt.diffNav || (isInDiffEditor && (resourceScheme == svnwt-git || resourcePath =~ /svnwt[\\\\/](scopes[\\\\/])?[^\\\\/]+[\\\\/]wt[\\\\/]/i))) && !svnwt.diffEditing"
       },
       {
-        "command": "svnwt.prevFile",
+        "command": "svnwt.prevUnread",
         "key": "shift+alt+up",
         "when": "(svnwt.diffNav || (isInDiffEditor && (resourceScheme == svnwt-git || resourcePath =~ /svnwt[\\\\/](scopes[\\\\/])?[^\\\\/]+[\\\\/]wt[\\\\/]/i))) && !svnwt.diffEditing"
       },

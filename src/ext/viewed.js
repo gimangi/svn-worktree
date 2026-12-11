@@ -228,7 +228,7 @@ function showBar() {
   const mine = blocks && blocks.right === c.nav.right;
   const b = mine && (blocks.hunks.length > 1 || blocks.held.size) ? ` · 블록 ${blocks.seen.size}/${blocks.hunks.length}${blocks.held.size ? ` · 블록 보류 ${blocks.held.size}` : ''}` : '';
   bar.text = `$(checklist) ${n.ok === n.total ? '모두 확인됨' : `확인 ${n.ok}/${n.total}`}${st === 'hold' && !(mine && blocks.held.size) ? ' · 보류' : st === 'changed' ? ' · 변경됨' : ''}${b}`;
-  bar.tooltip = `#${c.task.no} 남은 파일${n.hold ? ` · 보류 ${n.hold}` : ''}\nSpace 블록 확인/확인 취소 · Shift+Space 블록 보류\nAlt+Enter 파일 확인하고 다음 파일 · Alt+Shift+Enter 파일 보류`;
+  bar.tooltip = `#${c.task.no} 남은 파일${n.hold ? ` · 보류 ${n.hold}` : ''}\nAlt+Shift+↓ 다음 안 읽은 블록 · Space 블록 확인/확인 취소 · Shift+Space 블록 보류\nAlt+Enter 파일 확인하고 다음 파일 · Alt+Shift+Enter 파일 보류`;
   bar.show();
 }
 

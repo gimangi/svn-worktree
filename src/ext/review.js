@@ -13,7 +13,7 @@ const SEVERITY = { blocker: ['차단', 'bad'], major: ['중요', 'bad'], minor: 
 const REVIEWER = { copilot: 'Copilot', agent: '에이전트' };
 const STATUS_CLASS = { active: 'info', landed: 'warn', committed: 'ok', archived: 'muted' };
 // shown as the tooltip of the small "단축키" link next to the file list
-const KEYS_TIP = '리뷰 화면: ↑↓ 이동 · Enter 열기 · Space 확인 · H 보류\ndiff: Alt+↓ / Alt+↑ 다음·이전 변경 (파일 끝에서 다음 파일로)\nSpace 블록 확인/확인 취소 · Shift+Space 블록 보류 (우클릭 메뉴에도 있음)\nAlt+Shift+↓ / Alt+Shift+↑ 다음·이전 파일 · Alt+Enter 파일 확인하고 다음 파일 · Alt+Shift+Enter 파일 보류\nAlt+E 편집 모드 (편집 중 Alt+↑/↓는 줄 이동) · Esc 리뷰 화면';
+const KEYS_TIP = '리뷰 화면: ↑↓ 이동 · Enter 열기 · Space 확인 · H 보류\ndiff: Alt+↓ / Alt+↑ 다음·이전 변경 (파일 끝에서 다음 파일로)\nSpace 블록 확인/확인 취소 · Shift+Space 블록 보류 (우클릭 메뉴에도 있음)\nAlt+Shift+↓ / Alt+Shift+↑ 다음·이전 안 읽은 블록 (보류 포함, 파일을 넘어감) · Alt+Enter 파일 확인하고 다음 파일 · Alt+Shift+Enter 파일 보류\nAlt+E 편집 모드 (편집 중 Alt+↑/↓는 줄 이동) · Esc 리뷰 화면';
 const PV_TIP = '미리보기 탭입니다. 다른 작업을 열면 이 탭에 열립니다.';
 /** "#6" of a task id like "6-readme" (what the tree shows). */
 const taskNo = (id) => { const m = /^(\d+)-/.exec(String(id || '')); return m ? '#' + m[1] : String(id || ''); };

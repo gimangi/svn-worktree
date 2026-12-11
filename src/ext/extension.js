@@ -31,6 +31,7 @@ const { createSelfUpdate } = require('./selfUpdate');
 const { createHousekeeping } = require('./housekeeping');
 const { createVisualStudio } = require('./visualStudio');
 const viewedUi = require('./viewed');
+const viewedCore = require('../core/viewed');
 
 const { unlessStale } = createNotify(vscode);
 let taskState = null; // why a late answer no longer applies (src/ext/notify.js), set in activate
@@ -433,7 +434,7 @@ async function offerSideBySide(width) {
  * column select at 29/32 of 51). User keybindings always win, so on a yes the diff keys go there, with the same
  * "only in a svnwt diff" condition: everywhere else the other extension's key still works.
  */
-const NAV_CMDS = ['svnwt.nextChange', 'svnwt.prevChange', 'svnwt.nextFile', 'svnwt.prevFile'];
+const NAV_CMDS = ['svnwt.nextChange', 'svnwt.prevChange', 'svnwt.nextUnread', 'svnwt.prevUnread'];
 const normKey = (k) => { const p = String(k || '').toLowerCase().split('+').map((x) => x.trim()); const key = p.pop(); return [...p.sort(), key].join('+'); };
 const platKey = (b) => (process.platform === 'win32' ? b.win : process.platform === 'darwin' ? b.mac : b.linux) || b.key;
 const keyLabel = (k) => k.split('+').map((x) => ({ alt: 'Alt', shift: 'Shift', ctrl: 'Ctrl', cmd: 'Cmd', left: '←', right: '→', up: '↑', down: '↓' }[x] || x)).join('+');
@@ -474,6 +475,7 @@ const NAV_KEYS_MARK = '// svnwt: diff 에서 변경·파일 이동';
 /**
  * 0.5.13 moved the diff keys from Alt(+Shift)+←/→ to Alt(+Shift)+↑/↓. The entries addNavKeysToUser wrote to the
  * user's keybindings.json (below its own comment line) would keep the old keys alive: move those too.
+ * 0.5.25: Alt+Shift+↑/↓ moved from 이전/다음 파일 to 이전/다음 안 읽은 블록: the entries written for them follow.
  */
 function migrateNavKeys() {
   try {
@@ -484,10 +486,11 @@ function migrateNavKeys() {
     // 0.5.16: only in the read-only diff (in the edit mode Alt(+Shift)+↑/↓ move / copy lines as everywhere else)
     const readOnly = (obj) => obj.replace(/("when"\s*:\s*")((?:[^"\\]|\\.)*)(")/, (m, a, w, b) => (w.includes('svnwt.diffEditing') ? m : `${a}${w} && !svnwt.diffEditing${b}`));
     const next = text.slice(0, mark) + text.slice(mark).replace(re, (_m, a, k, b) => a + (k.toLowerCase() === 'right' ? 'down' : 'up') + b)
-      .replace(/\{[^{}]*"command"\s*:\s*"svnwt\.(?:next|prev)(?:Change|File)"[^{}]*\}/g, readOnly);
+      .replace(/\{[^{}]*"command"\s*:\s*"svnwt\.(?:next|prev)(?:Change|File|Unread)"[^{}]*\}/g, readOnly)
+      .replace(/("command"\s*:\s*"svnwt\.(?:next|prev))File"/g, '$1Unread"');
     if (next === text) return;
     fs.writeFileSync(userKeysFile(), next);
-    log('사용자 단축키(keybindings.json)의 svnwt diff 단축키를 보기 전용 diff의 Alt(+Shift)+↑/↓로 고쳤습니다.');
+    log('사용자 단축키(keybindings.json)의 svnwt diff 단축키를 지금 버전에 맞게 고쳤습니다 (보기 전용 diff의 Alt+↑/↓ 변경, Alt+Shift+↑/↓ 안 읽은 블록).');
   } catch (e) { log('사용자 단축키 옮기기: ' + e.message); }
 }
 async function addNavKeysToUser(conflicts) {
@@ -702,7 +705,8 @@ async function moveDiffToNewWindow() {
 }
 
 /**
- * "모두 확인했습니다": Alt+↓ / Alt+Shift+↓ came around to the first file and every file of the task is 확인됨.
+ * "모두 확인했습니다": Alt+↓ came around to the first file and every file of the task is 확인됨, or Alt+Shift+↓ found no
+ * block left to look at.
  * A list whose first row is 리뷰 닫기, so Enter closes the review at once. Alt+↓ / Alt+↑ go on in the diff
  * (their keys also fire while the list has the focus: stepChange / stepDiff take the list away first).
  */
@@ -741,8 +745,11 @@ async function closeReviewOf(taskId) {
   if (tabs.length) await vscode.window.tabGroups.close(tabs);
 }
 
-/** 이전/다음 파일. edge: put the cursor on that file's 'first' / 'last' change (change walking across files). */
-async function stepDiff(delta, edge) {
+/**
+ * 이전/다음 파일. edge: put the cursor on that file's 'first' / 'last' change (change walking across files).
+ * quiet: no "첫 파일로 돌아왔습니다" and no "모두 확인했습니다" (stepUnread says its own).
+ */
+async function stepDiff(delta, edge, quiet = false) {
   hideDoneAsk();
   // in a multi-file diff every file is on the page: never jump from it to the single diff that was open before
   if (changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab)) return;
@@ -765,9 +772,9 @@ async function stepDiff(delta, edge) {
     { preview: true, viewColumn: home ? home.viewColumn : vscode.ViewColumn.Active });
   if (right.scheme === 'file') unsaved.warnStale({ uri: right }, { force: true });
   updateDiffNavContext();
-  const around = delta > 0 && i === 0; // past the last file
+  const around = !quiet && delta > 0 && i === 0; // past the last file
   const done = around && await viewedUi.allViewed(task.id);
-  if (!done && n > 1 && (around || (delta < 0 && i === n - 1))) vscode.window.setStatusBarMessage(delta > 0 ? '첫 파일로 돌아왔습니다.' : '마지막 파일로 넘어갔습니다.', 3000);
+  if (!quiet && !done && n > 1 && (around || (delta < 0 && i === n - 1))) vscode.window.setStatusBarMessage(delta > 0 ? '첫 파일로 돌아왔습니다.' : '마지막 파일로 넘어갔습니다.', 3000);
   if (edge) await gotoChange(edge, hunks);
   if (done) offerCloseReview(task.id);
 }
@@ -816,6 +823,60 @@ async function stepChange(delta) {
     }
   }
   await stepDiff(delta, delta > 0 ? 'first' : 'last');
+}
+
+/**
+ * 다음/이전 안 읽은 블록 (Alt+Shift+↓ / Alt+Shift+↑): the next block not read yet or held (src/core/viewed.js
+ * openBlocks), after the cursor in this file, else in the next file that has one (files 확인됨 are passed over).
+ * None left: "모두 확인했습니다" when every file is 확인됨, else a status message. An archived task has no marks: Alt+↓.
+ */
+async function stepUnread(delta) {
+  hideDoneAsk();
+  if (changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab)) return;
+  if (!(await syncDiffNav())) return;
+  const nav = diffNav;
+  let task;
+  try { task = service.resolveTask(nav.taskId).task; } catch (_) { return; }
+  if (task.status === 'archived') { await stepChange(delta); return; }
+  const files = (await diffRange(nav.taskId)).files;
+  const n = files.length;
+  const here = files.findIndex((x) => x.path === nav.files[nav.index].path);
+  if (!n || here < 0) return;
+  const data = viewedCore.read(service, nav.taskId);
+  const sum = viewedCore.summary(files, data, { isLow: viewedUi.isLow() });
+  const openIn = async (f) => {
+    const s = sum.by[f.path];
+    if (!s || s.state === 'ok') return [];
+    const hunks = await service.changeLines(nav.taskId, f.path, f.from).catch(() => []);
+    return viewedCore.openBlocks(data, f, hunks, s.state);
+  };
+  const ed = await diffEditor();
+  if (ed) {
+    const right = ed.document.uri.toString() === nav.right;
+    const at = (h) => Math.min(ed.document.lineCount, right ? h.new : h.old);
+    const cur = ed.selection.active.line + 1;
+    const open = await openIn(files[here]);
+    const t = delta > 0
+      ? (nav.fresh && open.length && at(open[0]) <= cur ? open[0] : open.find((h) => at(h) > cur))
+      : open.slice().reverse().find((h) => at(h) < cur);
+    if (t) { revealChange(ed, t); return; }
+  }
+  for (let k = 1; k <= n; k++) {
+    const j = (((here + delta * k) % n) + n) % n;
+    const open = await openIn(files[j]);
+    if (!open.length) continue;
+    const h = delta > 0 ? open[0] : open[open.length - 1];
+    if (j === here) { if (ed) revealChange(ed, h); } else {
+      const to = diffNav.files.findIndex((x) => x.path === files[j].path);
+      if (to >= 0) await stepDiff(to - diffNav.index, null, true); else await openFileDiff(nav.taskId, files[j], {});
+      const e2 = await diffEditor();
+      if (e2) revealChange(e2, h);
+    }
+    if (delta > 0 ? j <= here : j >= here) vscode.window.setStatusBarMessage(delta > 0 ? '처음부터 다시 찾았습니다.' : '끝에서부터 다시 찾았습니다.', 3000);
+    return;
+  }
+  if (await viewedUi.allViewed(nav.taskId)) offerCloseReview(nav.taskId);
+  else vscode.window.setStatusBarMessage('안 읽은 블록이 없습니다.', 3000);
 }
 
 /**
@@ -1297,6 +1358,8 @@ function registerCommands(ctx) {
   reg('svnwt.diffView', () => setDiffEdit(false));
   reg('svnwt.nextFile', () => stepDiff(1));
   reg('svnwt.prevFile', () => stepDiff(-1));
+  reg('svnwt.nextUnread', () => stepUnread(1));
+  reg('svnwt.prevUnread', () => stepUnread(-1));
   reg('svnwt.nextChange', () => stepChange(1));
   reg('svnwt.prevChange', () => stepChange(-1));
   reg('svnwt.backToReview', async () => {

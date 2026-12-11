@@ -287,8 +287,8 @@ async function scenarios(d, ctx) {
     for (let i = 0; i < 40 && !gone; i++) { await sleep(250); gone = !/written_by_the_agent/.test(await rightText()); }
     assert(gone, 'the read-only diff did not follow the file back');
   });
-  await step({ scenario: S2, action: 'Alt+Shift+↓ (다음 파일) → Esc', expect: '같은 탭에서 다음 파일 diff, Esc 로 리뷰 화면' }, async () => {
-    await d.key('ArrowDown', { alt: true, shift: true });
+  await step({ scenario: S2, action: '… 메뉴 다음 변경 파일 → Esc', expect: '같은 탭에서 다음 파일 diff, Esc 로 리뷰 화면 (Alt+Shift+↓ 는 안 읽은 블록 이동: test/ui/viewed.js)' }, async () => {
+    await clickMoreAction('다음 변경 파일');
     const g = await activeDiff(/2\/3/);
     // Esc goes back only from a focused diff (editorTextFocus): wait until the new diff has the focus
     for (let i = 0; i < 20 && !(await d.eval(`!!(document.activeElement && document.activeElement.closest('.monaco-diff-editor'))`)); i++) await sleep(250);
@@ -337,7 +337,7 @@ async function scenarios(d, ctx) {
     assert(titles.some((t) => /mathutil\.h/.test(t)), 'the diff window does not show the next file: ' + titles.join(' | '));
     return { note: `창: ${titles.join(' | ')}` };
   });
-  await step({ scenario: S2, action: '분리한 diff 창에서 Alt+Shift+↑ → Alt+Shift+↓ → Alt+↑', expect: '새 창에서도 svnwt 단축키: 이전 파일, 다음 파일, 이전 변경 (VS Code 기본 동작이 아님)' }, async () => {
+  await step({ scenario: S2, action: '분리한 diff 창에서 Alt+↑ → Alt+↓ → Alt+↑', expect: '새 창에서도 svnwt 단축키: 이전 변경이 이전 파일로, 다음 변경이 다음 파일로 (VS Code 기본 동작이 아님)' }, async () => {
     // the separate window is its own page: attach to it and send the keys there
     const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
     const win = list.find((x) => x.type === 'page' && /mathutil\.h/.test(x.title));
@@ -364,13 +364,14 @@ async function scenarios(d, ctx) {
     };
     const seen = [await title()];
     await focusEditor();
-    await press('ArrowUp', 1 | 8); // Alt+Shift+↑: previous file
+    await press('ArrowUp', 1); // Alt+↑ above the first change: the last change of the previous file
     seen.push(await waitTitle(/mathutil\.cpp/));
-    assert(/mathutil\.cpp/.test(seen[1]), 'Alt+Shift+↑ in the separate window did not go to the previous file: ' + seen.join(' → '));
-    await focusEditor();
-    await press('ArrowDown', 1 | 8); // Alt+Shift+↓: next file
-    seen.push(await waitTitle(/mathutil\.h/));
-    assert(/mathutil\.h/.test(seen[2]), 'Alt+Shift+↓ in the separate window: ' + seen.join(' → '));
+    assert(/mathutil\.cpp/.test(seen[1]), 'Alt+↑ in the separate window did not go to the previous file: ' + seen.join(' → '));
+    // Alt+↓ past its last change: the next file (a press per change of the file at most)
+    let t = '';
+    for (let i = 0; i < 6 && !/mathutil\.h/.test(t); i++) { await press('ArrowDown', 1); t = await waitTitle(/mathutil\.h/).catch(() => ''); }
+    seen.push(t || await title());
+    assert(/mathutil\.h/.test(seen[2]), 'Alt+↓ in the separate window: ' + seen.join(' → '));
     await focusEditor();
     await press('ArrowUp', 1); // Alt+↑: previous change (first change of this file -> previous file)
     seen.push(await waitTitle(/mathutil\.cpp/));
@@ -392,7 +393,7 @@ async function scenarios(d, ctx) {
   });
   const tabAt = (re) => d.eval(`(() => { const t = [...document.querySelectorAll('.editor-group-container .tab')].find((x) => ${re}.test(x.getAttribute('aria-label') || '')); if (!t) return null; t.scrollIntoView({ block: 'nearest', inline: 'nearest' }); const b = t.getBoundingClientRect(); const c = (t.closest('.tabs-and-actions-container .monaco-scrollable-element') || t.closest('.tabs-container')).getBoundingClientRect(); return { x: Math.min(Math.max(b.left + b.width / 2, c.left + 4), c.right - 4), y: b.top + b.height / 2, inView: b.left >= c.left - 1 && b.right <= c.right + 1 }; })()`);
   const focusDiff = async () => { for (let i = 0; i < 20 && !(await d.eval(`!!(document.activeElement && document.activeElement.closest('.monaco-diff-editor'))`)); i++) await sleep(250); await sleep(300); };
-  await step({ scenario: S2, action: 'diff 탭을 고정해 두고 다른 파일 diff 를 연 뒤, 고정한 탭으로 돌아가 Alt+Shift+↓', expect: '마지막에 연 diff 가 아니어도 그 탭의 다음 파일로 (열린 탭 사이를 오가지 않음)' }, async () => {
+  await step({ scenario: S2, action: 'diff 탭을 고정해 두고 다른 파일 diff 를 연 뒤, 고정한 탭으로 돌아가 … 메뉴 다음 변경 파일', expect: '마지막에 연 diff 가 아니어도 그 탭의 다음 파일로 (열린 탭 사이를 오가지 않음)' }, async () => {
     // activate a tab by clicking it (again if the click did not take)
     const clickTab = async (re, expect) => {
       for (let k = 0; k < 3; k++) {
@@ -411,7 +412,7 @@ async function scenarios(d, ctx) {
     await activeDiff(/mathutil\.h .*3\/3/);
     await clickTab('/^main\\.cpp \\(r/', /main\.cpp .*1\/3/);
     await focusDiff();
-    await d.key('ArrowDown', { alt: true, shift: true });
+    await clickMoreAction('다음 변경 파일');
     const g = await activeDiff(/mathutil\.cpp .*2\/3/);
     // clean up: close the kept main.cpp tab and the preview diff
     for (const re of ['/^main\\.cpp \\(r/', '/^mathutil\\.(cpp|h) \\(r/']) {
@@ -422,7 +423,7 @@ async function scenarios(d, ctx) {
       await d.key('w', { ctrl: true });
       await sleep(400);
     }
-    return { note: `고정 탭 main.cpp → Alt+Shift+↓ → ${g.active} · 탭: ${g.tabs.join(' | ')}` };
+    return { note: `고정 탭 main.cpp → 다음 변경 파일 → ${g.active} · 탭: ${g.tabs.join(' | ')}` };
   });
 
 

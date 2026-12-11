@@ -183,8 +183,8 @@ async function main() {
     check('upgrade: still one diff tab', (await d.eval(`[...document.querySelectorAll('.tabs-container .tab')].filter((t) => /↔/.test(t.getAttribute('aria-label') || '')).length`)) === 1);
     const keys = fs.readFileSync(KEYS, 'utf8');
     const has = (k, c) => new RegExp(`"key": "${k.replace(/\+/g, '\\+')}",\\s*"command": "${c.replace(/\./g, '\\.')}"`).test(keys);
-    check('upgrade: the diff keys in keybindings.json moved to Alt(+Shift)+↑/↓',
-      has('shift+alt+down', 'svnwt.nextFile') && has('shift+alt+up', 'svnwt.prevFile') && has('alt+down', 'svnwt.nextChange') && !/"key": "(shift\+)?alt\+(left|right)",\s*"command": "svnwt\./.test(keys),
+    check('upgrade: the diff keys in keybindings.json moved to Alt(+Shift)+↑/↓, Alt+Shift to the unread blocks',
+      has('shift+alt+down', 'svnwt.nextUnread') && has('shift+alt+up', 'svnwt.prevUnread') && has('alt+down', 'svnwt.nextChange') && !/"key": "(shift\+)?alt\+(left|right)",\s*"command": "svnwt\./.test(keys),
       keys.replace(/\s+/g, ' ').slice(0, 400));
     check('upgrade: the user\'s own entry is untouched', has('alt+left', 'workbench.action.navigateBack') && keys.startsWith('// Place your key bindings'));
 

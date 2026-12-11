@@ -241,7 +241,19 @@ async function main() {
   data = viewed.read(s, T.id);
   assert(!viewed.unmarkedBefore(data, fm) && viewed.autoMark(data, fm) && !viewed.seenBlocks(data, fm, all).length);
   viewed.mark(s, T.id, [fm], null);
-  ok('blocks by hand: 보류 makes the file 보류 and is not read by being on screen, 확인 lifts it, 확인 취소 takes the file 확인 off; old unmarked entries');
+  viewed.seeBlocks(s, T.id, fm, all, all);
+  data = viewed.read(s, T.id);
+  let st = viewed.summary(info.files, data).by['m.cs'].state;
+  assert.deepStrictEqual(viewed.openBlocks(data, fm, hunks, st).map((h) => h.id), [], 'every block read: nothing to look at');
+  viewed.setBlocks(s, T.id, fm, [b1], null, all);
+  viewed.setBlocks(s, T.id, fm, [b3], 'hold', all);
+  data = viewed.read(s, T.id);
+  st = viewed.summary(info.files, data).by['m.cs'].state;
+  assert.deepStrictEqual(viewed.openBlocks(data, fm, hunks, st).map((h) => h.id), [b1, b3], 'Alt+Shift+↓ stops at the unread and the held blocks');
+  assert.deepStrictEqual(viewed.openBlocks(data, fm, hunks, 'ok'), [], 'none in a file 확인됨');
+  viewed.mark(s, T.id, [fm], null);
+  viewed.setBlocks(s, T.id, fm, all, null, all);
+  ok('blocks by hand: 보류 makes the file 보류 and is not read by being on screen, 확인 lifts it, 확인 취소 takes the file 확인 off; old unmarked entries; openBlocks');
 
   // ---------------------------------------------------------------- files rarely read
   W(path.join(T.workPath, 'Form1.Designer.cs'), 'partial class Form1 {}\r\n');

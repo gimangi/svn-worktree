@@ -187,6 +187,18 @@ function heldBlocks(data, f, all) {
   return ((e && e.h && e.h.p) || []).filter((k) => now.has(k));
 }
 
+/**
+ * Blocks of a file still to look at (Alt+Shift+↓ / Alt+Shift+↑): not read, or held. None in a file 확인됨, whose mark
+ * covers them. `hunks`: service.changeLines, `state`: the file's summary state.
+ */
+function openBlocks(data, f, hunks, state) {
+  if (state === 'ok') return [];
+  const ids = hunks.map((h) => h.id);
+  const seen = new Set(seenBlocks(data, f, ids));
+  const held = new Set(heldBlocks(data, f, ids));
+  return hunks.filter((h) => held.has(h.id) || !seen.has(h.id));
+}
+
 /** path -> "75-77, 145": lines (task side) of the held blocks of each file (service.changeLines). */
 async function heldLines(service, ref, files) {
   const data = read(service, ref);
@@ -255,4 +267,4 @@ function nextOpen(files, sum, from) {
   return -1;
 }
 
-module.exports = { read, readOf, summary, mark, setBlocks, seeBlocks, seenBlocks, heldBlocks, heldLines, unmarkedBefore, autoMark, setLast, remember, used, nextOpen, lowMatcher, LOW_DEFAULT };
+module.exports = { read, readOf, summary, mark, setBlocks, seeBlocks, seenBlocks, heldBlocks, heldLines, openBlocks, unmarkedBefore, autoMark, setLast, remember, used, nextOpen, lowMatcher, LOW_DEFAULT };
