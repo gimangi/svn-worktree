@@ -52,7 +52,7 @@ function createSaved({ vscode, service, refreshAll, log, saveUnsavedFor }) {
     if (!n) return null;
     const it = new vscode.TreeItem('보관본', vscode.TreeItemCollapsibleState.Collapsed);
     it.description = `${n}개`;
-    it.tooltip = 'svnwt가 working copy에서 치우면서 보관한 로컬 변경. 파일을 누르면 지금 working copy와 비교합니다.';
+    it.tooltip = 'svnwt가 working copy에서 치우면서 보관한 로컬 변경. 파일을 열어 지금 working copy와 비교';
     it.iconPath = new vscode.ThemeIcon('inbox');
     it.contextValue = 'savedRoot';
     it.id = 'saved:' + scope.id;
@@ -80,7 +80,7 @@ function createSaved({ vscode, service, refreshAll, log, saveUnsavedFor }) {
         const it = new vscode.TreeItem(path.posix.basename(f.path));
         const dir = path.posix.dirname(f.path);
         it.description = [dir === '.' ? '' : dir, f.edited ? '반영 중 수정' : '', f.copy ? '' : '삭제'].filter(Boolean).join(' · ');
-        it.tooltip = `${f.path}\n\n누르면 보관본과 지금 working copy를 비교합니다.`;
+        it.tooltip = `${f.path}\n\n보관본과 지금 working copy 비교`;
         it.iconPath = new vscode.ThemeIcon(ITEM_ICON[f.item] || 'diff-modified');
         it.contextValue = 'savedFile';
         const node = { kind: 'savedFile', scope: el.scope, set: s, file: f, item: it };

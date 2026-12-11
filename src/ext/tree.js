@@ -111,7 +111,7 @@ class TaskTree {
           try { if (d.dir) n = fs.readdirSync(d.dir).filter((x) => /\.md$/i.test(x)).length; } catch (_) { /* gone */ }
           const it = new vscode.TreeItem(`프로젝트 지침${this.service.listScopes().length > 1 ? ` (${s.id})` : ''}: ${shown}`);
           it.description = d.dir ? `${n}개${d.auto ? ' · 자동' : ''}` : '';
-          it.tooltip = `${d.dir || ''}\n\n작업마다 Copilot·에이전트에게 전달하는 .github/instructions 폴더. 누르면 다른 폴더를 고릅니다.`;
+          it.tooltip = `${d.dir || ''}\n\n작업마다 Copilot·에이전트에게 전달하는 .github/instructions 폴더. 다른 폴더 선택`;
           it.iconPath = new vscode.ThemeIcon('law');
           it.command = { command: 'svnwt.setInstructionsFolder', title: '프로젝트 지침 폴더 선택', arguments: [s.id] };
           out.unshift({ kind: 'hint', item: it });
@@ -142,7 +142,7 @@ class TaskTree {
         return this.service.listExamples().slice().reverse().map((e) => {
           const it = new vscode.TreeItem(`${e.kind === 'bad' ? '고친 예' : '좋은 예'}: ${e.file}`);
           it.description = `#${e.taskNo} · ${String(e.at).slice(0, 10)}`;
-          it.tooltip = `${e.kind === 'bad' ? '리뷰에서 변경된 부분' : '변경 없이 커밋한 부분'}\n작업 #${e.taskNo} ${e.taskTitle || ''}\n${e.file}\n\n눌러서 보기`;
+          it.tooltip = `${e.kind === 'bad' ? '리뷰에서 변경된 부분' : '변경 없이 커밋한 부분'}\n작업 #${e.taskNo} ${e.taskTitle || ''}\n${e.file}`;
           it.iconPath = new vscode.ThemeIcon(e.kind === 'bad' ? 'diff-modified' : 'pass', new vscode.ThemeColor(e.kind === 'bad' ? 'charts.orange' : 'charts.green'));
           it.contextValue = 'example';
           it.id = 'example:' + e.id;
@@ -211,7 +211,8 @@ class TaskTree {
           ag.tooltip = '작업과 worktree를 만들고 할 일을 에이전트에게 보냅니다. working copy는 변경되지 않습니다.';
           ag.command = { command: 'svnwt.agent.newTask', title: '에이전트에게 새 작업 맡기기', arguments: [el] };
           ag.iconPath = new vscode.ThemeIcon('sparkle');
-          const it = new vscode.TreeItem('작업 없음. 눌러서 새 작업 만들기');
+          const it = new vscode.TreeItem('새 작업 만들기');
+          it.description = '작업 없음';
           it.tooltip = '작업과 worktree만 만듭니다. 직접 고치거나 Copilot Chat으로 진행합니다.';
           it.command = { command: 'svnwt.createTask', title: '새 작업', arguments: [el] };
           it.iconPath = new vscode.ThemeIcon('add');
@@ -242,7 +243,7 @@ class TaskTree {
         if (info.worktree && info.worktree.dirty && info.worktree.dirty.length) {
           const it = new vscode.TreeItem(`커밋되지 않은 변경 ${info.worktree.dirty.length}개`);
           it.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('list.warningForeground'));
-          it.tooltip = `${info.worktree.dirty.slice(0, 20).map((d) => `${d.code} ${d.path}`).join('\n')}${info.worktree.dirty.length > 20 ? '\n…' : ''}\n\n눌러서 git 커밋`;
+          it.tooltip = `${info.worktree.dirty.slice(0, 20).map((d) => `${d.code} ${d.path}`).join('\n')}${info.worktree.dirty.length > 20 ? '\n…' : ''}\n\ngit 커밋`;
           if (['active', 'landed'].includes(el.task.status)) {
             it.contextValue = 'dirty';
             it.command = { command: 'svnwt.commitWorktree', title: 'git 커밋', arguments: [el.task.id] };

@@ -1936,7 +1936,7 @@ function watchExternalCommit(t) {
   stopWatching();
   const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   item.text = `$(sync~spin) #${t.no} 커밋 준비됨`;
-  item.tooltip = `"${t.title}": TortoiseSVN 커밋 창에서 커밋하세요. 이 작업 파일만 체크돼 있습니다.\n클릭: 리뷰 열기 / 커밋 준비 취소`;
+  item.tooltip = `"${t.title}": TortoiseSVN 커밋 창에서 커밋하세요. 이 작업 파일만 체크돼 있습니다.\n리뷰 열기 · 커밋 준비 취소`;
   item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
   item.command = { command: 'svnwt.preparedMenu', title: '커밋 준비됨', arguments: [t.id] };
   item.show();

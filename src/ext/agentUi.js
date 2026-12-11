@@ -35,7 +35,7 @@ async function setupAgent(ctx, d) {
     const list = [...pendingApprovals.values()];
     if (!list.length) { waitingItem.hide(); return; }
     waitingItem.text = `$(bell-dot) svnwt: 명령 승인 대기 ${list.map((p) => '#' + p.task.no).join(', ')}`;
-    waitingItem.tooltip = list.map((p) => `#${p.task.no} ${p.task.title}\n${oneLine(p.cmd)}`).join('\n\n') + '\n\n클릭: 실행 / 거부 선택';
+    waitingItem.tooltip = list.map((p) => `#${p.task.no} ${p.task.title}\n${oneLine(p.cmd)}`).join('\n\n') + '\n\n실행 또는 거부';
     waitingItem.show();
   };
   const oneLine = (cmd) => { const s = String(cmd).replace(/\s+/g, ' ').trim(); return s.length > 160 ? s.slice(0, 158) + '…' : s; };

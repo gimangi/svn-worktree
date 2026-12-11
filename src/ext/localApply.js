@@ -346,7 +346,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     if (!item) item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 101);
     item.text = st.ready ? `$(beaker) #${st.no} 로컬 반영됨${st.by === 'agent' ? ' (에이전트 테스트)' : ''}`
       : `$(sync~spin) #${st.no} ${st.building ? '빌드 중' : '로컬에 반영하는 중'}`;
-    item.tooltip = `"${st.title}" (커밋 ${short(st.sha)}) 로컬 반영됨\n${st.svnPath}\n클릭: 커밋 준비 / 다시 빌드 / 되돌리기`;
+    item.tooltip = `"${st.title}" (커밋 ${short(st.sha)}) 로컬 반영됨\n${st.svnPath}\n커밋 준비 · 다시 빌드 · 되돌리기`;
     item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     item.command = 'svnwt.localApplyMenu';
     item.show();
