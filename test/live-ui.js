@@ -100,6 +100,7 @@ async function main() {
   const tasks = s.listTasks({ scope: scope.id });
   const row = taskRow(s, s.resolveScope(scope.id), s.resolveTask(T1.id).task, tasks, scopeWcState(s, scope.id));
   assert(/로컬 반영됨/.test(row.description), row.description);
+  assert(/\.live$/.test(row.contextValue), row.contextValue); // no 로컬에 반영 button on its row (package.json menus)
   ok('worktree edits of two tasks reach the working copy through the watcher; tree row and status bar say so');
 
   // 2) T2 changes T1's file: kept out, told once, 전환 switches
@@ -111,6 +112,7 @@ async function main() {
   assert.strictEqual(R(f('B.cs')), 'B.cs base\r\n', 'T2 went out whole');
   const row2 = taskRow(s, s.resolveScope(scope.id), s.resolveTask(T2.id).task, s.listTasks({ scope: scope.id }), scopeWcState(s, scope.id));
   assert(row2.description.includes(`충돌: #${T1.no}`), row2.description);
+  assert(!/\.live/.test(row2.contextValue), row2.contextValue); // kept out: 로컬에 반영 stays, it is the switch
   note.answer('전환');
   const done = await until('switched', () => asked.find((a) => a.message === `#${T2.no} 로컬에 반영했습니다. #${T1.no} 작업은 같은 파일을 변경해 뺐습니다.`));
   assert.deepStrictEqual(done.buttons, ['빌드']);

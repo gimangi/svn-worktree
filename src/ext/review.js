@@ -3,6 +3,8 @@ const vscode = require('vscode');
 const { STATUS_TEXT, UI_WT_MAX_AGE_MS, stateLabel } = require('./tree');
 const viewed = require('../core/viewed');
 const viewedUi = require('./viewed');
+const { liveState } = require('./taskRow');
+const { liveRecord } = require('../core/live');
 
 const esc = (s) => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const VERDICT = { approve: ['승인', 'ok'], request_changes: ['변경 요청', 'bad'], comment: ['코멘트', 'info'] };
@@ -153,6 +155,8 @@ class ReviewPanel {
         case 'commitWorktree': return vscode.commands.executeCommand('svnwt.commitWorktree', this.taskId);
         case 'endLocal': return vscode.commands.executeCommand('svnwt.endLocal', this.taskId);
         case 'rebuildLocal': return vscode.commands.executeCommand('svnwt.rebuildLocal', this.taskId);
+        case 'liveBuild': return vscode.commands.executeCommand('svnwt.liveBuild', this.taskId);
+        case 'liveTakeBack': return vscode.commands.executeCommand('svnwt.liveTakeBack', this.taskId);
         case 'copyCmd': return vscode.commands.executeCommand('svnwt.copyCommitCommand', this.taskId);
         case 'sync': return vscode.commands.executeCommand('svnwt.syncTask', this.taskId);
         case 'worktree': return vscode.commands.executeCommand('svnwt.openWorktree', this.taskId);
@@ -222,6 +226,11 @@ class ReviewPanel {
         try { info.viewed = viewed.summary(info.files || [], viewed.read(this.ctx.service, this.taskId), { isLow: viewedUi.isLow() }); } catch (_) { /* no marks */ }
         if (info.viewed) viewedUi.counts(this.taskId, info.viewed.n);
       }
+      // 자동 반영: on the working copy, or kept out and by what (one small file)
+      try {
+        const rec = liveRecord(this.ctx.service.resolveScope(info.task.scopeId));
+        info.live = { state: liveState(rec, info.task, { local: info.testInProgress, commit: info.commitInProgress }), out: (rec && rec.out && rec.out[info.task.id]) || null };
+      } catch (_) { /* none */ }
       const reviews = this.ctx.service.listReviews(this.taskId);
       const runs = this.ctx.service.listArtifacts(this.taskId);
       let activity = null;
@@ -327,6 +336,7 @@ class ReviewPanel {
     let text = '';
     let buttons = [];
     const links = []; // [cmd, label, class]
+    const live = info.live || {};
     if (local && !local.mine && ['active', 'landed'].includes(t.status)) notes.push(['warn', `${taskNo(local.task)} 작업이 로컬에 반영돼 있습니다. 이 작업을 반영하거나 커밋 준비하면 그 작업을 되돌립니다.`]);
     if (mineLocal && !local.ready) {
       text = local.building ? '빌드 중입니다. 출력은 출력 패널(SVN Worktree)에 나옵니다.' : '다른 로컬 변경을 빼 두고 이 작업을 working copy에 반영하는 중입니다.';
@@ -343,9 +353,21 @@ class ReviewPanel {
         text = agentBusy ? '에이전트가 작업하고 있습니다. 커밋한 변경이 여기에 표시됩니다.'
           : '아직 변경이 없습니다. 에이전트에게 맡기거나 worktree를 열어 고치면, git 커밋한 변경이 여기에 표시됩니다.';
         if (!agentBusy) buttons = [['delegate', '에이전트에게 맡기기…', 'primary'], ['worktree', 'worktree 열기…']];
+      } else if (live.state === 'live') {
+        // 자동 반영 has it there: nothing to apply, the next step is the commit
+        text = 'working copy에 반영돼 있습니다 (자동 반영). worktree에서 변경하면 바로 반영됩니다.';
+        buttons = [['commitSvn', '커밋 준비', 'primary'], ['liveBuild', '빌드'], ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];
+        links.push(['liveTakeBack', '로컬에서 빼기']);
       } else {
         text = '로컬에 반영하면 working copy에 이 작업만 남겨 빌드합니다. 다른 로컬 변경은 빼 두었다가 되돌립니다.';
-        buttons = [['applyLocal', '로컬에 반영', 'primary'], ['commitSvn', '커밋 준비'], ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];      }
+        // 자동 반영 kept it out: what 로컬에 반영 does then (src/ext/live.js applyFirst)
+        const out = live.state === 'out' ? live.out : null;
+        const others = out ? (out.with || []).filter((w) => w !== 'local').map(taskNo) : [];
+        if (out && (out.with || []).includes('local')) text = '로컬 변경과 같은 파일을 변경해 반영하지 않았습니다 (자동 반영). 로컬에 반영하면 로컬 변경을 빼 두거나 합쳐서 반영합니다.';
+        else if (others.length) text = `${others.join(', ')} 작업과 같은 파일을 변경해 반영하지 않았습니다 (자동 반영). 로컬에 반영하면 그 작업을 빼고 이 작업을 반영합니다.`;
+        else if (out) text = '로컬에서 뺀 작업입니다 (자동 반영). 로컬에 반영하면 다시 반영합니다.';
+        buttons = [['applyLocal', '로컬에 반영', 'primary'], ['commitSvn', '커밋 준비'], ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];
+      }
       const waitFor = info.waitFor || [];
       if (files.length && waitFor.length && !info.waitReady) {
         const pending = waitFor.filter((w) => !w.ready);

@@ -612,6 +612,18 @@
         "title": "자동 반영 메뉴"
       },
       {
+        "category": "SVN Worktree",
+        "command": "svnwt.liveBuild",
+        "title": "빌드",
+        "icon": "$(tools)"
+      },
+      {
+        "category": "SVN Worktree",
+        "command": "svnwt.liveTakeBack",
+        "title": "로컬에서 빼기",
+        "icon": "$(discard)"
+      },
+      {
         "command": "svnwt.reopenTask",
         "title": "커밋 완료 취소",
         "category": "SVN Worktree",
@@ -826,12 +838,12 @@
         },
         {
           "command": "svnwt.applyLocal",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.active(?!.*\\.(empty|busy))/",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.active(?!.*\\.(empty|busy|live))/",
           "group": "inline@0"
         },
         {
           "command": "svnwt.commitSvn",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(landed|local)(?!.*\\.busy)/",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(landed|local)(?!.*\\.busy)|^task\\.active(?!.*\\.empty).*\\.live/",
           "group": "inline@1"
         },
         {
@@ -881,7 +893,7 @@
         },
         {
           "command": "svnwt.applyLocal",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed)(?!.*\\.empty)/",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|landed)(?!.*\\.(empty|live))/",
           "group": "2@0"
         },
         {
@@ -897,6 +909,16 @@
         {
           "command": "svnwt.endLocal",
           "when": "view == svnwt.tasks && viewItem =~ /^task\\.local/",
+          "group": "2@3"
+        },
+        {
+          "command": "svnwt.liveBuild",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.active.*\\.live/",
+          "group": "2@2"
+        },
+        {
+          "command": "svnwt.liveTakeBack",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.active.*\\.live/",
           "group": "2@3"
         },
         {
@@ -953,12 +975,12 @@
         },
         {
           "command": "svnwt.applyLocal",
-          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.active(?!.*\\.(empty|busy))/",
+          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.active(?!.*\\.(empty|busy|live))/",
           "group": "navigation@1"
         },
         {
           "command": "svnwt.commitSvn",
-          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.(landed|local)(?!.*\\.busy)/",
+          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.(landed|local)(?!.*\\.busy)|^task\\.active(?!.*\\.empty).*\\.live/",
           "group": "navigation@2"
         },
         {
@@ -970,6 +992,16 @@
           "command": "svnwt.endLocal",
           "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.local/",
           "group": "navigation@3"
+        },
+        {
+          "command": "svnwt.liveBuild",
+          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.active.*\\.live/",
+          "group": "navigation@3"
+        },
+        {
+          "command": "svnwt.liveTakeBack",
+          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.active.*\\.live/",
+          "group": "navigation@4"
         },
         {
           "command": "svnwt.showTasks",
@@ -1166,7 +1198,15 @@
           "when": "false"
         },
         {
+          "command": "svnwt.liveBuild",
+          "when": "false"
+        },
+        {
           "command": "svnwt.liveMenu",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.liveTakeBack",
           "when": "false"
         },
         {

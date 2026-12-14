@@ -1548,6 +1548,9 @@ function registerCommands(ctx) {
   reg('svnwt.rebuildLocal', async (arg) => localApply.rebuild(arg ? await pickTask(arg) : null));
   reg('svnwt.setLocalBuild', async (arg) => localApply.setBuild(arg && arg.scope ? arg.scope.id : (arg && arg.kind === 'scope' ? arg.scope.id : undefined)));
   reg('svnwt.localApplyMenu', async () => localApply.menu());
+  // a task 자동 반영 has on the working copy (its row and review show these in place of 로컬에 반영)
+  reg('svnwt.liveBuild', async (arg) => { const t = await pickTask(arg, (x) => x.status === 'active'); return liveUi.build(t.scopeId); });
+  reg('svnwt.liveTakeBack', async (arg) => liveUi.takeBack(await pickTask(arg, (x) => x.status === 'active')));
   reg('svnwt.commitSvn', async (arg) => {
     const t = await pickTask(arg, (x) => x.status === 'active' || x.status === 'landed');
     if (t && !(await confirmUnansweredReview(t))) return undefined;

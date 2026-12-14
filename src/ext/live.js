@@ -240,7 +240,7 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     tick();
   }
 
-  return { start, tick, applyFirst, switchTo, takeBack, menu, enabled };
+  return { start, tick, applyFirst, switchTo, takeBack, build, menu, enabled };
 }
 
 module.exports = { createLiveUi };

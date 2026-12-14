@@ -46,12 +46,25 @@ function scopeWcState(service, scopeId) {
 }
 
 /**
+ * Where 자동 반영 has the task, for what the tree row and the review offer: 'live' (on the working copy now: nothing
+ * left to apply), 'out' (kept out: 로컬에 반영 puts it in) or null. While a 로컬 반영 / 커밋 준비 holds the working copy
+ * the live files are set aside, so nothing is 'live' then.
+ * @param {object|null} live liveRecord of the scope
+ */
+function liveState(live, t, { local = null, commit = null } = {}) {
+  if (!live || t.status !== 'active') return null;
+  if ((local && local.task) || (commit && commit.task)) return null;
+  if (live.tasks && live.tasks[t.id]) return 'live';
+  return live.out && live.out[t.id] ? 'out' : null;
+}
+
+/**
  * @param {object} scope
  * @param {object} t the task
  * @param {object[]} tasks the scope's tasks (who waits for whom)
  * @param {{local:object|null, commit:object|null}} wc scopeWcState of the scope
  * @returns {{state:string, label:string, description:string, icon:string[], contextValue:string}}
- *   contextValue: task.<state>[.empty][.busy][.leftovers][.waiting][.running] (the menus in package.json match on it)
+ *   contextValue: task.<state>[.empty][.busy][.live][.leftovers][.waiting][.running] (the menus in package.json match on it)
  */
 function taskRow(service, scope, t, tasks, { local, commit, live = null }) {
   const onWc = (local && local.task) || (commit && commit.task) || null;
@@ -80,7 +93,10 @@ function taskRow(service, scope, t, tasks, { local, commit, live = null }) {
   // nothing committed yet: nothing to apply or commit
   if (state === 'active' && service.taskHasNoCommits(scope, t)) contextValue += '.empty';
   // another task is on the working copy (applied or its commit prepared): no one-click apply / commit here
-  if (open && !mineLocal && !prepared && onWc && onWc !== t.id) contextValue += '.busy';
+  const busy = open && !mineLocal && !prepared && onWc && onWc !== t.id;
+  if (busy) contextValue += '.busy';
+  // 자동 반영 has it on the working copy already: no 로컬에 반영 (커밋 준비 / 빌드 / 로컬에서 빼기 instead)
+  if (liveState(live, t, { local, commit }) === 'live') contextValue += '.live';
   if (t.status === 'active' && t.waitFor && t.waitFor.tasks.length) {
     const pending = t.waitFor.tasks.filter((w) => { const o = tasks.find((x) => x.id === w.id); return o && o.status === 'landed'; });
     description += pending.length ? ` · #${pending.map((w) => w.no).join(', #')} 커밋 후` : ' · rebase 후 반영';
@@ -164,4 +180,4 @@ function usageRows(u) {
   return rows;
 }
 
-module.exports = { STATUS_LABEL, stateLabel, scopeWcState, taskRow, usageRows, archiveBlock, archiveCandidates };
+module.exports = { STATUS_LABEL, stateLabel, scopeWcState, liveState, taskRow, usageRows, archiveBlock, archiveCandidates };
