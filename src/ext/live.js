@@ -1,9 +1,11 @@
 'use strict';
 /**
  * 자동 반영 in the window (src/core/live.js does the work): every active task's worktree is watched, and what an agent
- * changes there goes onto the SVN working copy about a second later. A task that collides with another task's files
- * (or the user's own local change) stays out with one notice; *전환* (also the *로컬에 반영* button) takes out the
- * task in the way and puts it in. Setting svnwt.localApply.live turns it off (every task goes back out).
+ * changes there goes onto the SVN working copy about a second later. A file another task has there (or the user
+ * changed locally) waits, with one notice, and the rest of the task goes in. Who has which file, picking a task for
+ * a contested file, one task alone, taking a task out: the 로컬 반영 screen (src/ext/livePanel.js), which the status
+ * bar item, the notice, the task row, the review and *로컬에 반영* all open. Setting svnwt.localApply.live turns it
+ * off (every task goes back out).
  *
  * Cheap while nothing happens: the task list is read from the task files (no process) and git runs only for a task
  * whose worktree changed, or for every task once when the list or a status changes and when the window gets focus.
@@ -11,10 +13,11 @@
 const path = require('path');
 const fs = require('fs');
 const reads = require('../core/liveRead');
+const { createLiveBoard } = require('./livePanel');
 
 const SKIP_DIRS = new Set(['.git', '.vs', 'bin', 'obj', 'node_modules', 'packages', 'testresults']);
 
-function createLiveUi({ vscode, service, live, refreshAll, log, output, withCancel, unlessStale, applyLegacy }) {
+function createLiveUi({ vscode, service, live, refreshAll, log, output, withCancel, unlessStale, openTaskFile = null }) {
   const cfg = () => vscode.workspace.getConfiguration('svnwt');
   const enabled = () => cfg().get('localApply.live') !== false;
   const watchers = new Map(); // task id -> { dir, w }
@@ -25,6 +28,7 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
   let lastSig = '';
   let lastFull = 0;
   let pumping = false;
+  let syncing = 0;
   let toggling = null;
 
   const scopes = () => { try { return service.listScopes(); } catch (_) { return []; } };
@@ -80,8 +84,9 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     running = (async () => {
       for (const [scopeId, ids] of jobs) {
         let r;
-        try { r = await live.sync(scopeId, { tasks: ids ? [...ids] : null }); } catch (e) { log(`자동 반영 (${scopeId}): ${e.message}`); continue; }
-        if (r.changed) { log(`자동 반영 (${scopeId}): ${r.live.map((x) => `#${x.no}`).join(' ') || '없음'}${r.out.length ? `, 반영 안 함 ${r.out.map((x) => `#${x.no}`).join(' ')}` : ''}`); refreshAll(); }
+        syncing++;
+        try { r = await live.sync(scopeId, { tasks: ids ? [...ids] : null }); } catch (e) { log(`자동 반영 (${scopeId}): ${e.message}`); continue; } finally { syncing--; }
+        if (r.changed) { log(`자동 반영 (${scopeId}): ${r.live.map((x) => `#${x.no}${x.wait ? ` (대기 ${x.wait})` : ''}`).join(' ') || '없음'}${r.out.length ? `, 뺌 ${r.out.map((x) => `#${x.no}`).join(' ')}` : ''}`); refreshAll(); }
         for (const n of r.notify) tell(n).catch((e) => log(`자동 반영 알림: ${e.message}`));
       }
       update();
@@ -91,63 +96,101 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
 
   const fileList = (files) => (files.length <= 3 ? files : [...files.slice(0, 3), `외 ${files.length - 3}개`]).map((f) => f.split('/').pop()).join(', ');
 
-  /** One notice per collision: which task (or the local change) is in the way, and the switch. */
+  const base = (rel) => String(rel).split('/').pop();
+  const taskOf = (id) => service.resolveTask(id).task;
+  const after = () => { refreshAll(); update(); };
+
+  /** One notice per collision: the files that wait and who has them; the rest of the task is in. */
   async function tell(n) {
     const local = n.with.some((x) => x.local);
     const others = n.with.filter((x) => !x.local).map((x) => `#${x.no}`);
-    const why = others.length ? `${others.join(', ')} 작업${local ? ', 로컬 변경' : ''}과 같은 파일을 변경해` : '로컬 변경과 겹쳐';
-    const a = await unlessStale(vscode.window.showWarningMessage(`#${n.no}: ${why} 로컬에 반영하지 않았습니다 (${fileList(n.files)}).`, local ? '로컬에 반영…' : '전환', '리뷰 열기'),
-      (x) => { if (x === '리뷰 열기') return null; const st = live.taskState(n.task); return st && st.state === 'out' ? null : `#${n.no}: 이미 로컬에 반영돼 있습니다.`; });
-    if (a === '리뷰 열기') return vscode.commands.executeCommand('svnwt.openReview', n.task);
-    if (a === '전환') return switchTo(service.resolveTask(n.task).task);
-    if (a === '로컬에 반영…') return applyLegacy(service.resolveTask(n.task).task);
+    const who = [others.length ? `${others.join(', ')} 작업` : '', local ? '로컬 변경' : ''].filter(Boolean).join(', ');
+    const take = `#${n.no} 파일로 반영`;
+    // replacing the user's own local change is picked on the screen, file by file
+    const a = await unlessStale(vscode.window.showWarningMessage(`#${n.no}: ${who}과 겹치는 파일 ${n.files.length}개는 반영하지 않았습니다 (${fileList(n.files)}).`, ...(local ? [] : [take]), '로컬 반영 보기'),
+      (x) => { if (x !== take) return null; const st = live.taskState(n.task); return st && st.state === 'live' && st.wait ? null : `#${n.no}: 겹치는 파일이 없습니다.`; });
+    if (a === '로컬 반영 보기') return showBoard(n.task);
+    if (a === take) { const text = await act.win(n.task); vscode.window.setStatusBarMessage(text, 6000); board.refresh(); }
     return undefined;
   }
 
   /**
-   * *로컬에 반영* of a task while 자동 반영 is on: already in → say so; else switch to it (also when the user reverted
-   * files of it in the working copy: they are put again). true: handled here,
-   * false: use the 로컬 반영 that sets local changes aside (a local change of the user is in the way, or a 로컬 반영 /
-   * 커밋 준비 holds the working copy).
+   * *로컬에 반영* of a task while 자동 반영 is on (the buttons are gone from its row and review; a chat command or the
+   * command palette still comes here): a task the user took out is put back, and the 로컬 반영 screen opens on it.
+   * true: handled here, false: a 로컬 반영 / 커밋 준비 holds the working copy (the 로컬 반영 that sets local changes
+   * aside goes on).
    */
   async function applyFirst(t) {
     if (!enabled()) return false;
     if (service.pendingCommits().some((m) => { try { return service.resolveTask(m.task).task.scopeId === t.scopeId; } catch (_) { return false; } })) return false;
-    let st = live.taskState(t.id);
-    if (st && st.state === 'live') {
+    try {
       await syncNow(t.scopeId, [t.id], { deep: true }); // also sees what was reverted in the working copy since
-      st = live.taskState(t.id);
-    }
-    if (st && st.state === 'live' && !st.held) {
-      const a = await vscode.window.showInformationMessage(`#${t.no} 로컬에 반영돼 있습니다 (자동 반영).`, '빌드', '로컬에서 빼기');
-      if (a === '빌드') return build(t.scopeId).then(() => true);
-      if (a === '로컬에서 빼기') return takeBack(t).then(() => true);
-      return true;
-    }
-    return switchTo(t);
-  }
-
-  async function switchTo(t) {
-    let r;
-    try { r = await live.switchTo(t.id); } catch (e) { vscode.window.showWarningMessage(`#${t.no}: ${e.message}`); return true; }
-    refreshAll();
-    update();
-    if (r.paused) return false;
-    if (!r.ok) {
-      if (r.blockedBy && r.blockedBy.with.includes('local')) return applyLegacy(t).then(() => true);
-      vscode.window.showWarningMessage(`#${t.no} 로컬에 반영하지 못했습니다.`);
-      return true;
-    }
-    const out = r.out.filter((x) => x.by === 'switched' && x.with.includes(t.id));
-    const msg = `#${t.no} 로컬에 반영했습니다${out.length ? `. ${out.map((x) => `#${x.no}`).join(', ')} 작업은 같은 파일을 변경해 뺐습니다` : ''}.`;
-    unlessStale(vscode.window.showInformationMessage(msg, '빌드'), () => null).then((a) => { if (a === '빌드') build(t.scopeId); });
+      const st = live.taskState(t.id);
+      // taken out, or files of it reverted in the working copy: asked for now
+      if (st && (st.state === 'out' ? st.by === 'user' : st.held)) { const r = await live.putBack(t.id); if (r.paused) return false; }
+    } catch (e) { vscode.window.showWarningMessage(`#${t.no}: ${e.message}`); return true; }
+    after();
+    showBoard(t.id);
     return true;
   }
 
+  /** What the 로컬 반영 screen does; each returns the line the screen shows under the table. */
+  const act = {
+    async pick(id, rel) {
+      const t = taskOf(id);
+      await live.pick(id, rel);
+      after();
+      const f = live.board(t.scopeId).files.find((x) => x.rel.toLowerCase() === String(rel).toLowerCase());
+      const got = f && ['in', 'edited'].includes(f.cells[id]);
+      if (!got) return `${base(rel)}: #${t.no} 작업으로 반영하지 못했습니다.`;
+      return `${base(rel)}: #${t.no} 작업으로 반영했습니다${f.local === 'saved' ? '. 내 변경은 보관본에 있습니다' : ''}.`;
+    },
+    async pickLocal(scopeId, rel) {
+      const r = await live.pickLocal(scopeId, rel);
+      after();
+      mark(scopeId, null);
+      return r.restored ? `${base(rel)}: 내 변경으로 되돌렸습니다.` : `${base(rel)}: 파일이 그 사이 변경돼 되돌리지 않았습니다. 내 변경은 보관본에 있습니다.`;
+    },
+    async win(id) {
+      const t = taskOf(id);
+      await live.win(id);
+      after();
+      const st = live.taskState(id);
+      const left = st && st.state === 'live' ? st.wait + st.held : 0;
+      return left ? `#${t.no}: 로컬 변경과 겹치는 파일 ${left}개는 그대로 두었습니다.` : `#${t.no}: 겹치는 파일을 모두 이 작업으로 반영했습니다.`;
+    },
+    async solo(id) {
+      const t = taskOf(id);
+      await live.setSolo(id);
+      after();
+      return `#${t.no} 작업만 반영 중입니다. 다른 작업은 로컬에서 뺐습니다.`;
+    },
+    async soloOff(scopeId) {
+      await live.setSolo(null, scopeId);
+      after();
+      return '모든 작업을 다시 반영했습니다.';
+    },
+    async takeBack(id) { const t = taskOf(id); await takeBack(t); return `#${t.no} 로컬에서 뺐습니다.`; },
+    async putBack(id) {
+      const t = taskOf(id);
+      await live.putBack(id);
+      after();
+      return `#${t.no} 다시 반영했습니다.`;
+    },
+    build: (scopeId) => build(scopeId),
+    setEnabled: (on) => cfg().update('localApply.live', !!on, vscode.ConfigurationTarget.Global),
+    openFile: (scopeId, rel) => vscode.commands.executeCommand('vscode.open', vscode.Uri.file(path.join(service.resolveScope(scopeId).svnPath, ...String(rel).split('/')))),
+    async openDiff(id, rel) {
+      if (openTaskFile && await openTaskFile(id, rel)) return;
+      await act.openFile(taskOf(id).scopeId, rel); // not committed in the worktree yet: no diff to show
+    },
+  };
+  const board = createLiveBoard({ vscode, service, live, act, enabled, log });
+  const showBoard = (taskId = null) => board.show(taskId);
+
   async function takeBack(t) {
     const r = await live.takeBack(t.id);
-    refreshAll();
-    update();
+    after();
     if (r.stash) {
       vscode.window.showWarningMessage(`#${t.no} 로컬에서 뺐습니다. working copy에서 고친 작업 파일은 보관본에 있습니다.`, '보관본 보기')
         .then((a) => { if (a) vscode.commands.executeCommand('svnwt.saved.show', t.scopeId, `stash/${path.basename(r.stash)}`); });
@@ -197,46 +240,26 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     return scopes().map((s) => { try { return live.state(s.id); } catch (_) { return null; } }).filter(Boolean);
   }
 
+  /** The status bar item (who is on the working copy, how many files wait) and the open screen. Opens the screen. */
   function update() {
+    if (!syncing) board.refresh(); // not halfway through a sync: files are out or in before the record says so
     const list = enabled() ? states() : [];
     const on = list.flatMap((x) => x.live);
-    const out = list.flatMap((x) => x.out.filter((o) => o.by !== 'user'));
+    const out = list.flatMap((x) => x.out);
+    const wait = on.reduce((n, x) => n + x.wait + x.held, 0);
     if (!on.length && !out.length) { if (item) item.hide(); return; }
     if (!item) item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
-    item.text = `$(sync) ${on.map((x) => `#${x.no}`).join(' ') || '없음'}${out.length ? ` · $(warning) ${out.map((x) => `#${x.no}`).join(' ')}` : ''}`;
+    const solo = list.some((x) => x.solo);
+    item.text = `${solo ? '$(target)' : '$(sync)'} ${on.map((x) => `#${x.no}`).join(' ') || '없음'}${wait ? ` · $(warning) ${wait}` : ''}`;
     item.tooltip = [
       on.length ? `로컬 반영됨: ${on.map((x) => `#${x.no} ${x.title}`).join(', ')}` : '',
-      ...out.map((o) => `#${o.no} 충돌: ${o.with.map((w) => (w === 'local' ? '로컬 변경' : `#${(on.find((x) => x.id === w) || {}).no || '?'}`)).join(', ')}`),
-      '자동 반영 메뉴',
+      solo ? '한 작업만 반영 중' : '',
+      wait ? `반영하지 않은 파일 ${wait}개` : '',
+      out.length ? `로컬에서 뺌: ${out.map((x) => `#${x.no}`).join(', ')}` : '',
+      '로컬 반영 보기',
     ].filter(Boolean).join('\n');
-    item.command = 'svnwt.liveMenu';
+    item.command = 'svnwt.liveBoard';
     item.show();
-  }
-
-  async function menu() {
-    const list = states();
-    const items = [];
-    for (const x of list) {
-      for (const t of x.live) items.push({ label: `$(sync) #${t.no} ${t.title}`, description: `로컬 반영됨 · 파일 ${t.files}개${t.held ? ` · 되돌린 파일 ${t.held}개` : ''}`, t, v: 'live', scopeId: x.scope });
-      for (const o of x.out) {
-        const why = o.by === 'user' ? '제외됨' : `충돌: ${o.with.map((w) => (w === 'local' ? '로컬 변경' : `#${(x.live.find((y) => y.id === w) || {}).no || '?'}`)).join(', ')}`;
-        items.push({ label: `$(circle-slash) #${o.no} ${o.title}`, description: why, t: o, v: 'out', scopeId: x.scope });
-      }
-    }
-    items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
-    for (const x of list) items.push({ label: '$(tools) 빌드', description: list.length > 1 ? x.scope : '', v: 'build', scopeId: x.scope });
-    items.push({ label: '$(circle-slash) 자동 반영 끄기', v: 'off' });
-    const p = await vscode.window.showQuickPick(items, { title: '자동 반영' });
-    if (!p) return undefined;
-    if (p.v === 'build') return build(p.scopeId);
-    if (p.v === 'off') return cfg().update('localApply.live', false, vscode.ConfigurationTarget.Global);
-    const t = service.resolveTask(p.t.id).task;
-    const acts = p.v === 'live' ? [...(p.t.held ? ['로컬에 반영'] : []), '로컬에서 빼기', '리뷰 열기'] : ['로컬에 반영', '리뷰 열기'];
-    const a = await vscode.window.showQuickPick(acts, { title: `#${t.no} ${t.title}` });
-    if (a === '로컬에서 빼기') return takeBack(t);
-    if (a === '로컬에 반영') return switchTo(t);
-    if (a === '리뷰 열기') return vscode.commands.executeCommand('svnwt.openReview', t.id);
-    return undefined;
   }
 
   /** svnwt.localApply.live turned off: every task goes back out; on: in again. */
@@ -293,9 +316,11 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     let a = mode === 'always' ? '예' : mode === 'never' ? '아니요' : null;
     if (!a) {
       const others = (it.with || []).filter((x) => !x.local).map((x) => `#${x.no}`);
-      a = await vscode.window.showInformationMessage(others.length
-        ? `에이전트가 #${t.no} "${t.title}" 작업을 로컬에 반영하려고 합니다. 같은 파일을 변경한 ${others.join(', ')} 작업은 로컬에서 뺍니다. 반영할까요?`
-        : `에이전트가 로컬에서 뺀 #${t.no} "${t.title}" 작업을 다시 반영하려고 합니다. 반영할까요?`, '예', '아니요', '항상');
+      const what = `에이전트가 #${t.no} "${t.title}" 작업을 로컬에 반영하려고 합니다.`;
+      a = await vscode.window.showInformationMessage(it.solo ? `${what} 지금은 ${others.join(', ')} 작업만 반영 중입니다. 모든 작업을 다시 반영할까요?`
+        : others.length ? `${what} ${others.join(', ')} 작업과 겹치는 파일 ${(it.files || []).length}개를 이 작업으로 반영합니다 (${fileList(it.files || [])}). 반영할까요?`
+          : it.why === 'excluded' && (it.files || []).length ? `${what} SVN에서 되돌린 파일 ${it.files.length}개를 다시 반영합니다. 반영할까요?`
+            : `에이전트가 로컬에서 뺀 #${t.no} "${t.title}" 작업을 다시 반영하려고 합니다. 반영할까요?`, '예', '아니요', '항상');
       // answered late (from the notification center): the request was dropped or taken up again meanwhile
       let cur = null;
       try { cur = live.requestItem(it.id); } catch (_) { /* gone */ }
@@ -306,7 +331,6 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
       vscode.window.setStatusBarMessage('앞으로 에이전트의 로컬 반영 요청은 묻지 않고 반영합니다 (svnwt.localApply.agentRequests 설정)', 8000);
     }
     if (a !== '예' && a !== '항상') { await live.finishRequest(it.id, { status: 'rejected', reason: a === '아니요' ? '사용자가 거절했습니다.' : '사용자가 답하지 않고 닫았습니다.' }); return; }
-    const wasOut = new Set(live.state(t.scopeId).out.map((x) => x.id));
     const r = await live.switchTo(t.id);
     refreshAll();
     update();
@@ -315,9 +339,8 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
       await live.finishRequest(it.id, { status: 'failed', reason });
       return;
     }
-    const out = r.out.filter((x) => x.by === 'switched' && x.with.includes(t.id) && !wasOut.has(x.id));
-    vscode.window.setStatusBarMessage(`#${t.no} 로컬에 반영했습니다${out.length ? ` (${out.map((x) => `#${x.no}`).join(', ')} 뺌)` : ''}`, 8000);
-    await live.finishRequest(it.id, { status: 'done', liveFiles: (r.live.find((x) => x.id === t.id) || {}).files || 0, tookOut: out.map((x) => ({ id: x.id, no: x.no, title: x.title })) });
+    vscode.window.setStatusBarMessage(`#${t.no} 로컬에 반영했습니다${r.took.length ? ` (${r.took.map((x) => `#${x.no} 파일 ${x.files.length}개`).join(', ')} 대신)` : ''}`, 8000);
+    await live.finishRequest(it.id, { status: 'done', liveFiles: (r.live.find((x) => x.id === t.id) || {}).files || 0, tookOut: r.took.map((x) => ({ id: x.id, no: x.no, title: x.title, files: x.files })) });
   }
 
   function tick() {
@@ -326,7 +349,8 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
   }
 
   function start(ctx) {
-    ctx.subscriptions.push(vscode.commands.registerCommand('svnwt.liveMenu', () => menu()));
+    // svnwt.liveMenu: the quick pick of 0.5.27 and before; a key bound to it opens the screen
+    for (const c of ['svnwt.liveBoard', 'svnwt.liveMenu']) ctx.subscriptions.push(vscode.commands.registerCommand(c, (arg) => showBoard(typeof arg === 'string' ? arg : arg && arg.task ? arg.task.id : null)));
     ctx.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('svnwt.localApply.live')) toggling = onToggle().catch((err) => log(`자동 반영 설정: ${err.message}`));
     }));
@@ -347,7 +371,7 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     tick();
   }
 
-  return { start, tick, applyFirst, switchTo, takeBack, build, menu, enabled };
+  return { start, tick, applyFirst, takeBack, build, showBoard, enabled, _act: act, _board: board };
 }
 
 module.exports = { createLiveUi };

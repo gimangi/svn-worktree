@@ -97,7 +97,7 @@ async function main() {
   assert.strictEqual(stateLabel(task(9, 'archived')), '보관됨');
   ok('에이전트 실행 중 / 명령 승인 대기 / 오류');
 
-  // ---- 자동 반영: a task it has on the working copy is not offered 로컬에 반영 (tree row, Agents window title, review)
+  // ---- 자동 반영: a task it has is not offered 로컬에 반영 but the 로컬 반영 screen (tree row, Agents window title, review)
   {
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
     // the commands a menu of package.json shows for a context value (its `viewItem =~ /…/` / `svnwt.sessionTask =~ /…/`)
@@ -108,27 +108,37 @@ async function main() {
     }).map((m) => m.command).sort();
     const a = task(1, 'active');
     const b = task(2, 'active');
-    const rec = { tasks: { '1-t': { no: 1, files: { 'a.cs': {} } } }, out: { '2-t': { no: 2, with: ['1-t'], files: ['a.cs'], by: 'conflict' } } };
+    const c = task(3, 'active');
+    const d = task(4, 'active');
+    // #1 whole, #2 without the file #1 has, #3 waits for its only file, #4 taken out by the user
+    const rec = { tasks: { '1-t': { no: 1, files: { 'a.cs': {} } }, '2-t': { no: 2, files: { 'b.cs': {} }, wait: { 'a.cs': '1-t' }, held: ['c.cs'] }, '3-t': { no: 3, files: {}, wait: { 'a.cs': '1-t' } } }, out: { '4-t': { no: 4, files: ['d.cs'], by: 'user' } } };
     const wcLive = { local: null, commit: null, live: rec };
-    r = row(a, [a, b], wcLive);
+    const all = [a, b, c, d];
+    r = row(a, all, wcLive);
     assert.deepStrictEqual([r.description, r.contextValue], ['진행 중 · 로컬 반영됨', 'task.active.live']);
-    assert.deepStrictEqual(shown('view/item/context', 'viewItem', r.contextValue), ['svnwt.commitSvn']);
-    assert.deepStrictEqual(shown('agents/changes/actions/primary', 'svnwt.sessionTask', r.contextValue), ['svnwt.commitSvn', 'svnwt.liveBuild', 'svnwt.liveTakeBack', 'svnwt.openReview']);
+    assert.deepStrictEqual(shown('view/item/context', 'viewItem', r.contextValue), ['svnwt.commitSvn', 'svnwt.liveBoard']);
+    assert.deepStrictEqual(shown('agents/changes/actions/primary', 'svnwt.sessionTask', r.contextValue), ['svnwt.commitSvn', 'svnwt.liveBoard', 'svnwt.liveBuild', 'svnwt.liveTakeBack', 'svnwt.openReview']);
     const ctxMenu = shown('view/item/context', 'viewItem', r.contextValue, false);
-    assert(!ctxMenu.includes('svnwt.applyLocal') && ['svnwt.commitSvn', 'svnwt.liveBuild', 'svnwt.liveTakeBack'].every((c) => ctxMenu.includes(c)), ctxMenu.join(' '));
-    // kept out by a collision: 로컬에 반영 is the switch, so it stays
-    r = row(b, [a, b], wcLive);
-    assert.deepStrictEqual([r.description, r.contextValue], ['진행 중 · 충돌: #1', 'task.active']);
-    assert.deepStrictEqual(shown('view/item/context', 'viewItem', r.contextValue), ['svnwt.applyLocal']);
-    assert.deepStrictEqual(shown('agents/changes/actions/primary', 'svnwt.sessionTask', r.contextValue), ['svnwt.applyLocal', 'svnwt.openReview']);
+    assert(!ctxMenu.includes('svnwt.applyLocal') && ['svnwt.commitSvn', 'svnwt.liveBoard', 'svnwt.liveBuild', 'svnwt.liveTakeBack'].every((x) => ctxMenu.includes(x)), ctxMenu.join(' '));
+    // some of its files are there: the same buttons, the row says how many
+    r = row(b, all, wcLive);
+    assert.deepStrictEqual([r.description, r.contextValue], ['진행 중 · 일부 반영 1/3', 'task.active.live']);
+    // none of its files is there (they wait, or the task was taken out): the screen only
+    r = row(c, all, wcLive);
+    assert.deepStrictEqual([r.description, r.contextValue], ['진행 중 · 반영 대기', 'task.active.liveoff']);
+    assert.deepStrictEqual(shown('view/item/context', 'viewItem', r.contextValue), ['svnwt.liveBoard']);
+    assert.deepStrictEqual(shown('agents/changes/actions/primary', 'svnwt.sessionTask', r.contextValue), ['svnwt.liveBoard', 'svnwt.openReview']);
+    assert.deepStrictEqual(shown('view/item/context', 'viewItem', r.contextValue, false).filter((x) => /live|applyLocal/.test(x)), ['svnwt.liveBoard']);
+    r = row(d, all, wcLive);
+    assert.deepStrictEqual([r.description, r.contextValue], ['진행 중 · 로컬에서 뺌', 'task.active.liveoff']);
     // no commit yet: nothing to commit either; another task's 로컬 반영 / 커밋 준비 holds the working copy: not live then
     assert.strictEqual(row(a, [a, b], wcLive, fakeService({ empty: ['1-t'] })).contextValue, 'task.active.empty.live');
-    assert.deepStrictEqual(shown('view/item/context', 'viewItem', 'task.active.empty.live'), []);
+    assert.deepStrictEqual(shown('view/item/context', 'viewItem', 'task.active.empty.live'), ['svnwt.liveBoard']);
     assert.strictEqual(row(a, [a, b], { local: { task: '2-t', ready: true }, commit: null, live: rec }).contextValue, 'task.active.busy');
     assert.strictEqual(row(a, [a, b], none).contextValue, 'task.active');
     assert.deepStrictEqual(shown('view/item/context', 'viewItem', 'task.active'), ['svnwt.applyLocal']);
-    for (const c of ['svnwt.liveBuild', 'svnwt.liveTakeBack']) assert(pkg.contributes.commands.some((x) => x.command === c), c);
-    ok('자동 반영으로 반영된 작업: 로컬에 반영 대신 커밋 준비·빌드·로컬에서 빼기, 충돌로 빠진 작업은 로컬에 반영 그대로');
+    for (const x of ['svnwt.liveBoard', 'svnwt.liveBuild', 'svnwt.liveTakeBack']) assert(pkg.contributes.commands.some((y) => y.command === x), x);
+    ok('자동 반영이 맡은 작업: 로컬에 반영 대신 로컬 반영 보기, 파일이 반영돼 있으면 커밋 준비·빌드·로컬에서 빼기도');
 
     // the review's status box
     const Module = require('module');
@@ -139,20 +149,24 @@ async function main() {
     try { ({ ReviewPanel } = require('../src/ext/review')); } finally { Module._load = load; }
     const next = (info) => ReviewPanel.prototype.renderNext.call({}, { worktree: { dirty: [] }, baseIsLatest: true, ...info }, [{ path: 'a.cs' }]);
     const cmds = (html) => [...html.matchAll(/data-cmd="([^"]+)"/g)].map((m) => m[1]);
-    let h = next({ task: a, live: { state: 'live', out: null } });
-    assert.deepStrictEqual(cmds(h), ['commitSvn', 'liveBuild', 'openChanges', 'askCopilot', 'liveTakeBack']);
+    let h = next({ task: a, live: { state: 'live', out: null, n: { in: 1, total: 1 } } });
+    assert.deepStrictEqual(cmds(h), ['commitSvn', 'liveBuild', 'liveBoard', 'openChanges', 'askCopilot', 'liveTakeBack']);
     assert(h.includes('working copy에 반영돼 있습니다 (자동 반영)') && /data-cmd="commitSvn" class="primary"/.test(h), h);
-    h = next({ task: b, live: { state: 'out', out: rec.out['2-t'] } });
-    assert.deepStrictEqual(cmds(h), ['applyLocal', 'commitSvn', 'openChanges', 'askCopilot']);
-    assert(h.includes('#1 작업과 같은 파일을 변경해 반영하지 않았습니다 (자동 반영). 로컬에 반영하면 그 작업을 빼고 이 작업을 반영합니다.'), h);
-    h = next({ task: b, live: { state: 'out', out: { with: ['local', '1-t'], by: 'conflict' } } });
-    assert(h.includes('로컬 변경과 같은 파일을 변경해 반영하지 않았습니다 (자동 반영)'), h);
-    h = next({ task: b, live: { state: 'out', out: { with: [], by: 'user' } } });
-    assert(h.includes('로컬에서 뺀 작업입니다 (자동 반영). 로컬에 반영하면 다시 반영합니다.'), h);
+    h = next({ task: b, live: { state: 'part', out: null, n: { in: 1, total: 3 } } });
+    assert.deepStrictEqual(cmds(h), ['liveBoard', 'commitSvn', 'liveBuild', 'openChanges', 'askCopilot', 'liveTakeBack']);
+    assert(h.includes('파일 3개 중 1개가 working copy에 반영돼 있습니다 (자동 반영).') && /data-cmd="liveBoard" class="primary"/.test(h), h);
+    h = next({ task: c, live: { state: 'wait', out: null, n: { in: 0, total: 1 } } });
+    assert.deepStrictEqual(cmds(h), ['liveBoard', 'commitSvn', 'openChanges', 'askCopilot']);
+    assert(h.includes('변경한 파일이 모두 다른 작업이나 로컬 변경과 겹쳐 반영하지 않았습니다 (자동 반영).'), h);
+    h = next({ task: d, live: { state: 'out', out: rec.out['4-t'], n: null } });
+    assert.deepStrictEqual(cmds(h), ['liveBoard', 'commitSvn', 'openChanges', 'askCopilot']);
+    assert(h.includes('로컬에서 뺀 작업입니다 (자동 반영).'), h);
+    h = next({ task: d, live: { state: 'out', out: { by: 'solo' }, n: null, solo: '1-t' } });
+    assert(h.includes('#1 작업만 반영 중이라 로컬에서 뺐습니다 (자동 반영).'), h);
     h = next({ task: b });
     assert.deepStrictEqual(cmds(h), ['applyLocal', 'commitSvn', 'openChanges', 'askCopilot']);
     assert(h.includes('로컬에 반영하면 working copy에 이 작업만 남겨 빌드합니다.'), h);
-    ok('리뷰 화면: 반영된 작업은 커밋 준비·빌드·로컬에서 빼기, 빠진 작업은 이유와 로컬에 반영, 자동 반영을 끈 경우는 전과 같음');
+    ok('리뷰 화면: 반영된 작업은 커밋 준비·빌드·로컬에서 빼기, 일부만 반영됐거나 빠진 작업은 로컬 반영 보기, 자동 반영을 끈 경우는 전과 같음');
   }
 
   // ---- 여러 작업 보관: which tasks get a checkbox

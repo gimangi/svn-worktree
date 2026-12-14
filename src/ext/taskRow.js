@@ -5,7 +5,7 @@
  * No `vscode` here (test/agents-window.js).
  */
 const viewed = require('../core/viewed');
-const { liveRecord } = require('../core/live');
+const { liveRecord, wanted } = require('../core/live');
 const STATUS_LABEL = {
   active: '진행 중',
   landed: '커밋 대기',
@@ -46,17 +46,28 @@ function scopeWcState(service, scopeId) {
 }
 
 /**
- * Where 자동 반영 has the task, for what the tree row and the review offer: 'live' (on the working copy now: nothing
- * left to apply), 'part' (there, but the user reverted some of its files in the working copy: 로컬에 반영 puts them
- * again), 'out' (kept out: 로컬에 반영 puts it in) or null. While a 로컬 반영 / 커밋 준비 holds the working copy
- * the live files are set aside, so nothing is 'live' then.
+ * Where 자동 반영 has the task, for what the tree row and the review show: 'live' (every file of it is on the working
+ * copy), 'part' (some are; the others wait for another task or the user's local change, or the user reverted them),
+ * 'wait' (none is), 'out' (taken out: by the user, or while another task is alone there) or null. Whichever it is,
+ * the row and the review offer no 로컬에 반영: the 로컬 반영 screen (src/ext/livePanel.js) is where files are picked.
+ * While a 로컬 반영 / 커밋 준비 holds the working copy the live files are set aside, so nothing is 'live' then.
  * @param {object|null} live liveRecord of the scope
  */
 function liveState(live, t, { local = null, commit = null } = {}) {
   if (!live || t.status !== 'active') return null;
   if ((local && local.task) || (commit && commit.task)) return null;
-  if (live.tasks && live.tasks[t.id]) return (live.tasks[t.id].held || []).length ? 'part' : 'live';
+  const n = liveCount(live, t.id);
+  if (n) return n.in === n.total ? 'live' : n.in ? 'part' : 'wait';
   return live.out && live.out[t.id] ? 'out' : null;
+}
+/** { in, total }: how many of the task's files are on the working copy; null when it is not there. */
+function liveCount(live, id) {
+  const e = live && live.tasks && live.tasks[id];
+  return e ? { in: Object.keys(e.files || {}).length, total: wanted(e).length } : null;
+}
+/** The state as the row, the review and the 로컬 반영 screen name it. */
+function liveLabel(state, n) {
+  return state === 'live' ? '로컬 반영됨' : state === 'part' ? `일부 반영 ${n.in}/${n.total}` : state === 'wait' ? '반영 대기' : state === 'out' ? '로컬에서 뺌' : '';
 }
 
 /**
@@ -65,7 +76,7 @@ function liveState(live, t, { local = null, commit = null } = {}) {
  * @param {object[]} tasks the scope's tasks (who waits for whom)
  * @param {{local:object|null, commit:object|null}} wc scopeWcState of the scope
  * @returns {{state:string, label:string, description:string, icon:string[], contextValue:string}}
- *   contextValue: task.<state>[.empty][.busy][.live][.leftovers][.waiting][.running] (the menus in package.json match on it)
+ *   contextValue: task.<state>[.empty][.busy][.live|.liveoff][.leftovers][.waiting][.running] (the menus in package.json match on it)
  */
 function taskRow(service, scope, t, tasks, { local, commit, live = null }) {
   const onWc = (local && local.task) || (commit && commit.task) || null;
@@ -76,13 +87,9 @@ function taskRow(service, scope, t, tasks, { local, commit, live = null }) {
   const label = stateLabel(t, { local: mineLocal, prepared });
   const nFiles = t.landed && t.landed.files ? t.landed.files.length : null;
   let description = label + (state === 'landed' && nFiles !== null ? ` · ${nFiles}파일` : '') + (mineLocal && mineLocal.ready && mineLocal.by === 'agent' ? ' · 에이전트 테스트' : '');
-  // 자동 반영 (src/core/live.js): on the working copy with the other tasks, or kept out by a collision
-  if (live && t.status === 'active' && !mineLocal && !prepared) {
-    const out = live.out && live.out[t.id];
-    const held = live.tasks && live.tasks[t.id] ? (live.tasks[t.id].held || []).length : 0;
-    if (live.tasks && live.tasks[t.id]) description += ` · 로컬 반영됨${held ? ` · 되돌린 파일 ${held}개` : ''}`;
-    else if (out && out.by !== 'user') description += ` · 충돌: ${out.with.map((w) => (w === 'local' ? '로컬 변경' : `#${(tasks.find((x) => x.id === w) || {}).no || '?'}`)).join(', ')}`;
-  }
+  // 자동 반영 (src/core/live.js): how much of it is on the working copy
+  const lv = liveState(live, t, { local, commit });
+  if (lv) description += ` · ${liveLabel(lv, liveCount(live, t.id))}`;
   // how far the user got reading the diff (확인 / 보류, counted by the review: src/core/viewed.js)
   if (open) {
     try {
@@ -97,8 +104,9 @@ function taskRow(service, scope, t, tasks, { local, commit, live = null }) {
   // another task is on the working copy (applied or its commit prepared): no one-click apply / commit here
   const busy = open && !mineLocal && !prepared && onWc && onWc !== t.id;
   if (busy) contextValue += '.busy';
-  // 자동 반영 has it on the working copy already: no 로컬에 반영 (커밋 준비 / 빌드 / 로컬에서 빼기 instead)
-  if (liveState(live, t, { local, commit }) === 'live') contextValue += '.live';
+  // 자동 반영 has the task: no 로컬에 반영, the 로컬 반영 screen instead (.live: files of it are on the working copy,
+  // so 커밋 준비 / 빌드 / 로컬에서 빼기 too; .liveoff: none is)
+  if (lv) contextValue += lv === 'live' || lv === 'part' ? '.live' : '.liveoff';
   if (t.status === 'active' && t.waitFor && t.waitFor.tasks.length) {
     const pending = t.waitFor.tasks.filter((w) => { const o = tasks.find((x) => x.id === w.id); return o && o.status === 'landed'; });
     description += pending.length ? ` · #${pending.map((w) => w.no).join(', #')} 커밋 후` : ' · rebase 후 반영';
@@ -182,4 +190,4 @@ function usageRows(u) {
   return rows;
 }
 
-module.exports = { STATUS_LABEL, stateLabel, scopeWcState, liveState, taskRow, usageRows, archiveBlock, archiveCandidates };
+module.exports = { STATUS_LABEL, stateLabel, scopeWcState, liveState, liveCount, liveLabel, taskRow, usageRows, archiveBlock, archiveCandidates };

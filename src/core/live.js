@@ -1,17 +1,25 @@
 'use strict';
 /**
  * 자동 반영 (live): what an agent changes in a task's worktree goes straight onto the SVN working copy as plain local
- * changes, for every active task at once. A task that changes a file another live task already has there (or a file
- * the user changed locally) stays out, and only then does the user switch: `switchTo` takes out the live tasks it
- * collides with and puts it in. Uncommitted worktree edits go along (the working copy follows the worktree as it is).
+ * changes, for every active task at once. Uncommitted worktree edits go along (the working copy follows the worktree
+ * as it is). A file belongs to one task at a time: when a task changes a file another task already has there (or a
+ * file the user changed locally), only that file waits and the rest of the task goes in. The user picks which task has
+ * a contested file (`pick`, `win`), or has one task alone on the working copy (`setSolo`).
  *
  * Record: <scope home>/live.json
- *   tasks: { <id>: { no, since, put, files: { <rel>: { op: 'M'|'A'|'D', hash } }, dirs: [<rel>], held: [<rel>] } }   hash: what was written
+ *   tasks: { <id>: { no, since, put, files: { <rel>: { op: 'M'|'A'|'D', hash, at } }, dirs: [<rel>], held: [<rel>], wait: { <rel>: <id>|'local' } } }
+ *          hash: what was written, at: when
  *          put: when the user last put it in (switchTo)
  *          chk: { wc, off } the last look at svn for reverted files: wc.db then (wcStamp) and the live files that were
  *               not what was written; while both are the same, svn is not asked again
- *          held: files the user reverted in the working copy (svn revert): not put again until 로컬에 반영 (switchTo)
- *   out:   { <id>: { no, with: [<id>|'local'], files: [<rel>], by: 'conflict'|'switched'|'user', at } }
+ *          held: files the user reverted in the working copy (svn revert): not put again until the user picks them
+ *          wait: files it changes that are not its own on the working copy, and who has them (a task, or the user's
+ *                local change)
+ *   out:   { <id>: { no, files: [<rel>], by: 'user'|'solo', at } }   taken out whole: by the user, or while another task is alone
+ *   pick:  { <rel, lower case>: <id> }   the user's choice for a contested file (else: who had it first)
+ *   local: { <rel, lower case>: { rel, item, stash, copy, by, at } }   the user's local change a picked task replaced:
+ *          a copy in the 보관본 list, put back when the task leaves the file
+ *   solo:  <id>   the one task on the working copy (the others are out by 'solo')
  *   notified: { <signature>: at }   one notice per collision, whichever window syncs first
  *
  * 로컬 반영 / 커밋 준비 (the commit marker) pause it: they set the live files aside and put them back as they were.
@@ -28,20 +36,37 @@ const hash = (b) => (b === null ? null : crypto.createHash('sha1').update(b).dig
 const readOrNull = (p) => { try { return fs.readFileSync(p); } catch (_) { return null; } };
 const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch (_) { return false; } };
 const now = () => new Date().toISOString();
+const lk = (rel) => String(rel).toLowerCase();
+
+/**
+ * live.json as the code reads it. Records of 0.5.27 and before kept a colliding task out whole (out by 'conflict' /
+ * 'switched'): such a task waits for the contested files now and the rest of it goes in with the next sync.
+ */
+function normalize(r) {
+  const rec = { tasks: r.tasks || {}, out: r.out || {}, notified: r.notified || {}, pick: r.pick || {}, local: r.local || {}, solo: r.solo || null };
+  for (const [id, o] of Object.entries(rec.out)) {
+    if (o.by === 'user' || o.by === 'solo') continue;
+    delete rec.out[id];
+    if (!rec.tasks[id]) rec.tasks[id] = { no: o.no, since: o.at || now(), files: {}, dirs: [], wait: Object.fromEntries((o.files || []).map((f) => [f, (o.with || [])[0] || 'local'])) };
+  }
+  return rec;
+}
+/** Every file the task changes, as the record knows it: on the working copy, waiting, or reverted by the user. */
+const wanted = (e) => (e ? [...Object.keys(e.files || {}), ...Object.keys(e.wait || {}), ...(e.held || [])] : []);
 
 function createLive(service) {
   const s = service;
   const { relPosix, fromPosix, BASE_REF } = require('./service');
   const file = (scope) => path.join(scope.home, 'live.json');
-  const read = (scope) => {
-    const r = store.readJson(file(scope), null) || {};
-    return { tasks: r.tasks || {}, out: r.out || {}, notified: r.notified || {} };
-  };
+  const read = (scope) => normalize(store.readJson(file(scope), null) || {});
   const write = (scope, rec) => {
     const day = Date.now() - 24 * 3600 * 1000;
     for (const [k, at] of Object.entries(rec.notified)) if (Date.parse(at) < day) delete rec.notified[k];
-    if (!Object.keys(rec.tasks).length && !Object.keys(rec.out).length && !Object.keys(rec.notified).length) fs.rmSync(file(scope), { force: true });
-    else store.writeJson(file(scope), rec);
+    const out = Object.assign({}, rec);
+    for (const k of ['pick', 'local']) if (!Object.keys(out[k]).length) delete out[k];
+    if (!out.solo) delete out.solo;
+    if (!Object.keys(rec.tasks).length && !Object.keys(rec.out).length && !Object.keys(rec.notified).length && !out.pick && !out.local && !out.solo) fs.rmSync(file(scope), { force: true });
+    else store.writeJson(file(scope), out);
   };
 
   /**
@@ -224,10 +249,12 @@ function createLive(service) {
       if (f && hash(cur) !== f.hash) { ent.files[rel] = f; offNow.push(`${rel}:${hash(cur)}`); continue; } // edited in the working copy: the user's now
       if (w.op === 'D') {
         if (cur !== null || !f) del.push(abs);
-        ent.files[rel] = { op: 'D', hash: null };
+        ent.files[rel] = { op: 'D', hash: null, at: (f && cur === null && f.at) || now() };
         continue;
       }
+      let at = (f && f.at) || now();
       if (!bufEq(cur, w.buf)) {
+        at = now();
         if (!fs.existsSync(path.dirname(abs))) {
           let d = path.dirname(abs);
           const made = [];
@@ -239,7 +266,7 @@ function createLive(service) {
         wrote++;
       }
       if (w.op === 'A' && !f) { const e = st.get(key(abs)); if (!e || e.item === 'unversioned' || e.item === 'none') add.push(abs); }
-      ent.files[rel] = { op: w.op, hash: hash(w.buf) };
+      ent.files[rel] = { op: w.op, hash: hash(w.buf), at };
     }
     if (add.length) await svn.withTargets(['add', '--force', '--parents', '--depth', 'empty'], add, { okCodes: [1] });
     if (del.length) await svn.withTargets(['delete', '--force'], del.filter((p) => fs.existsSync(p)), { okCodes: [1] });
@@ -267,80 +294,157 @@ function createLive(service) {
     for (const [k, c] of collSeen) if (k.startsWith(`${scope.id}:`) && c.stamp === from) collSeen.set(k, { ...c, stamp: to, sig: `${to}${c.rest}` });
   }
 
-  /** Live files of other tasks and local changes of the user among `want`: why the task cannot go in. */
-  async function collisions(scope, svn, rec, id, want, stamp = wcStamp(scope)) {
-    const owner = new Map();
-    for (const [tid, t] of Object.entries(rec.tasks)) if (tid !== id) for (const rel of Object.keys(t.files || {})) owner.set(rel.toLowerCase(), tid);
+  /**
+   * Which of the files the task changes it may have on the working copy now, and who has the others. Changes nothing.
+   * A file another task has there stays with that task (who came first), unless the user picked this task for it
+   * (`take`: it moves over). A file the user picked for another task that changes it is left to that task. A file no
+   * task has, changed locally by the user, stays the user's ('local'), unless the user picked this task for it
+   * (`localTake`: the user's version goes to the 보관본 list first).
+   * @returns {Promise<{mine: Map, wait: Object<string, string>, take: Array<{from: string, rel: string}>, localTake: Array<{rel: string, item: string}>}>}
+   */
+  async function claim(scope, svn, rec, id, want) {
+    const owner = new Map(); // lower rel -> [task that has it there, rel as that task has it]
+    const waits = new Map(); // lower rel -> Set(tasks waiting for it)
+    for (const [tid, e] of Object.entries(rec.tasks)) {
+      if (tid === id) continue;
+      for (const rel of Object.keys(e.files || {})) owner.set(lk(rel), [tid, rel]);
+      for (const rel of Object.keys(e.wait || {})) { if (!waits.has(lk(rel))) waits.set(lk(rel), new Set()); waits.get(lk(rel)).add(tid); }
+    }
     // its own live files, and the ones the user reverted (held: not put, so nothing collides)
-    const mine = new Set([...Object.keys((rec.tasks[id] && rec.tasks[id].files) || {}), ...((rec.tasks[id] && rec.tasks[id].held) || [])].map((r) => r.toLowerCase()));
-    const withIds = new Set();
-    const files = [];
+    const me = rec.tasks[id];
+    const mineNow = new Set([...Object.keys((me && me.files) || {}), ...((me && me.held) || [])].map(lk));
+    const mine = new Map();
+    const wait = {};
+    const take = [];
     const unknown = [];
-    for (const rel of want.keys()) {
-      const o = owner.get(rel.toLowerCase());
-      if (o) { withIds.add(o); files.push(rel); } else if (!mine.has(rel.toLowerCase())) unknown.push(rel);
+    for (const [rel, w] of want) {
+      const k = lk(rel);
+      const pk = rec.pick[k];
+      const o = owner.get(k);
+      if (pk !== id) {
+        if (pk && ((o && o[0] === pk) || (waits.has(k) && waits.get(k).has(pk)))) { wait[rel] = pk; continue; }
+        if (o) { wait[rel] = o[0]; continue; }
+      } else if (o) take.push({ from: o[0], rel: o[1] });
+      mine.set(rel, w);
+      if (!o && !mineNow.has(k)) unknown.push(rel);
     }
     // a file no live task has there yet: changed locally by the user? (an add over an unversioned file too)
-    // a task kept out is looked at again with every sync: svn is asked only when it wrote since, or a file changed
-    // (`stamp`: wc.db when the sync began, so that what the sync wrote before it got here is no news either)
+    // a task that waits is looked at again with every sync: svn is asked only when it wrote since, or a file changed
+    const stamp = wcStamp(scope);
     const sig = stamp === null ? null : `${stamp}|${unknown.map((rel) => `${rel}:${fileStamp(fromPosix(scope.svnPath, rel))}`).join('|')}`;
     const was = collSeen.get(`${scope.id}:${id}`);
     const st = sig !== null && was && was.sig === sig ? was.st : await statusOf(svn, unknown.map((rel) => fromPosix(scope.svnPath, rel)));
     if (sig !== null) collSeen.set(`${scope.id}:${id}`, { sig, stamp, rest: sig.slice(stamp.length), st }); else collSeen.delete(`${scope.id}:${id}`);
+    const localTake = [];
     for (const rel of unknown) {
       const e = st.get(key(fromPosix(scope.svnPath, rel)));
       if (!e || !CHANGED.includes(e.item)) continue;
       const w = want.get(rel);
       // already exactly what the task wants (put there by hand, or left by an earlier record): take it over
       if (w.op !== 'D' && e.item !== 'deleted' && bufEq(readOrNull(fromPosix(scope.svnPath, rel)), w.buf)) continue;
-      withIds.add('local');
-      files.push(rel);
+      if (rec.pick[lk(rel)] === id) { localTake.push({ rel, item: e.item }); continue; }
+      mine.delete(rel);
+      wait[rel] = 'local';
     }
-    return { with: [...withIds].sort(), files: files.sort() };
+    return { mine, wait, take, localTake };
   }
 
   const bufEq = (a, b) => (a === null ? b === null : b !== null && Buffer.compare(a, b) === 0);
 
   /**
+   * The user's local change of a file, before a task the user picked for it replaces it: a copy goes to the 보관본
+   * list and the file back to SVN BASE. What comes back is kept in rec.local, for restoreLocal.
+   */
+  async function setLocalAside(scope, svn, task, rel, item) {
+    const abs = fromPosix(scope.svnPath, rel);
+    const saved = savedSet(scope, task);
+    saved.add(rel, abs);
+    const dir = saved.done();
+    if (item !== 'unversioned') await svn.withTargets(['revert', '--depth', 'empty'], [abs], { okCodes: [1] });
+    if (item === 'unversioned' || item === 'added') { try { fs.unlinkSync(abs); } catch (_) { /* gone */ } }
+    return { rel, item, stash: dir ? path.basename(dir) : null, copy: dir ? path.join(dir, 'edited-during-test', ...rel.split('/')) : null, by: task.id, at: now() };
+  }
+
+  /**
+   * Put such a local change back, only onto a file that is at SVN BASE again; its copy leaves the 보관본 list then.
+   * false: the file changed again meanwhile, the copy stays in the list.
+   */
+  async function restoreLocal(scope, svn, l) {
+    const abs = fromPosix(scope.svnPath, l.rel);
+    const e = (await statusOf(svn, [abs], { verbose: true })).get(key(abs));
+    if (e && CHANGED.includes(e.item) && !(e.item === 'unversioned' && !fs.existsSync(abs))) return false; // changed again meanwhile
+    if (l.item === 'deleted') await svn.withTargets(['delete', '--force'], [abs], { okCodes: [1] });
+    else if (l.item === 'missing') { try { fs.unlinkSync(abs); } catch (_) { /* gone */ } } else {
+      const buf = l.copy ? readOrNull(l.copy) : null;
+      if (buf === null) return false;
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, buf);
+      if (l.item === 'added') await svn.withTargets(['add', '--force', '--parents', '--depth', 'empty'], [abs], { okCodes: [1] });
+    }
+    if (l.stash) { try { s.deleteSaved(scope.id, `stash/${l.stash}`); } catch (_) { /* stays in the list */ } }
+    return true;
+  }
+
+  /**
    * Bring the working copy in line with the worktrees: `tasks` (ids) are read again, null = every active task.
-   * `force`: the task the user switches to; the live tasks it collides with are taken out first, and the files of it
-   * the user reverted in the working copy are put again.
+   * The tasks that wait for a file are read with every sync (the file may be free now).
+   * `force`: the task the user asked for whole; every file another task has moves to it, and the files of it the user
+   * reverted in the working copy are put again. (Not the user's own local changes: those are picked file by file.)
    * `deep`: ask svn about the live files even when nothing seems to have changed (the user asked for the task).
-   * A task whose files were all reverted is out like one the user took out (by 'user'), until switchTo.
-   * @returns {Promise<{paused?: boolean, live: Array, out: Array, notify: Array, changed: number}>}
+   * A task whose files were all reverted is out like one the user took out (by 'user'), until it is put back.
+   * @returns {Promise<{paused?: boolean, live: Array, out: Array, notify: Array, took: Array, solo: string|null, changed: number}>}
+   *   took: tasks that gave files up to the task the user picked, [{ id, no, title, files }]
    */
   async function sync(scopeRef, { tasks = null, force = null, deep = false } = {}) {
     const scope = s.resolveScope(scopeRef);
-    if (s._commitMarker(scope)) return { paused: true, live: [], out: [], notify: [], changed: 0 };
+    const paused = { paused: true, live: [], out: [], notify: [], took: [], solo: null, changed: 0 };
+    if (s._commitMarker(scope)) return paused;
     return s._scopeLock(scope, `${scope.id}: 자동 반영`, async () => {
-      if (s._commitMarker(scope)) return { paused: true, live: [], out: [], notify: [], changed: 0 };
+      if (s._commitMarker(scope)) return paused;
       const svn = await s.svn();
       const rec = read(scope);
       const stamp = wcStamp(scope);
       const all = new Map(s._listTaskFiles(scope).map((t) => [t.id, t]));
       const active = (t) => t && t.status === 'active' && t.workPath && fs.existsSync(t.workPath);
+      const ghost = (id, ent) => all.get(id) || { id, no: ent.no, title: '' };
       let changed = 0;
+      let every = !tasks;
       // tasks that are no longer active: committed ones are SVN BASE now, the others go back out
       for (const [id, ent] of Object.entries(rec.tasks)) {
         const t = all.get(id);
         if (active(t)) continue;
-        if (!t || t.status !== 'committed') await takeOut(scope, svn, t || { id, no: ent.no, title: '' }, ent);
+        if (!t || t.status !== 'committed') await takeOut(scope, svn, ghost(id, ent), ent);
+        // committed: SVN BASE is the task's version now, the user's older one stays in the 보관본 list
+        else for (const rel of Object.keys(ent.files || {})) delete rec.local[lk(rel)];
         delete rec.tasks[id];
         changed++;
       }
       for (const id of Object.keys(rec.out)) if (!active(all.get(id))) delete rec.out[id];
       if (force) {
-        const t = all.get(force);
-        if (!active(t)) throw new Error('진행 중인 작업만 로컬에 반영할 수 있습니다.');
+        if (!active(all.get(force))) throw new Error('진행 중인 작업만 로컬에 반영할 수 있습니다.');
+        if (rec.solo && rec.solo !== force) rec.solo = null; // another task was asked for: no task is alone any more
         delete rec.out[force];
         if (rec.tasks[force]) delete rec.tasks[force].held;
       }
-      // order: the switched-to task, the live ones (oldest first), then the others by number
-      // `tasks` given (their worktrees changed): those, and the ones kept out, which may fit in now (few)
-      const ids = new Set(tasks || [...all.values()].filter(active).map((t) => t.id));
-      if (tasks) for (const id of Object.keys(rec.out)) ids.add(id);
+      // one task alone: over when it is gone; while it lasts every other task is out
+      if (rec.solo && !active(all.get(rec.solo))) rec.solo = null;
+      if (!rec.solo) {
+        for (const [id, o] of Object.entries(rec.out)) if (o.by === 'solo') { delete rec.out[id]; every = true; }
+      } else {
+        for (const [id, ent] of Object.entries(rec.tasks)) {
+          if (id === rec.solo) continue;
+          await takeOut(scope, svn, ghost(id, ent), ent);
+          rec.out[id] = { no: ent.no, files: wanted(ent).sort(), by: 'solo', at: now() };
+          delete rec.tasks[id];
+          changed++;
+        }
+      }
+      const eligible = (id) => active(all.get(id)) && !rec.out[id] && (!rec.solo || rec.solo === id);
+      const ids = new Set(every ? [...all.values()].filter(active).map((t) => t.id) : tasks);
+      for (const [id, e] of Object.entries(rec.tasks)) if (e.wait && Object.keys(e.wait).length) ids.add(id);
       if (force) ids.add(force);
-      const order = [...ids].filter((id) => active(all.get(id)) && !(rec.out[id] && rec.out[id].by === 'user')).sort((a, b) => {
+      // order: the task asked for, the live ones (oldest first), then the others by number
+      const queue = [...ids].filter(eligible).sort((a, b) => {
         if (a === force) return -1;
         if (b === force) return 1;
         const la = rec.tasks[a];
@@ -349,78 +453,162 @@ function createLive(service) {
         if (la || lb) return la ? -1 : 1;
         return all.get(a).no - all.get(b).no;
       });
+      const runs = new Map();
       const notify = [];
-      for (const id of order) {
+      const took = new Map(); // task -> files it gave up to the task the user picked
+      const unsaved = new Set(store.unsavedFiles().map(key));
+      // a file went back to SVN BASE: whoever waits for it is read (again)
+      const free = (rel, by) => {
+        for (const [tid, e] of Object.entries(rec.tasks)) if (tid !== by && Object.keys(e.wait || {}).some((r) => lk(r) === lk(rel))) queue.push(tid);
+      };
+      while (queue.length) {
+        const id = queue.shift();
+        if (!eligible(id) || (runs.get(id) || 0) >= 2) continue;
+        runs.set(id, (runs.get(id) || 0) + 1);
         const t = all.get(id);
         const want = await desired(scope, t);
         if (!want) continue; // rebasing: as it is
-        if (force === id) {
-          // the user picked this one: the live tasks it collides with go out (not when the user's own change is in
-          // the way too: it could not go in anyway)
-          const c = await collisions(scope, svn, rec, id, want, stamp);
-          for (const o of c.with.includes('local') ? [] : c.with) {
-            const files = Object.keys(rec.tasks[o].files || {}).filter((f) => want.has(f)).sort();
-            await takeOut(scope, svn, all.get(o) || { id: o, no: rec.tasks[o].no, title: '' }, rec.tasks[o]);
-            delete rec.tasks[o];
-            rec.out[o] = { no: all.get(o) ? all.get(o).no : null, with: [id], files, by: 'switched', at: now() };
+        const prev = rec.tasks[id] || null;
+        if (!want.size) {
+          if (prev) {
+            await takeOut(scope, svn, t, prev);
+            delete rec.tasks[id];
+            for (const rel of Object.keys(prev.files || {})) free(rel, id);
             changed++;
           }
-        }
-        const c = await collisions(scope, svn, rec, id, want, stamp);
-        if (c.with.length) {
-          if (rec.tasks[id]) { await takeOut(scope, svn, t, rec.tasks[id]); delete rec.tasks[id]; changed++; }
-          const was = rec.out[id];
-          const by = was && was.by === 'switched' && c.with.every((x) => was.with.includes(x)) ? 'switched' : 'conflict';
-          rec.out[id] = { no: t.no, with: c.with, files: c.files, by, at: (was && was.at) || now() };
-          const sig = `${id}:${c.with.join(',')}:${c.files.join(',')}`;
-          if (by === 'conflict' && !rec.notified[sig]) { rec.notified[sig] = now(); notify.push({ task: id, no: t.no, title: t.title, with: c.with.map((x) => (x === 'local' ? { local: true } : { id: x, no: all.get(x) ? all.get(x).no : null })), files: c.files }); }
           continue;
         }
-        delete rec.out[id];
-        if (!want.size) {
-          if (rec.tasks[id]) { await takeOut(scope, svn, t, rec.tasks[id]); delete rec.tasks[id]; changed++; }
-          continue;
+        let c = await claim(scope, svn, rec, id, want);
+        if (force === id && Object.values(c.wait).some((o) => o !== 'local')) {
+          for (const [rel, o] of Object.entries(c.wait)) if (o !== 'local') rec.pick[lk(rel)] = id;
+          c = await claim(scope, svn, rec, id, want);
         }
-        const r = await putIn(scope, svn, t, want, rec.tasks[id] || null, new Set(store.unsavedFiles().map(key)), { look: deep || force === id || (stamp === null && !tasks), reput: force === id, stamp });
+        // files the user picked this task for: out of the task that has them (a hand edit of it goes to the 보관본 list)
+        for (const x of c.take) {
+          const oe = rec.tasks[x.from];
+          await takeOut(scope, svn, ghost(x.from, oe), { files: { [x.rel]: oe.files[x.rel] }, dirs: [] });
+          delete oe.files[x.rel];
+          oe.wait = Object.assign(oe.wait || {}, { [x.rel]: id });
+          if (!took.has(x.from)) took.set(x.from, []);
+          took.get(x.from).push(x.rel);
+          changed++;
+        }
+        for (const x of c.localTake) { rec.local[lk(x.rel)] = await setLocalAside(scope, svn, t, x.rel, x.item); changed++; }
+        const r = await putIn(scope, svn, t, c.mine, prev, unsaved, { look: deep || force === id || (stamp === null && !tasks), reput: force === id, stamp });
         changed += r.changed;
-        if (!Object.keys(r.ent.files).length && r.ent.held) { // every file reverted by the user: out until 로컬에 반영
+        const ent = r.ent;
+        if (Object.keys(c.wait).length) ent.wait = c.wait;
+        if (!Object.keys(ent.files).length && !ent.wait) {
           delete rec.tasks[id];
-          rec.out[id] = { no: t.no, with: [], files: [], by: 'user', at: now() };
-          continue;
+          // every file reverted by the user: out until the user puts the task in again
+          if (ent.held) rec.out[id] = { no: t.no, files: ent.held, by: 'user', at: now() };
+        } else rec.tasks[id] = ent;
+        for (const rel of Object.keys((prev && prev.files) || {})) if (!ent.files[rel]) free(rel, id);
+        // told once per collision, and not when the user chose it (picked the other task for the file)
+        const fresh = Object.keys(c.wait).filter((rel) => !(prev && prev.wait && prev.wait[rel] !== undefined) && rec.pick[lk(rel)] !== c.wait[rel]).sort();
+        if (fresh.length) {
+          const withIds = [...new Set(fresh.map((rel) => c.wait[rel]))].sort();
+          const sig = `${id}:${withIds.join(',')}:${fresh.join(',')}`;
+          if (!rec.notified[sig]) {
+            rec.notified[sig] = now();
+            notify.push({ task: id, no: t.no, title: t.title, with: withIds.map((x) => (x === 'local' ? { local: true } : { id: x, no: all.get(x) ? all.get(x).no : null })), files: fresh });
+          }
         }
-        rec.tasks[id] = r.ent;
+      }
+      const has = (k) => Object.values(rec.tasks).some((e) => Object.keys(e.files || {}).some((r) => lk(r) === k));
+      // the user's local changes a picked task replaced: back once no task has the file any more
+      for (const [k, l] of Object.entries(rec.local)) {
+        if (has(k)) continue;
+        delete rec.local[k];
+        delete rec.pick[k]; // the file is the user's again: a task put back later waits for it like any other
+        if (await restoreLocal(scope, svn, l)) changed++;
+      }
+      // a choice lasts while the picked task is there and still changes the file
+      for (const [k, pid] of Object.entries(rec.pick)) {
+        if (rec.out[pid] ? !active(all.get(pid)) : !wanted(rec.tasks[pid]).some((r) => lk(r) === k)) delete rec.pick[k];
       }
       sameWc(scope, rec, stamp);
       write(scope, rec);
       if (changed) store.touchEvents({ scope: scope.id, live: changed });
-      return { live: liveList(scope, rec, all), out: outList(rec, all), notify, changed };
+      const title = (id) => (all.get(id) ? all.get(id).title : '');
+      return {
+        live: liveList(scope, rec, all), out: outList(rec, all), notify, solo: rec.solo, changed,
+        took: [...took].map(([id, files]) => ({ id, no: all.get(id) ? all.get(id).no : null, title: title(id), files: files.sort() })),
+      };
     });
   }
 
   function liveList(scope, rec, all) {
-    return Object.entries(rec.tasks).map(([id, e]) => ({ id, no: e.no, title: all.get(id) ? all.get(id).title : '', files: Object.keys(e.files || {}).length, held: (e.held || []).length, since: e.since }))
+    return Object.entries(rec.tasks).map(([id, e]) => ({ id, no: e.no, title: all.get(id) ? all.get(id).title : '', files: Object.keys(e.files || {}).length, held: (e.held || []).length, wait: Object.keys(e.wait || {}).length, since: e.since }))
       .sort((a, b) => a.no - b.no);
   }
   function outList(rec, all) {
-    return Object.entries(rec.out).map(([id, e]) => ({ id, no: e.no, title: all.get(id) ? all.get(id).title : '', with: e.with, files: e.files, by: e.by }))
+    return Object.entries(rec.out).map(([id, e]) => ({ id, no: e.no, title: all.get(id) ? all.get(id).title : '', with: e.with || [], files: e.files || [], by: e.by }))
       .sort((a, b) => a.no - b.no);
   }
 
-  /** What is live in the scope now (reads one small file). */
+  /** What is live in the scope now (reads one small file). live[].wait: files of the task that wait for another task or a local change. */
   function state(scopeRef) {
     const scope = s.resolveScope(scopeRef);
     const rec = read(scope);
     const all = new Map(s._listTaskFiles(scope).map((t) => [t.id, t]));
-    return { scope: scope.id, svnPath: scope.svnPath, paused: !!s._commitMarker(scope), live: liveList(scope, rec, all), out: outList(rec, all) };
+    return { scope: scope.id, svnPath: scope.svnPath, paused: !!s._commitMarker(scope), solo: rec.solo, live: liveList(scope, rec, all), out: outList(rec, all) };
   }
 
-  /** One task's place: 'live' | 'out' (with whom) | null. */
+  /** One task's place: 'live' (files / wait / held counts, waiting: { rel: who has it }) | 'out' (by 'user' | 'solo') | null. */
   function taskState(ref) {
     const { scope, task } = s.resolveTask(ref);
     const rec = read(scope);
-    if (rec.tasks[task.id]) return { state: 'live', files: Object.keys(rec.tasks[task.id].files || {}).length, held: (rec.tasks[task.id].held || []).length };
+    const e = rec.tasks[task.id];
+    if (e) return { state: 'live', files: Object.keys(e.files || {}).length, held: (e.held || []).length, wait: Object.keys(e.wait || {}).length, waiting: e.wait || {} };
     if (rec.out[task.id]) return Object.assign({ state: 'out' }, rec.out[task.id]);
     return null;
+  }
+
+  /**
+   * The working copy as 자동 반영 has it, for the 로컬 반영 screen: every file a task changes with who has it, and
+   * the tasks. From the record alone (no process; a live file is read only when its time or size changed).
+   * files[].cells: { <task id>: 'in' | 'edited' (in, edited by hand in the working copy since) | 'wait' | 'held'
+   *   (reverted by the user) | 'out' }, owner: the task that has it | 'local' | null,
+   * local: 'in' (the user's local change is there, tasks wait) | 'saved' (a picked task replaced it: in the 보관본 list)
+   */
+  function board(scopeRef) {
+    const scope = s.resolveScope(scopeRef);
+    const rec = read(scope);
+    const all = new Map(s._listTaskFiles(scope).map((t) => [t.id, t]));
+    const rows = new Map();
+    const row = (rel) => {
+      if (!rows.has(lk(rel))) rows.set(lk(rel), { rel, cells: {}, owner: null, local: null, op: null, at: null });
+      return rows.get(lk(rel));
+    };
+    const tasks = [];
+    const info = (id, no) => ({ id, no, title: all.get(id) ? all.get(id).title : '', agent: all.get(id) && all.get(id).agent ? all.get(id).agent.state || null : null });
+    for (const [id, e] of Object.entries(rec.tasks)) {
+      let n = 0;
+      for (const [rel, f] of Object.entries(e.files || {})) {
+        const h = hashOf(fromPosix(scope.svnPath, rel));
+        const r = row(rel);
+        r.cells[id] = (f.op === 'D' ? h !== null : h !== f.hash) ? 'edited' : 'in';
+        Object.assign(r, { owner: id, op: f.op, at: f.at || null });
+        n++;
+      }
+      for (const [rel, o] of Object.entries(e.wait || {})) {
+        const r = row(rel);
+        r.cells[id] = 'wait';
+        if (o === 'local') Object.assign(r, { owner: 'local', local: 'in' });
+      }
+      for (const rel of e.held || []) row(rel).cells[id] = 'held';
+      const total = wanted(e).length;
+      tasks.push(Object.assign(info(id, e.no), { state: n === total ? 'live' : n ? 'part' : 'wait', in: n, total, wait: Object.keys(e.wait || {}).length, held: (e.held || []).length }));
+    }
+    for (const [id, o] of Object.entries(rec.out)) {
+      for (const rel of o.files || []) row(rel).cells[id] = 'out';
+      tasks.push(Object.assign(info(id, o.no), { state: 'out', by: o.by, in: 0, total: (o.files || []).length, wait: 0, held: 0 }));
+    }
+    for (const k of Object.keys(rec.local)) if (rows.has(k)) rows.get(k).local = 'saved';
+    const files = [...rows.values()].map((r) => Object.assign(r, { contested: Object.values(r.cells).filter((c) => c !== 'out').length + (r.local ? 1 : 0) > 1 }))
+      .sort((a, b) => a.rel.localeCompare(b.rel));
+    return { scope: scope.id, svnPath: scope.svnPath, paused: !!s._commitMarker(scope), solo: rec.solo, tasks: tasks.sort((a, b) => a.no - b.no), files };
   }
 
   /**
@@ -454,32 +642,143 @@ function createLive(service) {
     return out;
   }
 
-  /** The user picks this task: the live tasks it collides with go out, it goes in (files reverted by hand too). */
+  const busyError = () => new Error('로컬 반영 또는 커밋 준비 중에는 변경할 수 없습니다.');
+
+  /**
+   * The task whole (an agent's request, a task put in again): every file another task has moves to it. With a local
+   * change of the user in the way it cannot be whole, so nothing is taken from the other tasks either (blockedBy).
+   */
   async function switchTo(ref) {
     const { scope, task } = s.resolveTask(ref);
+    const p = await plan(task.id);
+    if (p.state === 'local') {
+      const st = state(scope.id);
+      return { live: st.live, out: st.out, notify: [], took: [], solo: st.solo, changed: 0, ok: false, blockedBy: { with: p.with.map((x) => (x.local ? 'local' : x.id)), files: p.files } };
+    }
     const r = await sync(scope.id, { tasks: [task.id], force: task.id });
-    const me = r.out.find((x) => x.id === task.id);
-    return Object.assign(r, { ok: !r.paused && !me && r.live.some((x) => x.id === task.id), blockedBy: me || null });
+    const me = r.live.find((x) => x.id === task.id);
+    const ok = !r.paused && !!me && !me.wait && !me.held;
+    const w = !ok && me ? taskState(task.id).waiting || {} : {};
+    return Object.assign(r, { ok, blockedBy: ok || !me ? null : { with: [...new Set(Object.values(w))].sort(), files: Object.keys(w).sort() } });
   }
 
-  /** The user takes this task out of the working copy; it stays out until they put it in again (switchTo). */
+  /** The user picks this task for one file: it moves over from the task (or the user's local change) that has it. */
+  async function pick(ref, rel) {
+    const { scope, task } = s.resolveTask(ref);
+    if (s._commitMarker(scope)) throw busyError();
+    await s._scopeLock(scope, `${scope.id}: 자동 반영 선택`, async () => {
+      const rec = read(scope);
+      const e = rec.tasks[task.id];
+      if (!wanted(e).some((r) => lk(r) === lk(rel))) throw new Error('이 작업이 변경한 파일이 아닙니다.');
+      rec.pick[lk(rel)] = task.id;
+      if (e.held) { e.held = e.held.filter((r) => lk(r) !== lk(rel)); if (!e.held.length) delete e.held; }
+      write(scope, rec);
+    });
+    return sync(scope.id, { tasks: [task.id], deep: true });
+  }
+
+  /** The user picks this task for every file it waits for (and the ones reverted by hand are put again). */
+  async function win(ref) {
+    const { scope, task } = s.resolveTask(ref);
+    if (s._commitMarker(scope)) throw busyError();
+    await s._scopeLock(scope, `${scope.id}: 자동 반영 선택`, async () => {
+      const rec = read(scope);
+      const e = rec.tasks[task.id];
+      if (!e) return;
+      for (const rel of Object.keys(e.wait || {})) rec.pick[lk(rel)] = task.id;
+      delete e.held;
+      write(scope, rec);
+    });
+    return sync(scope.id, { tasks: [task.id], deep: true });
+  }
+
+  /** The user wants their own local change of the file back (a picked task replaced it): the task waits for it again. */
+  async function pickLocal(scopeRef, rel) {
+    const scope = s.resolveScope(scopeRef);
+    if (s._commitMarker(scope)) throw busyError();
+    return s._scopeLock(scope, `${scope.id}: 자동 반영 선택`, async () => {
+      const rec = read(scope);
+      const k = lk(rel);
+      const l = rec.local[k];
+      if (!l) throw new Error('보관한 로컬 변경이 없습니다.');
+      const svn = await s.svn();
+      const stamp = wcStamp(scope);
+      const all = new Map(s._listTaskFiles(scope).map((t) => [t.id, t]));
+      for (const [id, e] of Object.entries(rec.tasks)) {
+        const mine = Object.keys(e.files || {}).find((r) => lk(r) === k);
+        if (mine) {
+          await takeOut(scope, svn, all.get(id) || { id, no: e.no, title: '' }, { files: { [mine]: e.files[mine] }, dirs: [] });
+          delete e.files[mine];
+          e.wait = Object.assign(e.wait || {}, { [mine]: 'local' });
+        } else for (const r of Object.keys(e.wait || {})) if (lk(r) === k) e.wait[r] = 'local';
+      }
+      delete rec.pick[k];
+      delete rec.local[k];
+      const restored = await restoreLocal(scope, svn, l);
+      sameWc(scope, rec, stamp);
+      write(scope, rec);
+      store.touchEvents({ scope: scope.id, live: 'local' });
+      return { restored };
+    });
+  }
+
+  /** The user takes this task out of the working copy; it stays out until they put it in again (putBack, switchTo). */
   async function takeBack(ref) {
     const { scope, task } = s.resolveTask(ref);
     if (s._commitMarker(scope)) throw new Error('로컬 반영 또는 커밋 준비 중에는 뺄 수 없습니다.');
-    return s._scopeLock(scope, `${scope.id}: 자동 반영 빼기`, async () => {
+    const r = await s._scopeLock(scope, `${scope.id}: 자동 반영 빼기`, async () => {
       const rec = read(scope);
       const stamp = wcStamp(scope);
       let stash = null;
+      const files = rec.tasks[task.id] ? wanted(rec.tasks[task.id]).sort() : (rec.out[task.id] && rec.out[task.id].files) || [];
       if (rec.tasks[task.id]) { stash = await takeOut(scope, await s.svn(), task, rec.tasks[task.id]); delete rec.tasks[task.id]; }
-      rec.out[task.id] = { no: task.no, with: [], files: [], by: 'user', at: now() };
+      rec.out[task.id] = { no: task.no, files, by: 'user', at: now() };
+      if (rec.solo === task.id) rec.solo = null;
       sameWc(scope, rec, stamp);
       write(scope, rec);
       store.touchEvents({ scope: scope.id, task: task.id, live: 'out' });
       return { task: task.id, stash };
     });
+    await sync(scope.id, { tasks: [] }); // the tasks that waited for its files; the user's local changes it had replaced
+    return r;
   }
 
-  /** Take every live task out (the feature turned off). */
+  /**
+   * A task the user took out goes in again, like any other task (files another task has wait); the files of a live
+   * task the user reverted in the working copy are put again.
+   */
+  async function putBack(ref) {
+    const { scope, task } = s.resolveTask(ref);
+    if (s._commitMarker(scope)) throw busyError();
+    await s._scopeLock(scope, `${scope.id}: 자동 반영`, async () => {
+      const rec = read(scope);
+      const e = rec.tasks[task.id];
+      if (rec.out[task.id] && rec.out[task.id].by === 'user') delete rec.out[task.id];
+      else if (e && e.held) delete e.held;
+      else return;
+      write(scope, rec);
+    });
+    return sync(scope.id, { tasks: [task.id], deep: true });
+  }
+
+  /** One task alone on the working copy (every other task is out while it lasts); null: every task again. */
+  async function setSolo(ref, scopeRef = null) {
+    const scope = ref ? s.resolveTask(ref).scope : s.resolveScope(scopeRef);
+    if (s._commitMarker(scope)) throw busyError();
+    await s._scopeLock(scope, `${scope.id}: 자동 반영`, async () => {
+      const rec = read(scope);
+      if (ref) {
+        const { task } = s.resolveTask(ref);
+        if (task.status !== 'active') throw new Error('진행 중인 작업만 로컬에 반영할 수 있습니다.');
+        rec.solo = task.id;
+        delete rec.out[task.id];
+      } else rec.solo = null;
+      write(scope, rec);
+    });
+    return sync(scope.id, { deep: true });
+  }
+
+  /** Take every live task out (the feature turned off); the user's local changes that tasks had replaced come back. */
   async function clear(scopeRef) {
     const scope = s.resolveScope(scopeRef);
     if (s._commitMarker(scope)) return { paused: true };
@@ -488,6 +787,7 @@ function createLive(service) {
       const svn = await s.svn();
       const all = new Map(s._listTaskFiles(scope).map((t) => [t.id, t]));
       for (const [id, ent] of Object.entries(rec.tasks)) await takeOut(scope, svn, all.get(id) || { id, no: ent.no, title: '' }, ent);
+      for (const l of Object.values(rec.local)) await restoreLocal(scope, svn, l);
       fs.rmSync(file(scope), { force: true });
       store.touchEvents({ scope: scope.id, live: 'cleared' });
       return { cleared: Object.keys(rec.tasks).length };
@@ -586,11 +886,13 @@ function createLive(service) {
   }
 
   /**
-   * What putting the task on the working copy would take, with nothing changed:
-   *   live (it is there) | free (nothing in the way) | tasks (live tasks change the same files: they would go out) |
-   *   local (the user's own local change is in the way: it cannot go in) | excluded (the user took it out) |
+   * What having the task whole on the working copy would take, with nothing changed:
+   *   live (it is there, every file) | free (nothing in the way) | tasks (other tasks have files it changes: those
+   *   files would move to it; or another task is alone there: `solo`) | local (the user's own local change is in
+   *   the way of some files: it cannot be whole) | excluded (the user took it out, or reverted files of it) |
    *   paused (로컬 반영 / 커밋 준비 holds the working copy) | unreadable (the worktree is in a rebase) |
    *   empty (the task changes nothing yet)
+   * with / files: who has which of its files. The rest of the task is on the working copy already.
    */
   async function plan(ref) {
     const { scope, task } = s.resolveTask(ref);
@@ -600,12 +902,15 @@ function createLive(service) {
     const want = await desired(scope, task);
     if (!want) return { state: 'unreadable' };
     if (!want.size) return { state: 'empty' };
-    const c = await collisions(scope, await s.svn(), rec, task.id, want);
     const all = new Map(s._listTaskFiles(scope).map((t) => [t.id, t]));
-    const withList = c.with.map((x) => (x === 'local' ? { local: true } : { id: x, no: all.get(x) ? all.get(x).no : null, title: all.get(x) ? all.get(x).title : '' }));
-    if (c.with.includes('local')) return { state: 'local', with: withList, files: c.files };
-    if (c.with.length) return { state: 'tasks', with: withList, files: c.files };
-    if (rec.out[task.id] && rec.out[task.id].by === 'user') return { state: 'excluded', with: [], files: [] };
+    const named = (x) => (x === 'local' ? { local: true } : { id: x, no: all.get(x) ? all.get(x).no : null, title: all.get(x) ? all.get(x).title : '' });
+    if (rec.solo && rec.solo !== task.id) return { state: 'tasks', solo: true, with: [named(rec.solo)], files: [] };
+    const c = await claim(scope, await s.svn(), rec, task.id, want);
+    const owners = [...new Set(Object.values(c.wait))].sort();
+    const files = Object.keys(c.wait).sort();
+    if (owners.includes('local')) return { state: 'local', with: owners.map(named), files };
+    if (owners.length) return { state: 'tasks', with: owners.map(named), files };
+    if (rec.out[task.id]) return { state: 'excluded', with: [], files: [] };
     // files of it the user reverted in the working copy: putting them again is the user's to allow, like a task taken out
     const held = (rec.tasks[task.id] && rec.tasks[task.id].held) || [];
     if (held.length) return { state: 'excluded', with: [], files: held };
@@ -623,12 +928,11 @@ function createLive(service) {
     const p = await plan(task.id);
     if (['paused', 'unreadable', 'empty', 'local'].includes(p.state)) return Object.assign({ ok: false }, p);
     if (asked || p.state === 'live' || p.state === 'free') {
-      const wasOut = new Set(Object.keys(read(scope).out));
       const r = await switchTo(task.id);
       if (r.paused) return { ok: false, state: 'paused' };
       if (!r.ok) return { ok: false, state: r.blockedBy && r.blockedBy.with.includes('local') ? 'local' : 'failed', with: r.blockedBy ? r.blockedBy.with : [], files: r.blockedBy ? r.blockedBy.files : [] };
       const me = r.live.find((x) => x.id === task.id);
-      return { ok: true, state: 'live', files: me.files, tookOut: r.out.filter((x) => x.by === 'switched' && x.with.includes(task.id) && !wasOut.has(x.id)).map((x) => ({ id: x.id, no: x.no, title: x.title })) };
+      return { ok: true, state: 'live', files: me.files, tookOut: r.took.map((x) => ({ id: x.id, no: x.no, title: x.title, files: x.files })) };
     }
     const it = await request({ kind: 'apply', task: task.id, why: p.state, with: p.with, files: p.files });
     const done = await waitRequest(it.id, { timeoutSec });
@@ -646,12 +950,12 @@ function createLive(service) {
   }
 
   return {
-    sync, state, taskState, switchTo, takeBack, clear, desired, offInWc, _read: read, BASE_REF,
+    sync, state, taskState, board, switchTo, pick, pickLocal, win, takeBack, putBack, setSolo, clear, desired, offInWc, _read: read, BASE_REF,
     enabled, setEnabled, request, requestItem, claimRequest, finishRequest, waitRequest, plan, applyFor, setFor,
   };
 }
 
 /** The scope's live.json as it is (one small file; null when nothing is live). */
-function liveRecord(scope) { return store.readJson(path.join(scope.home, 'live.json'), null); }
+function liveRecord(scope) { const r = store.readJson(path.join(scope.home, 'live.json'), null); return r ? normalize(r) : null; }
 
-module.exports = { createLive, liveRecord };
+module.exports = { createLive, liveRecord, wanted };

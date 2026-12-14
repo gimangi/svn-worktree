@@ -96,27 +96,27 @@ async function main() {
   W(tw(T2, 'B.cs'), 'B two\r\n');
   await until('T1 and T2 on the working copy', () => R(f('A.cs')) === 'A one\r\n' && R(f('B.cs')) === 'B two\r\n');
   W(tw(T3, 'A.cs'), 'A three\r\n');
-  await until('T3 kept out', () => { const x = live.taskState(T3.id); return x && x.state === 'out'; });
+  await until('T3 waits for the file T1 has', () => { const x = live.taskState(T3.id); return x && x.state === 'live' && x.wait === 1; });
 
   // 1) what the agent sees
   const names = (await handle({ id: 1, method: 'tools/list' })).tools.map((x) => x.name);
   for (const x of ['svnwt_live_state', 'svnwt_live_apply', 'svnwt_live_take_back', 'svnwt_live_set']) assert(names.includes(x), x);
   let r = await callTool('svnwt_live_state', {});
   assert.strictEqual(r.enabled, true);
-  assert.deepStrictEqual(r.scopes[0].live.map((x) => x.no), [T1.no, T2.no], JSON.stringify(r));
-  assert.deepStrictEqual(r.scopes[0].out.map((x) => [x.no, x.by, x.with, x.files]), [[T3.no, 'conflict', [`#${T1.no}`], ['Web/A.cs']]]);
+  assert.deepStrictEqual(r.scopes[0].live.map((x) => [x.no, x.files, x.waiting]), [[T1.no, 1, undefined], [T2.no, 1, undefined], [T3.no, 0, 1]], JSON.stringify(r));
+  assert.deepStrictEqual(r.scopes[0].out, []);
   r = await callTool('svnwt_live_state', { task: T1.id });
   assert.strictEqual(r.task.state, 'live');
   assert(/nothing to request or release/.test(r.next), r.next);
   r = await callTool('svnwt_live_state', { task: String(T3.no) });
-  assert.deepStrictEqual([r.task.state, r.task.with], ['out', [`#${T1.no}`]]);
-  assert(/svnwt_live_apply/.test(r.next), r.next);
-  ok('svnwt_live_state: the tasks on the working copy, the one kept out and why');
+  assert.deepStrictEqual([r.task.state, r.task.notOnWorkingCopy], ['partial', [{ file: 'Web/A.cs', heldBy: `#${T1.no}` }]], JSON.stringify(r));
+  assert(/svnwt_live_apply/.test(r.next) && !/local/.test(r.next), r.next);
+  ok('svnwt_live_state: the tasks on the working copy, and which files of a task another task has');
 
   // 2) a switch the agent thinks of itself: the user is asked, and may say no
   let p = callTool('svnwt_live_apply', { task: T3.id, timeoutSec: 60 });
   let q = await windowSees('the question', () => question(/^에이전트가 /));
-  assert.strictEqual(q.message, `에이전트가 #${T3.no} "three" 작업을 로컬에 반영하려고 합니다. 같은 파일을 변경한 #${T1.no} 작업은 로컬에서 뺍니다. 반영할까요?`);
+  assert.strictEqual(q.message, `에이전트가 #${T3.no} "three" 작업을 로컬에 반영하려고 합니다. #${T1.no} 작업과 겹치는 파일 1개를 이 작업으로 반영합니다 (A.cs). 반영할까요?`);
   assert.deepStrictEqual(q.buttons, ['예', '아니요', '항상']);
   assert.strictEqual(R(f('A.cs')), 'A one\r\n', 'nothing switched before the answer');
   answer(q, '아니요');
@@ -128,7 +128,8 @@ async function main() {
   q = await windowSees('the question again', () => question(/^에이전트가 /));
   answer(q, '예');
   r = await p;
-  assert.deepStrictEqual([r.ok, r.state, r.tookOut.map((x) => x.no)], [true, 'live', [T1.no]], JSON.stringify(r));
+  assert.deepStrictEqual([r.ok, r.state, r.tookOut.map((x) => [x.no, x.files])], [true, 'live', [[T1.no, ['Web/A.cs']]]], JSON.stringify(r));
+  assert(/files moved over from: #\d+ \(Web\/A\.cs\)/.test(r.next), r.next);
   assert.strictEqual(R(f('A.cs')), 'A three\r\n');
   assert.strictEqual(R(f('B.cs')), 'B two\r\n', 'the task that does not collide stays');
   ok('svnwt_live_apply without the user\'s word: asked in the window (예 / 아니요 / 항상), no = nothing changes, yes = switched');
@@ -170,7 +171,10 @@ async function main() {
   // 6) the user's own local change in the way: not this way, also when the user asked
   W(f('C.cs'), 'C mine\r\n');
   W(tw(T2, 'C.cs'), 'C two\r\n');
-  await until('T2 out for the local change', () => { const x = live.taskState(T2.id); return x && x.state === 'out' && x.with.includes('local'); });
+  await until('T2 waits for the file the user changed', () => { const x = live.taskState(T2.id); return x && x.state === 'live' && x.waiting['Web/C.cs'] === 'local'; });
+  r = await callTool('svnwt_live_state', { task: T2.id });
+  assert.deepStrictEqual([r.task.state, r.task.notOnWorkingCopy], ['partial', [{ file: 'Web/C.cs', heldBy: 'local' }]], JSON.stringify(r));
+  assert(/svnwt_test_request/.test(r.next) && !/svnwt_live_apply moves/.test(r.next), r.next);
   r = await callTool('svnwt_live_apply', { task: T2.id, userAsked: true });
   assert.deepStrictEqual([r.ok, r.state, r.files], [false, 'local', ['Web/C.cs']], JSON.stringify(r));
   assert(/svnwt_test_request/.test(r.next));

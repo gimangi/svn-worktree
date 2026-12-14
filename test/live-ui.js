@@ -2,8 +2,9 @@
 require('./hide-windows');
 /**
  * 자동 반영 in the window (src/ext/live.js) with a fake VS Code and the real service: an edit in a worktree reaches the
- * working copy through the watcher, a collision is told once with *전환*, *로컬에 반영* of a live task / a task kept
- * out, and turning the setting off takes everything out.
+ * working copy through the watcher, a collision is told once (the rest of the task is in), the 로컬 반영 screen
+ * (src/ext/livePanel.js) shows who has which file and picks, *로컬에 반영* opens it, and turning the setting off takes
+ * everything out.
  *   set ELECTRON_RUN_AS_NODE=1 & "<Code.exe>" test\live-ui.js
  */
 const fs = require('fs');
@@ -18,6 +19,7 @@ const { Service } = require('../src/core/service');
 const { createLive } = require('../src/core/live');
 const { createLiveUi } = require('../src/ext/live');
 const { taskRow, scopeWcState } = require('../src/ext/taskRow');
+const { client, ICONS } = require('../src/ext/livePanel');
 const env = require('../src/core/env');
 
 const W = (p, s) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
@@ -67,6 +69,8 @@ async function main() {
       onDidSaveTextDocument: () => ({ dispose() {} }),
     },
     ConfigurationTarget: { Global: 1 },
+    ViewColumn: { Active: -1 },
+    Uri: { file: (p) => ({ fsPath: p }) },
     StatusBarAlignment: { Left: 1 },
     QuickPickItemKind: { Separator: -1 },
     window: {
@@ -76,14 +80,23 @@ async function main() {
       createStatusBarItem: () => { const b = { shown: false, text: '', show() { this.shown = true; }, hide() { this.shown = false; }, dispose() {} }; bars.push(b); return b; },
       onDidChangeWindowState: (l) => { focusListeners.push(l); return { dispose() {} }; },
       showQuickPick: async () => undefined,
+      createWebviewPanel: (type, title) => {
+        const p = {
+          type, title, visible: true, posted: [], shown: 1, webview: { html: '', postMessage(m) { p.posted.push(m); return Promise.resolve(true); }, onDidReceiveMessage: () => ({ dispose() {} }) },
+          reveal() { p.shown++; }, onDidDispose: () => ({ dispose() {} }), onDidChangeViewState: () => ({ dispose() {} }),
+        };
+        panels.push(p);
+        return p;
+      },
     },
-    commands: { registerCommand: (id, fn) => { commands.set(id, fn); return { dispose() {} }; }, executeCommand: async () => {} },
+    commands: { registerCommand: (id, fn) => { commands.set(id, fn); return { dispose() {} }; }, executeCommand: async (id, ...a) => { ran.push([id, ...a]); } },
   };
+  const panels = [];
+  const ran = [];
   const subs = [];
-  const legacy = [];
   const ui = createLiveUi({
     vscode, service: s, live: createLive(s), refreshAll: () => {}, log: () => {}, output: { appendLine() {}, show() {} },
-    withCancel: (_t, fn) => fn({}), unlessStale: (q, gone) => Promise.resolve(q).then((a) => (a && !gone(a) ? a : undefined)), applyLegacy: async (x) => { legacy.push(x.id); },
+    withCancel: (_t, fn) => fn({}), unlessStale: (q, gone) => Promise.resolve(q).then((a) => (a && !gone(a) ? a : undefined)), openTaskFile: async (id, rel) => { ran.push(['diff', id, rel]); return true; },
   });
 
   const T1 = await s.createTask(scope.id, { title: 'one' });
@@ -104,76 +117,121 @@ async function main() {
   assert(/\.live$/.test(row.contextValue), row.contextValue); // no 로컬에 반영 button on its row (package.json menus)
   ok('worktree edits of two tasks reach the working copy through the watcher; tree row and status bar say so');
 
-  // 2) T2 changes T1's file: kept out, told once, 전환 switches
-  W(tw(T2, 'A.cs'), 'A two\r\n');
-  const note = await until('collision notice', () => asked.find((a) => /같은 파일을 변경해 로컬에 반영하지 않았습니다/.test(a.message)));
-  assert(note.message.startsWith(`#${T2.no}: #${T1.no} 작업과`), note.message);
-  assert.deepStrictEqual(note.buttons, ['전환', '리뷰 열기']);
-  assert.strictEqual(R(f('A.cs')), 'A one\r\n');
-  assert.strictEqual(R(f('B.cs')), 'B.cs base\r\n', 'T2 went out whole');
-  const row2 = taskRow(s, s.resolveScope(scope.id), s.resolveTask(T2.id).task, s.listTasks({ scope: scope.id }), scopeWcState(s, scope.id));
-  assert(row2.description.includes(`충돌: #${T1.no}`), row2.description);
-  assert(!/\.live/.test(row2.contextValue), row2.contextValue); // kept out: 로컬에 반영 stays, it is the switch
-  note.answer('전환');
-  const done = await until('switched', () => asked.find((a) => a.message === `#${T2.no} 로컬에 반영했습니다. #${T1.no} 작업은 같은 파일을 변경해 뺐습니다.`));
-  assert.deepStrictEqual(done.buttons, ['빌드']);
-  assert.strictEqual(R(f('A.cs')), 'A two\r\n');
-  assert.strictEqual(R(f('B.cs')), 'B two\r\n');
-  ok('a collision is told with 전환, and 전환 puts the task in and the other out');
-
-  // 3) 로컬에 반영 of the live task: says so; of the task kept out: switches back
-  asked.length = 0;
-  const p = ui.applyFirst(s.resolveTask(T2.id).task);
-  const info = await until('already live', () => asked.find((a) => /로컬에 반영돼 있습니다/.test(a.message)));
-  info.answer(undefined);
-  assert.strictEqual(await p, true);
-  assert.strictEqual(await ui.applyFirst(s.resolveTask(T1.id).task), true);
-  assert.strictEqual(R(f('A.cs')), 'A one\r\n');
-  assert.strictEqual(R(f('B.cs')), 'B.cs base\r\n');
-  ok('로컬에 반영 of a task kept out switches to it');
-
-  // 3b) the user reverts the live file in the working copy (TortoiseSVN) and comes back to the window: the row offers
-  //     로컬에 반영 again, and it puts the file again instead of saying it is there
+  // 2) T2 changes T1's file too: that file waits, the rest of T2 stays in; told once
   const rowOf = (T) => taskRow(s, s.resolveScope(scope.id), s.resolveTask(T.id).task, s.listTasks({ scope: scope.id }), scopeWcState(s, scope.id));
-  assert(/\.live$/.test(rowOf(T1).contextValue), rowOf(T1).contextValue);
-  await ui.takeBack(s.resolveTask(T2.id).task); // else T2, kept out by T1, would come in with its A.cs
+  W(tw(T2, 'A.cs'), 'A two\r\n');
+  const note = await until('collision notice', () => asked.find((x) => /겹치는 파일 1개는 반영하지 않았습니다/.test(x.message)));
+  assert.strictEqual(note.message, `#${T2.no}: #${T1.no} 작업과 겹치는 파일 1개는 반영하지 않았습니다 (A.cs).`);
+  assert.deepStrictEqual(note.buttons, [`#${T2.no} 파일로 반영`, '로컬 반영 보기']);
+  assert.strictEqual(R(f('A.cs')), 'A one\r\n');
+  assert.strictEqual(R(f('B.cs')), 'B two\r\n', 'the rest of T2 stays on the working copy');
+  assert(rowOf(T2).description.includes('일부 반영 1/2'), rowOf(T2).description);
+  assert(/\.live$/.test(rowOf(T2).contextValue), rowOf(T2).contextValue);
+  ui.tick();
+  assert(/\$\(warning\) 1$/.test(bar.text) && bar.command === 'svnwt.liveBoard', bar.text);
+  ok('a file two tasks change waits for the user, told once; the rest of the task is in, row and status bar say so');
+
+  // 3) the 로컬 반영 screen: who has which file; a click on the waiting cell moves that file alone
+  note.answer('로컬 반영 보기');
+  const panel = await until('the screen opens', () => panels[0]);
+  const board = ui._board;
+  const shown = () => panel.posted[panel.posted.length - 1].data;
+  const fileOf = (rel) => shown().boards[0].files.find((x) => x.rel === rel);
+  await board._message({ type: 'ready' });
+  assert.strictEqual(shown().focus, T2.id);
+  assert.deepStrictEqual([fileOf('Web/A.cs').cells, fileOf('Web/A.cs').contested, fileOf('Web/B.cs').cells], [{ [T1.id]: 'in', [T2.id]: 'wait' }, true, { [T2.id]: 'in' }]);
+  assert.deepStrictEqual(shown().boards[0].tasks.map((x) => [x.no, x.state, x.in, x.total]), [[T1.no, 'live', 1, 1], [T2.no, 'part', 1, 2]]);
+  await board._message({ type: 'pick', task: T2.id, rel: 'Web/A.cs' });
+  assert.strictEqual(R(f('A.cs')), 'A two\r\n');
+  assert.deepStrictEqual(fileOf('Web/A.cs').cells, { [T1.id]: 'wait', [T2.id]: 'in' });
+  assert.strictEqual(shown().note.text, `A.cs: #${T2.no} 작업으로 반영했습니다.`);
+  assert(rowOf(T1).description.includes('반영 대기') && /\.liveoff$/.test(rowOf(T1).contextValue), JSON.stringify(rowOf(T1)));
+  await board._message({ type: 'win', task: T1.id });
+  assert.strictEqual(R(f('A.cs')), 'A one\r\n');
+  await board._message({ type: 'openDiff', task: T1.id, rel: 'Web/A.cs' });
+  assert.deepStrictEqual(ran[ran.length - 1], ['diff', T1.id, 'Web/A.cs']);
+  // the page itself: drawn from what was sent, with a stand-in for the DOM
+  {
+    const root = { innerHTML: '', addEventListener() {} };
+    const listeners = [];
+    const g = global;
+    const keep = [g.acquireVsCodeApi, g.document, g.window, g.setInterval];
+    g.acquireVsCodeApi = () => ({ postMessage() {} });
+    g.document = { getElementById: () => root, body: { classList: { add() {}, remove() {}, contains: () => false } } };
+    g.window = { addEventListener: (_n, l) => listeners.push(l) };
+    g.setInterval = () => 0;
+    try {
+      client(ICONS);
+      listeners[0]({ data: { type: 'data', data: JSON.parse(JSON.stringify(shown())) } });
+    } finally { [g.acquireVsCodeApi, g.document, g.window, g.setInterval] = keep; }
+    const html = root.innerHTML;
+    for (const x of [`#${T1.no} one`, `#${T2.no} two`, '일부 반영 1/2', '반영됨 1', 'data-act="pick"', 'data-act="solo"', 'data-act="win"', 'class="contested"', '충돌 파일', '자동 반영 끄기']) assert(html.includes(x), `${x}\n${html}`);
+    assert.strictEqual((html.match(/data-act="pick"/g) || []).length, 1);
+  }
+  ok('the screen shows who has which file; picking a task for a file moves that file alone, either way');
+
+  // 3a) one task alone, and every task again (the choice for A.cs is still T1)
+  await board._message({ type: 'solo', task: T2.id });
+  assert.deepStrictEqual([R(f('A.cs')), R(f('B.cs'))], ['A two\r\n', 'B two\r\n']);
+  assert.deepStrictEqual([shown().boards[0].solo, shown().boards[0].tasks.map((x) => x.state)], [T2.id, ['out', 'live']]);
+  assert(rowOf(T1).description.includes('로컬에서 뺌') && /\.liveoff$/.test(rowOf(T1).contextValue), JSON.stringify(rowOf(T1)));
+  ui.tick();
+  assert(bar.text.startsWith('$(target)'), bar.text);
+  await board._message({ type: 'soloOff', scope: scope.id });
+  assert.deepStrictEqual([R(f('A.cs')), R(f('B.cs'))], ['A one\r\n', 'B two\r\n']);
+  ok('one task alone on the working copy, then every task again as it was');
+
+  // 3b) 로컬에 반영 (command palette, a chat command) while 자동 반영 is on: the screen, nothing changes by itself
+  asked.length = 0;
+  assert.strictEqual(await ui.applyFirst(s.resolveTask(T2.id).task), true);
+  assert.deepStrictEqual([asked.length, panel.shown, shown().focus, R(f('A.cs'))], [0, 2, T2.id, 'A one\r\n']);
+  // the user reverts the live file in the working copy (TortoiseSVN) and comes back to the window: seen, not put again
+  await board._message({ type: 'takeBack', task: T2.id }); // else T2, which waits for A.cs, would come in with it
+  assert.strictEqual(R(f('B.cs')), 'B.cs base\r\n');
   svn('revert', f('A.cs'));
   for (const l of focusListeners) l({ focused: true });
-  await until('the revert is seen', () => !/\.live/.test(rowOf(T1).contextValue));
-  assert(!/로컬 반영됨/.test(rowOf(T1).description), rowOf(T1).description);
+  await until('the revert is seen', () => /\.liveoff$/.test(rowOf(T1).contextValue));
+  assert(rowOf(T1).description.includes('로컬에서 뺌'), rowOf(T1).description);
   assert.strictEqual(R(f('A.cs')), 'A.cs base\r\n', 'not put again without being asked');
-  asked.length = 0;
+  // 로컬에 반영 of it: put again
   assert.strictEqual(await ui.applyFirst(s.resolveTask(T1.id).task), true);
   assert.strictEqual(R(f('A.cs')), 'A one\r\n');
-  assert(asked.some((a) => a.message === `#${T1.no} 로컬에 반영했습니다.`) && !asked.some((a) => /반영돼 있습니다/.test(a.message)), JSON.stringify(asked.map((a) => a.message)));
-  // reverted, and 로컬에 반영 run before any sync saw it (command palette, an agent): the same
+  // reverted, and 로컬에 반영 run before any sync saw it: the same
   svn('revert', f('A.cs'));
-  asked.length = 0;
   assert.strictEqual(await ui.applyFirst(s.resolveTask(T1.id).task), true);
   assert.strictEqual(R(f('A.cs')), 'A one\r\n');
-  assert(!asked.some((a) => /반영돼 있습니다/.test(a.message)), JSON.stringify(asked.map((a) => a.message)));
   assert(/\.live$/.test(rowOf(T1).contextValue), rowOf(T1).contextValue);
-  // reverted once more, the window keeps its focus (svn revert from a terminal): seen by the next check
+  // reverted once more, the window keeps its focus (svn revert from a terminal): seen by the next check; 다시 반영 on the screen
   svn('revert', f('A.cs'));
-  await until('the second revert is seen', () => !/\.live/.test(rowOf(T1).contextValue));
-  assert.strictEqual(await ui.applyFirst(s.resolveTask(T1.id).task), true);
+  await until('the second revert is seen', () => /\.liveoff$/.test(rowOf(T1).contextValue));
+  await board._message({ type: 'putBack', task: T1.id });
   assert.strictEqual(R(f('A.cs')), 'A one\r\n');
-  ok('a live file reverted in the working copy: 로컬에 반영 is offered again and puts it back');
+  ok('로컬에 반영 opens the screen; a file reverted in the working copy is not put again until asked');
 
-  // 4) the user's own local change in the way: 로컬에 반영 goes to the flow that sets local changes aside
+  // 4) the user's own local change in the way: the file stays the user's until picked on the screen; the user's version is kept
+  await board._message({ type: 'putBack', task: T2.id });
   W(f('C.cs'), 'C mine\r\n');
   W(tw(T2, 'C.cs'), 'C two\r\n');
-  await sleep(2000);
-  assert.strictEqual(await ui.applyFirst(s.resolveTask(T2.id).task), true);
-  assert.deepStrictEqual(legacy, [T2.id]);
+  const note2 = await until('local collision notice', () => asked.find((x) => /로컬 변경과 겹치는 파일 1개/.test(x.message)));
+  assert.deepStrictEqual(note2.buttons, ['로컬 반영 보기']);
   assert.strictEqual(R(f('C.cs')), 'C mine\r\n');
-  ok('a task in the way of a local change goes to the 로컬 반영 that sets local changes aside');
+  await board._message({ type: 'ready' });
+  assert.deepStrictEqual([fileOf('Web/C.cs').cells, fileOf('Web/C.cs').local], [{ [T2.id]: 'wait' }, 'in']);
+  await board._message({ type: 'pick', task: T2.id, rel: 'Web/C.cs' });
+  assert.strictEqual(R(f('C.cs')), 'C two\r\n');
+  assert.deepStrictEqual([fileOf('Web/C.cs').local, shown().note.text], ['saved', `C.cs: #${T2.no} 작업으로 반영했습니다. 내 변경은 보관본에 있습니다.`]);
+  await board._message({ type: 'pickLocal', scope: scope.id, rel: 'Web/C.cs' });
+  assert.strictEqual(R(f('C.cs')), 'C mine\r\n');
+  assert.strictEqual(shown().note.text, 'C.cs: 내 변경으로 되돌렸습니다.');
+  ok('a file the user changed locally stays the user\'s; picked for a task and back on the screen');
 
   // 5) turned off: every task out, the local change stays
   await vscode.workspace.getConfiguration().update('localApply.live', false);
   await until('cleared', () => R(f('A.cs')) === 'A.cs base\r\n');
   assert.strictEqual(R(f('C.cs')), 'C mine\r\n');
   assert.strictEqual(await ui.applyFirst(s.resolveTask(T1.id).task), false, 'off: the old 로컬 반영');
+  await board._message({ type: 'ready' });
+  assert.strictEqual(shown().enabled, false);
   ok('turning it off takes every task out');
 
   for (const x of subs) x.dispose();

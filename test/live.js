@@ -1,8 +1,8 @@
 'use strict';
 require('./hide-windows');
 /**
- * 자동 반영 (src/core/live.js): worktree changes go onto the SVN working copy for every task at once; a task that
- * collides with another live task (or a local change) stays out until the user switches to it.
+ * 자동 반영 (src/core/live.js): worktree changes go onto the SVN working copy for every task at once; a file another
+ * task has there (or the user changed locally) waits, the rest of the task goes in, and the user picks who has it.
  *   set ELECTRON_RUN_AS_NODE=1 & "<Code.exe>" test\live.js
  */
 const fs = require('fs');
@@ -43,7 +43,7 @@ async function main() {
   svn('checkout', 'file:///' + repo.replace(/\\/g, '/'), wc);
   const web = path.join(wc, 'trunk', 'Web');
   const f = (rel) => path.join(web, rel);
-  for (const x of ['A.cs', 'B.cs', 'C.cs', 'D.cs']) W(f(x), `${x} base\r\n`);
+  for (const x of ['A.cs', 'B.cs', 'C.cs', 'D.cs', 'E.cs']) W(f(x), `${x} base\r\n`);
   svn('add', path.join(wc, 'trunk'));
   svn('commit', '-m', 'init', wc);
   svn('update', wc);
@@ -62,20 +62,29 @@ async function main() {
   fs.unlinkSync(tw(T2, 'C.cs'));
   const T3 = await s.createTask(scope.id, { title: 'three' });
   W(tw(T3, 'A.cs'), 'A three\r\n');
+  W(tw(T3, 'E.cs'), 'E three\r\n');
   await s.commitTask(T3.id, 'three');
 
-  // 1) every task goes in; the one that collides stays out and is told once
+  // 1) every task goes in; of the one that collides only the contested file waits, and that is told once
   let r = await live.sync(scope.id);
-  assert.deepStrictEqual(r.live.map((x) => x.no).sort(), [T1.no, T2.no], JSON.stringify(r));
-  assert.deepStrictEqual(r.out.map((x) => [x.no, x.with, x.files]), [[T3.no, [T1.id], ['Web/A.cs']]]);
-  assert.strictEqual(r.notify.length, 1);
+  assert.deepStrictEqual(r.live.map((x) => [x.no, x.files, x.wait]), [[T1.no, 2, 0], [T2.no, 2, 0], [T3.no, 1, 1]], JSON.stringify(r));
+  assert.deepStrictEqual(r.out, []);
+  assert.deepStrictEqual(live.taskState(T3.id).waiting, { 'Web/A.cs': T1.id });
+  assert.deepStrictEqual(r.notify.map((x) => [x.no, x.with.map((w) => w.no), x.files]), [[T3.no, [T1.no], ['Web/A.cs']]]);
+  assert.strictEqual(R(f('E.cs')), 'E three\r\n', 'the rest of the colliding task is in');
   assert.strictEqual(R(f('A.cs')), 'A one\r\n');
   assert.strictEqual(R(f('Sub/New1.cs')), 'new one\r\n');
   assert.strictEqual(R(f('B.cs')), 'B two\r\n');
   assert(!fs.existsSync(f('C.cs')));
-  assert.deepStrictEqual(st(), ['A Sub', 'A Sub/New1.cs', 'D C.cs', 'M A.cs', 'M B.cs']);
+  assert.deepStrictEqual(st(), ['A Sub', 'A Sub/New1.cs', 'D C.cs', 'M A.cs', 'M B.cs', 'M E.cs']);
   assert.deepStrictEqual((await s.scopeChanges(scope.id)).changes, [], 'not offered as left-over local changes');
-  ok('tasks that do not collide are all on the working copy, uncommitted edits too');
+  {
+    const b = live.board(scope.id);
+    const a = b.files.find((x) => x.rel === 'Web/A.cs');
+    assert.deepStrictEqual([a.owner, a.cells, a.contested], [T1.id, { [T1.id]: 'in', [T3.id]: 'wait' }, true], JSON.stringify(a));
+    assert.deepStrictEqual(b.tasks.map((x) => [x.no, x.state, x.in, x.total]), [[T1.no, 'live', 2, 2], [T2.no, 'live', 2, 2], [T3.no, 'part', 1, 2]]);
+  }
+  ok('every task is on the working copy, uncommitted edits too; a contested file stays with the task that had it first');
 
   r = await live.sync(scope.id);
   assert.strictEqual(r.notify.length, 0, 'told once');
@@ -96,21 +105,28 @@ async function main() {
   fs.unlinkSync(tw(T1, 'Sub/Deep/New2.cs'));
   r = await live.sync(scope.id, { tasks: [T1.id] });
   assert(!fs.existsSync(f('Sub/Deep')), 'the folder it made goes with its last file');
-  assert.deepStrictEqual(st(), ['A Sub', 'A Sub/New1.cs', 'D C.cs', 'M A.cs', 'M B.cs']);
+  assert.deepStrictEqual(st(), ['A Sub', 'A Sub/New1.cs', 'D C.cs', 'M A.cs', 'M B.cs', 'M E.cs']);
   ok('edits, new and removed files follow at once');
 
-  // 3) switch to the colliding task: the one in the way goes out
-  r = await live.switchTo(T3.id);
-  assert(r.ok, JSON.stringify(r));
+  // 3) the user picks the other task for the contested file: only that file changes hands
+  r = await live.pick(T3.id, 'Web/A.cs');
   assert.strictEqual(R(f('A.cs')), 'A three\r\n');
-  assert(!fs.existsSync(f('Sub')), 'T1 out: its new folder is gone');
-  assert.deepStrictEqual(r.out.map((x) => [x.no, x.by]), [[T1.no, 'switched']]);
-  assert.deepStrictEqual(st(), ['D C.cs', 'M A.cs', 'M B.cs']);
+  assert.strictEqual(R(f('Sub/New1.cs')), 'new one\r\n', 'the rest of T1 stays');
+  assert.deepStrictEqual(r.took.map((x) => [x.no, x.files]), [[T1.no, ['Web/A.cs']]]);
+  assert.deepStrictEqual(r.live.map((x) => [x.no, x.files, x.wait]), [[T1.no, 1, 1], [T2.no, 2, 0], [T3.no, 2, 0]], JSON.stringify(r.live));
+  assert.deepStrictEqual(st(), ['A Sub', 'A Sub/New1.cs', 'D C.cs', 'M A.cs', 'M B.cs', 'M E.cs']);
   W(tw(T1, 'A.cs'), 'A one v3\r\n');
   r = await live.sync(scope.id);
-  assert.strictEqual(R(f('A.cs')), 'A three\r\n', 'T1 stays out while T3 is in');
-  assert.strictEqual(r.notify.length, 0, 'switched out: no notice');
-  ok('switching takes out only the task in the way');
+  assert.strictEqual(R(f('A.cs')), 'A three\r\n', 'the file stays with the picked task while T1 goes on');
+  assert.strictEqual(r.notify.length, 0, 'the user chose it: no notice');
+  r = await live.win(T1.id); // every file T1 waits for
+  assert.strictEqual(R(f('A.cs')), 'A one v3\r\n');
+  assert.deepStrictEqual(live.taskState(T3.id).waiting, { 'Web/A.cs': T1.id });
+  r = await live.switchTo(T3.id); // the task whole (what an agent asks for): the same for every file it waits for
+  assert(r.ok, JSON.stringify(r));
+  assert.strictEqual(R(f('A.cs')), 'A three\r\n');
+  assert.deepStrictEqual(r.took.map((x) => [x.no, x.files]), [[T1.no, ['Web/A.cs']]]);
+  ok('picking a task for a contested file moves that file alone, either way');
 
   // 4) a live file the user edits in the working copy is theirs: not overwritten, saved when taken out
   W(f('B.cs'), 'B by hand\r\n');
@@ -137,8 +153,7 @@ async function main() {
   const T4 = await s.createTask(scope.id, { title: 'four' });
   W(tw(T4, 'D.cs'), 'D four\r\n');
   r = await live.sync(scope.id);
-  const o4 = r.out.find((x) => x.id === T4.id);
-  assert.deepStrictEqual(o4.with, ['local']);
+  assert.deepStrictEqual(live.taskState(T4.id).waiting, { 'Web/D.cs': 'local' });
   assert.strictEqual(R(f('D.cs')), 'D mine\r\n');
   assert(r.notify.some((x) => x.task === T4.id && x.with[0].local));
   c = await countSvn(() => live.sync(scope.id));
@@ -146,13 +161,31 @@ async function main() {
   W(f('D.cs'), 'D mine v2\r\n');
   c = await countSvn(() => live.sync(scope.id));
   assert.deepStrictEqual(c.svn, ['status'], 'the local change changed: asked once');
-  assert.deepStrictEqual(c.r.out.find((x) => x.id === T4.id).with, ['local']);
+  assert.deepStrictEqual(live.taskState(T4.id).waiting, { 'Web/D.cs': 'local' });
   W(f('D.cs'), 'D mine\r\n');
   r = await live.sync(scope.id);
   r = await live.switchTo(T4.id);
   assert(!r.ok && r.blockedBy.with[0] === 'local');
   assert.strictEqual(R(f('A.cs')), 'A three\r\n', 'nothing taken out for a switch that cannot happen');
-  ok('a task that collides with a local change stays out, also on a switch');
+  // picked for the file: the user's version goes to the 보관본 list, and comes back when asked or when the task leaves
+  r = await live.pick(T4.id, 'Web/D.cs');
+  assert.strictEqual(R(f('D.cs')), 'D four\r\n');
+  assert.strictEqual(live.board(scope.id).files.find((x) => x.rel === 'Web/D.cs').local, 'saved');
+  assert(s.listSaved(scope.id).some((x) => x.kind === 'live' && x.files.some((y) => y.path === 'Web/D.cs' && R(y.copy) === 'D mine\r\n')), JSON.stringify(s.listSaved(scope.id)));
+  assert((await live.pickLocal(scope.id, 'Web/D.cs')).restored);
+  assert.strictEqual(R(f('D.cs')), 'D mine\r\n');
+  assert(!s.listSaved(scope.id).some((x) => x.files.some((y) => y.path === 'Web/D.cs')), 'back on the working copy: the copy leaves the 보관본 list');
+  assert.deepStrictEqual(live.taskState(T4.id).waiting, { 'Web/D.cs': 'local' });
+  r = await live.sync(scope.id);
+  assert.strictEqual(R(f('D.cs')), 'D mine\r\n', 'stays the user\'s');
+  r = await live.pick(T4.id, 'Web/D.cs');
+  assert.strictEqual(R(f('D.cs')), 'D four\r\n');
+  await live.takeBack(T4.id);
+  assert.strictEqual(R(f('D.cs')), 'D mine\r\n', 'the task left the file: the user\'s change is back');
+  r = await live.putBack(T4.id);
+  assert.deepStrictEqual(live.taskState(T4.id).waiting, { 'Web/D.cs': 'local' });
+  assert.deepStrictEqual(live.board(scope.id).files.find((x) => x.rel === 'Web/D.cs').local, 'in');
+  ok('a file the user changed locally stays the user\'s; picked for a task, the user\'s version is kept and comes back');
 
   // 6) 로컬 반영 (set aside, apply a commit, put back) pauses it and leaves it as it was
   r = await s.localApply(T3.id, { build: false, keep: ['Web/D.cs'] });
@@ -249,7 +282,38 @@ async function main() {
   assert(r.ok && !live.taskState(T1.id).held);
   ok('some files reverted by hand: held until 로컬에 반영, a hand edit stays the user\'s');
 
-  // 10) clear: only the user's change is left
+  // 10) one task alone: the others are out while it lasts
+  r = await live.setSolo(T2.id);
+  assert.deepStrictEqual([r.solo, r.live.map((x) => x.no), r.out.map((x) => [x.no, x.by])], [T2.id, [T2.no], [[T1.no, 'solo'], [T4.no, 'solo']]], JSON.stringify(r));
+  assert.deepStrictEqual(st(), ['D C.cs', 'M B.cs', 'M D.cs']);
+  W(tw(T1, 'A.cs'), 'A one v6\r\n');
+  r = await live.sync(scope.id);
+  assert.strictEqual(R(f('A.cs')), 'A.cs base\r\n', 'the other tasks stay out');
+  r = await live.setSolo(null, scope.id);
+  assert.deepStrictEqual([r.solo, r.live.map((x) => x.no), r.out], [null, [T1.no, T2.no, T4.no], []], JSON.stringify(r));
+  assert.strictEqual(R(f('A.cs')), 'A one v6\r\n');
+  ok('one task alone on the working copy, and every task again');
+
+  // 11) records of 0.5.27 and before (a colliding task out whole): the task waits for the file, the rest goes in
+  {
+    const T5 = await s.createTask(scope.id, { title: 'five' });
+    W(tw(T5, 'A.cs'), 'A five\r\n');
+    W(tw(T5, 'E.cs'), 'E five\r\n');
+    const file = path.join(s.resolveScope(scope.id).home, 'live.json');
+    const old = JSON.parse(R(file));
+    old.out[T5.id] = { no: T5.no, with: [T1.id], files: ['Web/A.cs'], by: 'conflict', at: new Date().toISOString() };
+    fs.writeFileSync(file, JSON.stringify(old));
+    r = await live.sync(scope.id, { tasks: [T1.id] });
+    assert.deepStrictEqual(r.live.find((x) => x.id === T5.id).wait, 1, JSON.stringify(r));
+    assert.strictEqual(R(f('E.cs')), 'E five\r\n');
+    assert.strictEqual(R(f('A.cs')), 'A one v6\r\n');
+    assert.strictEqual(r.notify.length, 0, 'told before the upgrade');
+    await s.removeTask(T5.id, { force: true });
+    await live.sync(scope.id);
+  }
+  ok('an older record with a task kept out whole: the task goes in but for the contested file');
+
+  // 12) clear: only the user's change is left
   await live.clear(scope.id);
   assert.deepStrictEqual(st(), ['M D.cs']);
   ok('clear takes every task out');

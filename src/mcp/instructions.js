@@ -45,9 +45,10 @@ the same way an agent works on a git branch/worktree and opens a pull request.
    - \`live\`: 자동 반영 has the task on the working copy as its worktree is now (edits follow in about a second,
      uncommitted ones too). Nothing to request or release: build the working copy when the site needs a build
      (\`svnwt_local_build_run\`), then test against the local site and attach screenshots.
-   - \`out\` because other tasks change the same files: \`svnwt_live_apply\` (the user is asked in VS Code unless they
-     told you to switch; they may refuse), then as for \`live\`.
-   - \`off\`, or \`out\` because of the user's own local changes: only one task can be there at a time. Commit, then
+   - \`partial\`: some of its files are not there, because another task has them (a file belongs to one task at a
+     time) or the user reverted them. When what you check depends on those files: \`svnwt_live_apply\` (the user is
+     asked in VS Code unless they told you to; they may refuse), then as for \`live\`. \`out\`: the same call.
+   - \`off\`, or \`partial\` with files held by \`local\` (the user's own local changes): only one task can be there at a time. Commit, then
      call \`svnwt_test_request\` (say what you will test in \`note\`, \`writes=true\` if the test changes DB data) and
      \`svnwt_test_wait\` until the status is \`applied\`. The user may refuse. Test, attach screenshots, then ALWAYS
      call \`svnwt_test_release\` so the user's own changes come back.

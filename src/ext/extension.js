@@ -1558,7 +1558,8 @@ function registerCommands(ctx) {
   reg('svnwt.rebuildLocal', async (arg) => localApply.rebuild(arg ? await pickTask(arg) : null));
   reg('svnwt.setLocalBuild', async (arg) => localApply.setBuild(arg && arg.scope ? arg.scope.id : (arg && arg.kind === 'scope' ? arg.scope.id : undefined)));
   reg('svnwt.localApplyMenu', async () => localApply.menu());
-  // a task 자동 반영 has on the working copy (its row and review show these in place of 로컬에 반영)
+  // a task 자동 반영 has on the working copy (its row and review show these and 로컬 반영 보기 in place of 로컬에 반영;
+  // svnwt.liveBoard itself is registered in src/ext/live.js)
   reg('svnwt.liveBuild', async (arg) => { const t = await pickTask(arg, (x) => x.status === 'active'); return liveUi.build(t.scopeId); });
   reg('svnwt.liveTakeBack', async (arg) => liveUi.takeBack(await pickTask(arg, (x) => x.status === 'active')));
   reg('svnwt.commitSvn', async (arg) => {
@@ -2861,7 +2862,11 @@ async function activate(ctx) {
   if (!process.env.SVNWT_NO_SVN_WATCH) svnWatch.start(ctx);
   localApply = createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch: watchExternalCommit, explainBlocked, attachToChat, saveUnsavedFor, unlessStale, taskState, liveFirst: (t) => (liveUi ? liveUi.applyFirst(t) : false) });
   localApply.start(ctx);
-  liveUi = createLiveUi({ vscode, service, live: createLive(service), refreshAll, log, output, withCancel, unlessStale, applyLegacy: (t) => localApply.applyLocal(t, { legacy: true }) });
+  liveUi = createLiveUi({
+    vscode, service, live: createLive(service), refreshAll, log, output, withCancel, unlessStale,
+    // a cell of the 로컬 반영 screen: the task's diff of that file (false: the task has not committed it yet)
+    openTaskFile: async (taskId, rel) => { const f = (await diffRange(taskId)).files.find((x) => x.path === rel); if (f) await openFileDiff(taskId, f); return !!f; },
+  });
   liveUi.start(ctx);
   saved = createSaved({ vscode, service, refreshAll, log, saveUnsavedFor });
   saved.start(ctx);
