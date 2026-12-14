@@ -138,6 +138,7 @@ async function pickScope(arg) {
 function refreshAll() {
   if (tree) tree.refresh();
   ReviewPanel.refreshAll();
+  viewedUi.follow();
   syncWelcome();
   syncSessionTask();
 }
@@ -708,8 +709,9 @@ async function moveDiffToNewWindow() {
 }
 
 /**
- * "모두 확인했습니다": Alt+↓ came around to the first file and every file of the task is 확인됨, or Alt+Shift+↓ found no
- * block left to look at.
+ * "모두 확인했습니다": the first Alt+↓ after the task's last file became 확인됨 in the diff (viewedUi.takeDone; a block
+ * confirmed by hand asks at once), Alt+↓ came around to the first file and every file of the task is 확인됨, or
+ * Alt+Shift+↓ found no block left to look at.
  * A list whose first row is 리뷰 닫기, so Enter closes the review at once. Alt+↓ / Alt+↑ go on in the diff
  * (their keys also fire while the list has the focus: stepChange / stepDiff take the list away first).
  */
@@ -779,7 +781,7 @@ async function stepDiff(delta, edge, quiet = false) {
   const done = around && await viewedUi.allViewed(task.id);
   if (!quiet && !done && n > 1 && (around || (delta < 0 && i === n - 1))) vscode.window.setStatusBarMessage(delta > 0 ? '첫 파일로 돌아왔습니다.' : '마지막 파일로 넘어갔습니다.', 3000);
   if (edge) await gotoChange(edge, hunks);
-  if (done) offerCloseReview(task.id);
+  if (done) { viewedUi.takeDone(task.id); offerCloseReview(task.id); }
 }
 
 /** The diff's text editor that has the focus (either side), once the diff opened. */
@@ -809,6 +811,8 @@ async function gotoChange(edge, pending) {
 async function stepChange(delta) {
   hideDoneAsk();
   if (!(await syncDiffNav())) return;
+  // everything was read in this diff a moment ago: ask before moving on, once
+  if (delta > 0 && viewedUi.takeDone(diffNav.taskId) && await viewedUi.allViewed(diffNav.taskId)) { offerCloseReview(diffNav.taskId); return; }
   const ed = await diffEditor();
   const hunks = await changesOf(diffNav);
   if (ed && hunks.length) {
@@ -832,6 +836,8 @@ async function stepChange(delta) {
  * 다음/이전 안 읽은 블록 (Alt+Shift+↓ / Alt+Shift+↑): the next block not read yet or held (src/core/viewed.js
  * openBlocks), after the cursor in this file, else in the next file that has one (files 확인됨 are passed over).
  * None left: "모두 확인했습니다" when every file is 확인됨, else a status message. An archived task has no marks: Alt+↓.
+ * A file not 확인됨 that has blocks but none left to read (its commit took a block away) is marked then (viewedUi.settle).
+ * In a file 확인됨 only the one in front is looked at (a block of the agent's not committed yet).
  */
 async function stepUnread(delta) {
   hideDoneAsk();
@@ -847,18 +853,21 @@ async function stepUnread(delta) {
   if (!n || here < 0) return;
   const data = viewedCore.read(service, nav.taskId);
   const sum = viewedCore.summary(files, data, { isLow: viewedUi.isLow() });
-  const openIn = async (f) => {
+  const read = []; // files not 확인됨 with blocks, none of them left to read
+  const openIn = async (f, front = false) => {
     const s = sum.by[f.path];
-    if (!s || s.state === 'ok') return [];
+    if (!s || (s.state === 'ok' && !front)) return [];
     const hunks = await service.changeLines(nav.taskId, f.path, f.from).catch(() => []);
-    return viewedCore.openBlocks(data, f, hunks, s.state);
+    const open = viewedCore.openBlocks(data, f, hunks, s.state);
+    if (!open.length && hunks.length && (s.state === 'todo' || s.state === 'changed') && !read.includes(f)) read.push(f);
+    return open;
   };
   const ed = await diffEditor();
   if (ed) {
     const right = ed.document.uri.toString() === nav.right;
     const at = (h) => Math.min(ed.document.lineCount, right ? h.new : h.old);
     const cur = ed.selection.active.line + 1;
-    const open = await openIn(files[here]);
+    const open = await openIn(files[here], true);
     const t = delta > 0
       ? (nav.fresh && open.length && at(open[0]) <= cur ? open[0] : open.find((h) => at(h) > cur))
       : open.slice().reverse().find((h) => at(h) < cur);
@@ -866,7 +875,7 @@ async function stepUnread(delta) {
   }
   for (let k = 1; k <= n; k++) {
     const j = (((here + delta * k) % n) + n) % n;
-    const open = await openIn(files[j]);
+    const open = await openIn(files[j], j === here);
     if (!open.length) continue;
     const h = delta > 0 ? open[0] : open[open.length - 1];
     if (j === here) { if (ed) revealChange(ed, h); } else {
@@ -878,7 +887,8 @@ async function stepUnread(delta) {
     if (delta > 0 ? j <= here : j >= here) vscode.window.setStatusBarMessage(delta > 0 ? '처음부터 다시 찾았습니다.' : '끝에서부터 다시 찾았습니다.', 3000);
     return;
   }
-  if (await viewedUi.allViewed(nav.taskId)) offerCloseReview(nav.taskId);
+  if (read.length) await viewedUi.settle(nav.taskId, read);
+  if (await viewedUi.allViewed(nav.taskId)) { viewedUi.takeDone(nav.taskId); offerCloseReview(nav.taskId); }
   else vscode.window.setStatusBarMessage('안 읽은 블록이 없습니다.', 3000);
 }
 
@@ -1386,7 +1396,7 @@ function registerCommands(ctx) {
     await openFileDiff(taskId, files[index]);
   });
   viewedUi.register(ctx, reg, { get service() { return service; }, nav: () => diffNav, syncNav: syncDiffNav, step: stepDiff, openDiff: openFileDiff, isTaskDiff: () => !!taskDiffOf(activeTab()),
-    openChanges, askRequestText, sendTaskRequest, refreshTree: () => tree && tree.refresh() });
+    openChanges, askRequestText, sendTaskRequest, refreshTree: () => tree && tree.refresh(), offerDone: offerCloseReview });
 
   reg('svnwt.askCopilotReview', async (arg) => {
     const t = await pickTask(arg);

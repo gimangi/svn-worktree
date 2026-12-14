@@ -9,6 +9,8 @@
  *   scroll, minimap alike): a ✓ beside its first line and a green band beside its other lines (○ and amber while
  *   it is not, ‖ and purple while held), the same colours in the scroll bar. A file whose blocks are all read
  *   becomes 확인됨 by itself (not one with a held block). Review comments of the latest review show at their lines.
+ * - the end: when that was the task's last file the status bar says 모두 확인했습니다 and the next Alt+↓ asks
+ *   (extension.js offerCloseReview: 리뷰 닫기); a block confirmed by hand asks at once. Never by itself, while reading.
  * - a block by hand: 블록 확인 / 블록 보류 / 블록 확인 취소 for the block at the cursor (the blocks of the selection;
  *   else the one on screen nearest to the cursor): Space and Shift+Space (toggles), the title bar, the right-click
  *   menu. A click on a line number of a block (beside its ✓ / ○ or its band) is Space for that block. A block made
@@ -138,21 +140,78 @@ function noteVisible() {
   }
   // also with nothing new: the blocks left after a new commit may all have been read before
   if (!markRead() && fresh.length) refreshReview(blocks.taskId);
+  followTip();
 }
 
-/** Every block of the file in front is read: the file becomes 확인됨. Returns true when it was marked now. */
-function markRead() {
+/**
+ * A commit this window was not told of (git in a terminal) while its diff stays in front: the file's state is read
+ * again, so blocks read before the commit count for the file as it is now.
+ */
+async function followTip() {
+  const c = shown && shown.c;
+  if (!c) return;
+  try {
+    const r = await rangeOf(c.task.id);
+    if (shown && shown.c === c && r.tip !== c.tip) onDiff();
+  } catch (_) { /* task gone */ }
+}
+
+// The task whose last file became 확인됨 in the diff in front, not asked about yet: the next Alt+↓ / Alt+Shift+↓ asks
+// "모두 확인했습니다" (takeDone). Gone when a file is open again or another tab comes in front.
+let doneTask = null;
+let doneMsg = null; // its status bar message, taken away with it
+function dropDone() {
+  doneTask = null;
+  if (doneMsg) doneMsg.dispose();
+  doneMsg = null;
+}
+function takeDone(taskId) {
+  const was = doneTask === taskId;
+  if (was) dropDone();
+  return was;
+}
+
+/**
+ * Every block of the file in front is read: the file becomes 확인됨. Returns true when it was marked now.
+ * When that was the last file of the task: byHand (a block confirmed with a key or a click) asks at once, reading
+ * leaves it to the next Alt+↓ (a question that comes up while the last block is being read would be in the way).
+ */
+function markRead(byHand = false) {
   const b = blocks;
   const c = shown && shown.c;
   if (!b || !c || !b.hunks.length || b.held.size || b.hunks.some((h) => !b.seen.has(hunkKey(h)))) return false;
   if (c.task.id !== b.taskId || c.f.path !== b.f.path || c.nav.right !== b.right || c.task.status === 'archived') return false;
+  let all = false;
   try {
     if (!viewed.autoMark(viewed.read(api.service, c.task.id), c.f)) return false;
-    viewed.mark(api.service, c.task.id, [c.f], 'ok', c.tip);
+    viewed.mark(api.service, c.task.id, [c.f], 'ok', c.tip, null, { blocks: true });
+    const n = sumOf(c.task.id, c.files).n;
+    all = n.ok === n.total;
   } catch (_) { return false; /* read-only home */ }
-  vscode.window.setStatusBarMessage(`$(pass) ${path.posix.basename(c.f.path)} 확인됨`, 4000);
+  if (!all) vscode.window.setStatusBarMessage(`$(pass) ${path.posix.basename(c.f.path)} 확인됨`, 4000);
+  else if (byHand) api.offerDone(c.task.id);
+  else {
+    dropDone();
+    doneTask = c.task.id;
+    doneMsg = vscode.window.setStatusBarMessage(`$(pass-filled) #${c.task.no} 모두 확인했습니다 · Alt+↓ 리뷰 닫기`, 8000);
+  }
   changed(c.task.id);
   return true;
+}
+
+/**
+ * Files not 확인됨 that have no block left to read (Alt+Shift+↓ found them: a commit took a block away, or their
+ * blocks were read before the commit): marked, as opening their diff would. Not held ones, not ones unmarked by hand.
+ */
+async function settle(taskId, files) {
+  try {
+    const r = await rangeOf(taskId);
+    const data = viewed.read(api.service, taskId);
+    const list = r.files.filter((f) => files.some((x) => x.path === f.path) && viewed.autoMark(data, f));
+    if (!list.length || r.task.status === 'archived') return;
+    viewed.mark(api.service, taskId, list, 'ok', r.tip, null, { blocks: true });
+    changed(taskId);
+  } catch (_) { /* read-only home */ }
 }
 
 function onScroll(e) {
@@ -173,17 +232,19 @@ function onScroll(e) {
 async function trackBlocks(c, st) {
   const right = c.nav.right;
   let hunks = [];
-  try { hunks = c.f.binary ? [] : await api.service.changeLines(c.task.id, c.f.path, c.f.from); } catch (_) { /* none */ }
+  let known = true;
+  try { hunks = c.f.binary ? [] : await api.service.changeLines(c.task.id, c.f.path, c.f.from); } catch (_) { known = false; }
   const all = hunks.map(hunkKey);
   const same = blocks && blocks.right === right && blocks.taskId === c.task.id;
   const skip = same ? new Set([...blocks.skip].filter((k) => all.includes(k))) : new Set();
   const data = viewed.read(api.service, c.task.id);
   let seen = new Set(viewed.seenBlocks(data, c.f, all));
   const held = new Set(viewed.heldBlocks(data, c.f, all));
-  // a file marked 확인됨 (by hand, in the list): its blocks are read
-  if (st === 'ok' && seen.size < all.length) {
+  // a file marked 확인됨 by hand (in the list, Alt+Enter): its blocks are read. Written once for a mark: a block that
+  // comes later (the agent's edit, shown here before its commit) is not one the mark covers
+  if (st === 'ok' && known && !viewed.covered(data, c.f)) {
     seen = new Set(all);
-    try { viewed.seeBlocks(api.service, c.task.id, c.f, all, all); } catch (_) { /* read-only home */ }
+    try { viewed.seeBlocks(api.service, c.task.id, c.f, all, all, { cover: true }); } catch (_) { /* read-only home */ }
   }
   // a mark taken off by hand before 0.5.24 kept its blocks read: they are unread now, the ones on screen stay so
   if (viewed.unmarkedBefore(data, c.f)) {
@@ -248,10 +309,12 @@ async function onDiff() {
     vscode.commands.executeCommand('setContext', 'svnwt.diffMarks', false);
     if (bar) bar.hide();
     shown = null;
+    dropDone();
     return;
   }
   const sum = sumOf(c.task.id, c.files);
   const st = sum.by[c.f.path].state;
+  if (doneTask && (doneTask !== c.task.id || sum.n.ok !== sum.n.total)) dropDone();
   vscode.commands.executeCommand('setContext', 'svnwt.diffMarks', true);
   vscode.commands.executeCommand('setContext', 'svnwt.diffViewed', st === 'ok');
   vscode.commands.executeCommand('setContext', 'svnwt.diffHeld', st === 'hold');
@@ -275,6 +338,11 @@ function refreshReview(taskId) {
 function changed(taskId) {
   refreshReview(taskId);
   onDiff();
+}
+
+/** Something happened to the tasks (a commit of the agent …): the diff in front reads its file's state again. */
+function follow() {
+  if (shown) onDiff();
 }
 
 /** Why a file is held: asked when it is put on hold (Esc = not held). */
@@ -386,7 +454,7 @@ async function setBlocksInDiff(state, only) {
   blockContext();
   const at = ts.map((h) => { const [x, y] = hunkLines(h); return x === y ? `${x}` : `${x}-${y}`; }).join(', ');
   vscode.window.setStatusBarMessage(`${!next && was.every((x) => x === 'hold') ? '블록 보류 풀기' : BLOCK_DONE[next]} · ${at}줄`, 3000);
-  if (!markRead()) changed(b.taskId);
+  if (!markRead(next === 'ok')) changed(b.taskId);
 }
 
 // ------------------------------------------------------------------ a block by a click on its line number
@@ -554,7 +622,7 @@ async function allViewed(taskId) {
 
 /**
  * reg: extension.js's command registration. lend: { service, nav, syncNav, step, openDiff, isTaskDiff, openChanges,
- * askRequestText, sendTaskRequest, refreshTree }.
+ * askRequestText, sendTaskRequest, refreshTree, offerDone }.
  */
 function register(ctx, reg, lend) {
   api = lend;
@@ -613,4 +681,4 @@ function register(ctx, reg, lend) {
   onDiff();
 }
 
-module.exports = { register, onDiff, confirmLeft, allViewed, counts, isLow };
+module.exports = { register, onDiff, follow, takeDone, settle, confirmLeft, allViewed, counts, isLow };

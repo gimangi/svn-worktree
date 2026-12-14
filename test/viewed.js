@@ -255,6 +255,45 @@ async function main() {
   viewed.setBlocks(s, T.id, fm, all, null, all);
   ok('blocks by hand: 보류 makes the file 보류 and is not read by being on screen, 확인 lifts it, 확인 취소 takes the file 확인 off; old unmarked entries; openBlocks');
 
+  // ---------------------------------------------------------------- what a file's 확인 covers
+  // by hand: every block the file has, written by the diff once; a block that comes later is not covered
+  viewed.seeBlocks(s, T.id, fm, [b1], all);
+  viewed.mark(s, T.id, [fm], 'ok', info.tip);
+  data = viewed.read(s, T.id);
+  assert(!viewed.covered(data, fm), 'a mark by hand: its blocks are not written yet');
+  assert.deepStrictEqual(viewed.openBlocks(data, fm, hunks, 'ok'), [], 'so none of them is left to look at');
+  viewed.seeBlocks(s, T.id, fm, all, all, { cover: true });
+  data = viewed.read(s, T.id);
+  assert(viewed.covered(data, fm) && viewed.seenBlocks(data, fm, all).length === 3, 'the diff wrote them');
+  const later = hunks.concat([{ id: 'uncommitted', old: 9, new: 9, oldLen: 1, newLen: 1 }]);
+  assert.deepStrictEqual(viewed.openBlocks(data, fm, later, 'ok').map((h) => h.id), ['uncommitted'], 'a block that came after the mark is left to look at');
+  viewed.seeBlocks(s, T.id, fm, ['uncommitted'], later.map((h) => h.id));
+  data = viewed.read(s, T.id);
+  assert(viewed.covered(data, fm) && viewed.openBlocks(data, fm, later, 'ok').length === 0, 'read: none left, the mark still covers');
+  viewed.setBlocks(s, T.id, fm, [b1], 'ok', all);
+  assert(viewed.covered(viewed.read(s, T.id), fm), 'a block confirmed again keeps it');
+  viewed.mark(s, T.id, [fm], 'ok', info.tip);
+  assert(!viewed.covered(viewed.read(s, T.id), fm), 'a new mark by hand covers the file as it is then');
+  // a mark that follows from the blocks (all read in the diff) has nothing to cover
+  viewed.mark(s, T.id, [fm], null);
+  viewed.seeBlocks(s, T.id, fm, all, all);
+  viewed.mark(s, T.id, [fm], 'ok', info.tip, null, { blocks: true });
+  data = viewed.read(s, T.id);
+  assert(viewed.covered(data, fm) && viewed.openBlocks(data, fm, later, 'ok').length === 1);
+  viewed.setBlocks(s, T.id, fm, [b2], null, all);
+  data = viewed.read(s, T.id);
+  assert(!viewed.covered(data, fm) && viewed.summary(info.files, data).by['m.cs'].state === 'todo', '블록 확인 취소 takes the mark and what it covered');
+  // a mark from before this record (no entry.h.m): covered when the diff next shows the file, as before
+  viewed.mark(s, T.id, [fm], 'ok', info.tip);
+  const raw2 = JSON.parse(R(vf));
+  raw2.files['m.cs'].h = { k: fm.blobs, s: [b1], t: 3 };
+  W(vf, JSON.stringify(raw2));
+  data = viewed.read(s, T.id);
+  assert(!viewed.covered(data, fm) && viewed.openBlocks(data, fm, hunks, 'ok').length === 0);
+  viewed.mark(s, T.id, [fm], null);
+  viewed.setBlocks(s, T.id, fm, all, null, all);
+  ok('a 확인 by hand covers the blocks of that moment, a later block (the agent\'s edit before its commit) is unread; a mark that follows from the blocks; old marks');
+
   // ---------------------------------------------------------------- files rarely read
   W(path.join(T.workPath, 'Form1.Designer.cs'), 'partial class Form1 {}\r\n');
   W(path.join(T.workPath, 'other.js'), 'var x  =  2;\r\n'); // only spacing against the SVN base (var x = 2;)

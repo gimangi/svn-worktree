@@ -17,6 +17,10 @@
  * A hold stays until the user lifts it. (entry.x: a mark taken off by hand before 0.5.24, which kept the blocks read;
  * the diff turns it into unread blocks.)
  *
+ * A 확인 set by hand covers every block the file has: the diff writes them as read when it next shows the file, once
+ * (entry.h.m = the mark's time). A block that comes after that is not covered: the diff shows the worktree file, so
+ * an edit of the agent appears there before its commit, while the file still counts as 확인됨.
+ *
  * `sum` keeps the last counts for the task tree, which does not read the changed files.
  */
 const path = require('path');
@@ -111,8 +115,9 @@ function edit(service, ref, files, fn) {
  * Mark files (entries of taskInfo().files) ok / hold (note: why it was held), or drop their mark (state null).
  * 확인 by hand lifts the holds of its blocks. Dropping a 확인: its blocks are not read any more. Dropping a hold
  * (the file's or its blocks'): the blocks held are neither.
+ * opts.blocks: the mark follows from the blocks (all read in the diff), so there is nothing left for it to cover.
  */
-function mark(service, ref, files, state, tip, note = null) {
+function mark(service, ref, files, state, tip, note = null, { blocks = false } = {}) {
   const at = new Date().toISOString();
   edit(service, ref, files, (e, f) => {
     const was = e.s;
@@ -124,7 +129,14 @@ function mark(service, ref, files, state, tip, note = null) {
     if (!state) return;
     Object.assign(e, { s: state, k: f.blobs || null, tip: tip || null, at });
     if (state === 'hold' && note) e.n = String(note).slice(0, 500);
+    if (e.h) { if (state === 'ok' && blocks) e.h.m = at; else delete e.h.m; }
   });
+}
+
+/** Has the diff written the blocks a file's 확인 covers (or did the mark follow from them)? See the top of the file. */
+function covered(data, f) {
+  const e = data.files[f.path];
+  return !!(e && e.s === 'ok' && e.at && e.h && e.h.m === e.at);
 }
 
 /**
@@ -145,9 +157,9 @@ function setBlocks(service, ref, f, ids, state, all) {
       if (state === 'ok') s.add(k);
       else if (state === 'hold') p.add(k);
     }
-    e.h = { k: f.blobs || null, s: [...s], t: all.length };
+    e.h = Object.assign({ k: f.blobs || null, s: [...s], t: all.length }, h.m ? { m: h.m } : {});
     if (p.size) e.h.p = [...p];
-    if (state !== 'ok' && e.s === 'ok') { delete e.s; delete e.k; delete e.tip; delete e.at; }
+    if (state !== 'ok' && e.s === 'ok') { delete e.s; delete e.k; delete e.tip; delete e.at; delete e.h.m; }
     delete e.x;
     out = { seen: [...s], held: [...p] };
   });
@@ -157,8 +169,9 @@ function setBlocks(service, ref, f, ids, state, all) {
 /**
  * Blocks of a file read in the diff. `ids`: blocks read now, `all`: ids of every block the diff has now
  * (service.changeLines). Blocks read before stay while the diff still has them. Returns the read count.
+ * opts.cover: these are the blocks the file's 확인 covers (covered()).
  */
-function seeBlocks(service, ref, f, ids, all) {
+function seeBlocks(service, ref, f, ids, all, { cover = false } = {}) {
   let seen = 0;
   const now = new Set(all);
   edit(service, ref, [f], (e) => {
@@ -166,8 +179,10 @@ function seeBlocks(service, ref, f, ids, all) {
     const held = new Set(p);
     const s = new Set(((e.h && e.h.s) || []).filter((k) => now.has(k)));
     for (const k of ids) if (now.has(k) && !held.has(k)) s.add(k); // a held block is not read by being on screen
+    const m = cover ? e.at : e.h && e.h.m;
     e.h = { k: f.blobs || null, s: [...s], t: all.length };
     if (p.length) e.h.p = p;
+    if (m) e.h.m = m;
     seen = s.size;
   });
   return seen;
@@ -188,11 +203,11 @@ function heldBlocks(data, f, all) {
 }
 
 /**
- * Blocks of a file still to look at (Alt+Shift+↓ / Alt+Shift+↑): not read, or held. None in a file 확인됨, whose mark
- * covers them. `hunks`: service.changeLines, `state`: the file's summary state.
+ * Blocks of a file still to look at (Alt+Shift+↓ / Alt+Shift+↑): not read, or held. In a file 확인됨 only blocks that
+ * came after its mark (covered()). `hunks`: service.changeLines, `state`: the file's summary state.
  */
 function openBlocks(data, f, hunks, state) {
-  if (state === 'ok') return [];
+  if (state === 'ok' && !covered(data, f)) return [];
   const ids = hunks.map((h) => h.id);
   const seen = new Set(seenBlocks(data, f, ids));
   const held = new Set(heldBlocks(data, f, ids));
@@ -267,4 +282,4 @@ function nextOpen(files, sum, from) {
   return -1;
 }
 
-module.exports = { read, readOf, summary, mark, setBlocks, seeBlocks, seenBlocks, heldBlocks, heldLines, openBlocks, unmarkedBefore, autoMark, setLast, remember, used, nextOpen, lowMatcher, LOW_DEFAULT };
+module.exports = { read, readOf, summary, mark, covered, setBlocks, seeBlocks, seenBlocks, heldBlocks, heldLines, openBlocks, unmarkedBefore, autoMark, setLast, remember, used, nextOpen, lowMatcher, LOW_DEFAULT };
