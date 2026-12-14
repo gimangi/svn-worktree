@@ -59,6 +59,7 @@ async function main() {
   const cfgListeners = [];
   const commands = new Map();
   const bars = [];
+  const focusListeners = [];
   const vscode = {
     workspace: {
       getConfiguration: () => ({ get: (k) => settings[k], update: async (k, v) => { settings[k] = v; for (const l of cfgListeners) l({ affectsConfiguration: (x) => x === `svnwt.${k}` }); } }),
@@ -73,7 +74,7 @@ async function main() {
       showWarningMessage: (message, ...rest) => new Promise((resolve) => { asked.push({ message, buttons: rest.filter((x) => typeof x === 'string'), answer: resolve, warn: true }); }),
       setStatusBarMessage: () => {},
       createStatusBarItem: () => { const b = { shown: false, text: '', show() { this.shown = true; }, hide() { this.shown = false; }, dispose() {} }; bars.push(b); return b; },
-      onDidChangeWindowState: () => ({ dispose() {} }),
+      onDidChangeWindowState: (l) => { focusListeners.push(l); return { dispose() {} }; },
       showQuickPick: async () => undefined,
     },
     commands: { registerCommand: (id, fn) => { commands.set(id, fn); return { dispose() {} }; }, executeCommand: async () => {} },
@@ -130,6 +131,34 @@ async function main() {
   assert.strictEqual(R(f('A.cs')), 'A one\r\n');
   assert.strictEqual(R(f('B.cs')), 'B.cs base\r\n');
   ok('로컬에 반영 of a task kept out switches to it');
+
+  // 3b) the user reverts the live file in the working copy (TortoiseSVN) and comes back to the window: the row offers
+  //     로컬에 반영 again, and it puts the file again instead of saying it is there
+  const rowOf = (T) => taskRow(s, s.resolveScope(scope.id), s.resolveTask(T.id).task, s.listTasks({ scope: scope.id }), scopeWcState(s, scope.id));
+  assert(/\.live$/.test(rowOf(T1).contextValue), rowOf(T1).contextValue);
+  await ui.takeBack(s.resolveTask(T2.id).task); // else T2, kept out by T1, would come in with its A.cs
+  svn('revert', f('A.cs'));
+  for (const l of focusListeners) l({ focused: true });
+  await until('the revert is seen', () => !/\.live/.test(rowOf(T1).contextValue));
+  assert(!/로컬 반영됨/.test(rowOf(T1).description), rowOf(T1).description);
+  assert.strictEqual(R(f('A.cs')), 'A.cs base\r\n', 'not put again without being asked');
+  asked.length = 0;
+  assert.strictEqual(await ui.applyFirst(s.resolveTask(T1.id).task), true);
+  assert.strictEqual(R(f('A.cs')), 'A one\r\n');
+  assert(asked.some((a) => a.message === `#${T1.no} 로컬에 반영했습니다.`) && !asked.some((a) => /반영돼 있습니다/.test(a.message)), JSON.stringify(asked.map((a) => a.message)));
+  // reverted, and 로컬에 반영 run before any sync saw it (command palette, an agent): the same
+  svn('revert', f('A.cs'));
+  asked.length = 0;
+  assert.strictEqual(await ui.applyFirst(s.resolveTask(T1.id).task), true);
+  assert.strictEqual(R(f('A.cs')), 'A one\r\n');
+  assert(!asked.some((a) => /반영돼 있습니다/.test(a.message)), JSON.stringify(asked.map((a) => a.message)));
+  assert(/\.live$/.test(rowOf(T1).contextValue), rowOf(T1).contextValue);
+  // reverted once more, the window keeps its focus (svn revert from a terminal): seen by the next check
+  svn('revert', f('A.cs'));
+  await until('the second revert is seen', () => !/\.live/.test(rowOf(T1).contextValue));
+  assert.strictEqual(await ui.applyFirst(s.resolveTask(T1.id).task), true);
+  assert.strictEqual(R(f('A.cs')), 'A one\r\n');
+  ok('a live file reverted in the working copy: 로컬에 반영 is offered again and puts it back');
 
   // 4) the user's own local change in the way: 로컬에 반영 goes to the flow that sets local changes aside
   W(f('C.cs'), 'C mine\r\n');

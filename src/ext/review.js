@@ -229,7 +229,7 @@ class ReviewPanel {
       // 자동 반영: on the working copy, or kept out and by what (one small file)
       try {
         const rec = liveRecord(this.ctx.service.resolveScope(info.task.scopeId));
-        info.live = { state: liveState(rec, info.task, { local: info.testInProgress, commit: info.commitInProgress }), out: (rec && rec.out && rec.out[info.task.id]) || null };
+        info.live = { state: liveState(rec, info.task, { local: info.testInProgress, commit: info.commitInProgress }), out: (rec && rec.out && rec.out[info.task.id]) || null, held: ((rec && rec.tasks && rec.tasks[info.task.id] && rec.tasks[info.task.id].held) || []).length };
       } catch (_) { /* none */ }
       const reviews = this.ctx.service.listReviews(this.taskId);
       const runs = this.ctx.service.listArtifacts(this.taskId);
@@ -366,6 +366,7 @@ class ReviewPanel {
         if (out && (out.with || []).includes('local')) text = '로컬 변경과 같은 파일을 변경해 반영하지 않았습니다 (자동 반영). 로컬에 반영하면 로컬 변경을 빼 두거나 합쳐서 반영합니다.';
         else if (others.length) text = `${others.join(', ')} 작업과 같은 파일을 변경해 반영하지 않았습니다 (자동 반영). 로컬에 반영하면 그 작업을 빼고 이 작업을 반영합니다.`;
         else if (out) text = '로컬에서 뺀 작업입니다 (자동 반영). 로컬에 반영하면 다시 반영합니다.';
+        else if (live.state === 'part') text = `working copy에서 되돌린 파일 ${live.held}개는 반영돼 있지 않습니다 (자동 반영). 로컬에 반영하면 다시 반영합니다.`;
         buttons = [['applyLocal', '로컬에 반영', 'primary'], ['commitSvn', '커밋 준비'], ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];
       }
       const waitFor = info.waitFor || [];

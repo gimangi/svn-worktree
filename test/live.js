@@ -143,7 +143,66 @@ async function main() {
   assert(r.live.some((x) => x.id === T1.id));
   ok('a removed task goes out and the task it held out comes back in');
 
-  // 8) clear: only the user's change is left
+  // 8) the user reverts every file of a live task in the working copy (TortoiseSVN): out until 로컬에 반영
+  svn('revert', '--depth', 'infinity', f('A.cs'), f('Sub'));
+  assert.strictEqual(R(f('A.cs')), 'A.cs base\r\n');
+  assert(fs.existsSync(f('Sub/New1.cs')), 'svn revert leaves the added file there, unversioned');
+  assert.deepStrictEqual(live.offInWc(scope.id).map((x) => x.id), [T1.id]);
+  r = await live.sync(scope.id, { tasks: [T1.id] });
+  assert(r.changed, JSON.stringify(r));
+  assert.strictEqual(live.taskState(T1.id).by, 'user', JSON.stringify(live.taskState(T1.id)));
+  assert.strictEqual(R(f('A.cs')), 'A.cs base\r\n', 'not put again behind the user\'s back');
+  assert(!fs.existsSync(f('Sub')), 'what svn revert left of the added file is gone');
+  assert.deepStrictEqual(st(), ['M D.cs']);
+  W(tw(T1, 'A.cs'), 'A one v4\r\n');
+  r = await live.sync(scope.id);
+  assert.strictEqual(R(f('A.cs')), 'A.cs base\r\n', 'stays out');
+  r = await live.switchTo(T1.id);
+  assert(r.ok, JSON.stringify(r));
+  assert.strictEqual(R(f('A.cs')), 'A one v4\r\n');
+  assert.strictEqual(R(f('Sub/New1.cs')), 'new one\r\n');
+  assert.deepStrictEqual(st(), ['A Sub', 'A Sub/New1.cs', 'M A.cs', 'M D.cs']);
+  ok('every file reverted by hand: the task is out, and 로컬에 반영 puts it in again');
+
+  // 9) only some files reverted: those stay out, the rest follows the worktree; 로컬에 반영 puts them again
+  svn('revert', f('A.cs'));
+  r = await live.sync(scope.id, { tasks: [T1.id] });
+  assert.deepStrictEqual([live.taskState(T1.id).state, live.taskState(T1.id).held], ['live', 1]);
+  assert.deepStrictEqual(live._read(scope).tasks[T1.id].held, ['Web/A.cs']);
+  W(tw(T1, 'A.cs'), 'A one v5\r\n');
+  W(tw(T1, 'Sub/New1.cs'), 'new one v2\r\n');
+  r = await live.sync(scope.id, { tasks: [T1.id] });
+  assert.strictEqual(R(f('A.cs')), 'A.cs base\r\n');
+  assert.strictEqual(R(f('Sub/New1.cs')), 'new one v2\r\n');
+  W(f('A.cs'), 'A mine\r\n'); // the user's own change of the reverted file: not a collision of the task
+  r = await live.sync(scope.id);
+  assert(r.live.some((x) => x.id === T1.id && x.held === 1) && !r.notify.length, JSON.stringify(r));
+  svn('revert', f('A.cs'));
+  r = await live.switchTo(T1.id);
+  assert(r.ok && !live.taskState(T1.id).held, JSON.stringify(r));
+  assert.strictEqual(R(f('A.cs')), 'A one v5\r\n');
+  // the add of a file reverted (still there with the same content, unversioned): seen when every task is read
+  svn('revert', f('Sub/New1.cs'));
+  assert.deepStrictEqual(st(), ['? Sub/New1.cs', 'A Sub', 'M A.cs', 'M D.cs']);
+  r = await live.sync(scope.id);
+  assert.deepStrictEqual(live._read(scope).tasks[T1.id].held, ['Web/Sub/New1.cs']);
+  assert(!fs.existsSync(f('Sub')), 'the unversioned copy and the folder made for it are gone');
+  r = await live.switchTo(T1.id);
+  assert.deepStrictEqual(st(), ['A Sub', 'A Sub/New1.cs', 'M A.cs', 'M D.cs']);
+  // a deleted file brought back with svn revert, next to a hand edit of another file (that one is the user's)
+  r = await live.switchTo(T2.id);
+  assert(r.ok && !fs.existsSync(f('C.cs')), JSON.stringify(r));
+  svn('revert', f('C.cs'));
+  W(f('B.cs'), 'B by hand again\r\n');
+  r = await live.sync(scope.id, { tasks: [T2.id] });
+  assert.deepStrictEqual(live._read(scope).tasks[T2.id].held, ['Web/C.cs']);
+  assert.strictEqual(R(f('C.cs')), 'C.cs base\r\n');
+  r = await live.switchTo(T2.id);
+  assert(!fs.existsSync(f('C.cs')) && !live.taskState(T2.id).held);
+  assert.strictEqual(R(f('B.cs')), 'B by hand again\r\n', 'a hand edit is not overwritten by 로컬에 반영');
+  ok('some files reverted by hand: held until 로컬에 반영, a hand edit stays the user\'s');
+
+  // 10) clear: only the user's change is left
   await live.clear(scope.id);
   assert.deepStrictEqual(st(), ['M D.cs']);
   ok('clear takes every task out');

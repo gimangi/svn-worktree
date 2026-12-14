@@ -100,16 +100,20 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
   }
 
   /**
-   * *로컬에 반영* of a task while 자동 반영 is on: already in → say so; else switch to it. true: handled here,
+   * *로컬에 반영* of a task while 자동 반영 is on: already in → say so; else switch to it (also when the user reverted
+   * files of it in the working copy: they are put again). true: handled here,
    * false: use the 로컬 반영 that sets local changes aside (a local change of the user is in the way, or a 로컬 반영 /
    * 커밋 준비 holds the working copy).
    */
   async function applyFirst(t) {
     if (!enabled()) return false;
     if (service.pendingCommits().some((m) => { try { return service.resolveTask(m.task).task.scopeId === t.scopeId; } catch (_) { return false; } })) return false;
-    const st = live.taskState(t.id);
+    let st = live.taskState(t.id);
     if (st && st.state === 'live') {
-      await syncNow(t.scopeId, [t.id]);
+      await syncNow(t.scopeId, [t.id], { deep: true }); // also sees what was reverted in the working copy since
+      st = live.taskState(t.id);
+    }
+    if (st && st.state === 'live' && !st.held) {
       const a = await vscode.window.showInformationMessage(`#${t.no} 로컬에 반영돼 있습니다 (자동 반영).`, '빌드', '로컬에서 빼기');
       if (a === '빌드') return build(t.scopeId).then(() => true);
       if (a === '로컬에서 빼기') return takeBack(t).then(() => true);
@@ -159,8 +163,29 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     if (a === '빌드 로그') vscode.commands.executeCommand('vscode.open', vscode.Uri.file(b.logFile));
   }
 
-  async function syncNow(scopeId, ids = null) {
-    try { await live.sync(scopeId, { tasks: ids }); } catch (e) { log(`자동 반영 (${scopeId}): ${e.message}`); }
+  async function syncNow(scopeId, ids = null, { deep = !ids } = {}) {
+    try { const r = await live.sync(scopeId, { tasks: ids, deep }); if (r.changed) { refreshAll(); update(); } } catch (e) { log(`자동 반영 (${scopeId}): ${e.message}`); }
+  }
+
+  /**
+   * Live files that are not what was written any more (svn revert in TortoiseSVN, an edit): their tasks are synced,
+   * once per difference. Polled while the window has focus: no process, a file is read only when it changed.
+   */
+  const offSeen = new Map(); // task id -> what differed last time
+  function checkWc() {
+    if (!enabled() || running) return;
+    const now = new Set();
+    for (const s of scopes()) {
+      let off = [];
+      try { off = live.offInWc(s.id); } catch (e) { log(`자동 반영 (${s.id}): ${e.message}`); }
+      for (const x of off) {
+        now.add(x.id);
+        if (offSeen.get(x.id) === x.sig) continue;
+        offSeen.set(x.id, x.sig);
+        mark(s.id, x.id);
+      }
+    }
+    for (const id of offSeen.keys()) if (!now.has(id)) offSeen.delete(id);
   }
 
   function states() {
@@ -187,7 +212,7 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     const list = states();
     const items = [];
     for (const x of list) {
-      for (const t of x.live) items.push({ label: `$(sync) #${t.no} ${t.title}`, description: `로컬 반영됨 · 파일 ${t.files}개`, t, v: 'live', scopeId: x.scope });
+      for (const t of x.live) items.push({ label: `$(sync) #${t.no} ${t.title}`, description: `로컬 반영됨 · 파일 ${t.files}개${t.held ? ` · 되돌린 파일 ${t.held}개` : ''}`, t, v: 'live', scopeId: x.scope });
       for (const o of x.out) {
         const why = o.by === 'user' ? '제외됨' : `충돌: ${o.with.map((w) => (w === 'local' ? '로컬 변경' : `#${(x.live.find((y) => y.id === w) || {}).no || '?'}`)).join(', ')}`;
         items.push({ label: `$(circle-slash) #${o.no} ${o.title}`, description: why, t: o, v: 'out', scopeId: x.scope });
@@ -201,7 +226,7 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     if (p.v === 'build') return build(p.scopeId);
     if (p.v === 'off') return cfg().update('localApply.live', false, vscode.ConfigurationTarget.Global);
     const t = service.resolveTask(p.t.id).task;
-    const acts = p.v === 'live' ? ['로컬에서 빼기', '리뷰 열기'] : ['로컬에 반영', '리뷰 열기'];
+    const acts = p.v === 'live' ? [...(p.t.held ? ['로컬에 반영'] : []), '로컬에서 빼기', '리뷰 열기'] : ['로컬에 반영', '리뷰 열기'];
     const a = await vscode.window.showQuickPick(acts, { title: `#${t.no} ${t.title}` });
     if (a === '로컬에서 빼기') return takeBack(t);
     if (a === '로컬에 반영') return switchTo(t);
@@ -291,7 +316,7 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
   }
 
   function tick() {
-    try { follow(); update(); } catch (e) { log(`자동 반영: ${e.message}`); }
+    try { follow(); update(); if (!vscode.window.state || vscode.window.state.focused !== false) checkWc(); } catch (e) { log(`자동 반영: ${e.message}`); }
     pump().catch((e) => log(`자동 반영 요청: ${e.message}`));
   }
 
@@ -301,7 +326,9 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
       if (e.affectsConfiguration('svnwt.localApply.live')) toggling = onToggle().catch((err) => log(`자동 반영 설정: ${err.message}`));
     }));
     ctx.subscriptions.push(vscode.window.onDidChangeWindowState((w) => {
-      if (!w.focused || !enabled() || Date.now() - lastFull < 30000) return;
+      if (!w.focused || !enabled()) return;
+      checkWc(); // reverted in TortoiseSVN meanwhile: 로컬에 반영 is offered again at once
+      if (Date.now() - lastFull < 30000) return;
       lastFull = Date.now();
       for (const s of scopes()) mark(s.id, null);
     }));

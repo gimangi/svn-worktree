@@ -75,6 +75,23 @@ async function main() {
   assert.strictEqual(R(path.join(rc, 'Mine.txt')), 'user note\r\n');
   ok('로컬 반영 → 커밋 준비 → 취소: everything back');
 
+  // 2b) the user reverts the applied task in the working copy (TortoiseSVN): seen, and 되돌리기 leaves nothing of it
+  assert((await s.localApply(T.id, { build: false })).ok);
+  assert.deepStrictEqual(await s.testReverted(T.id), []);
+  W(path.join(app, 'Views', 'Home', 'Index.cshtml'), 'home (edited while applied)\r\n');
+  assert.deepStrictEqual(await s.testReverted(T.id), [], 'an edit is not a revert');
+  svn('revert', '-R', path.join(wc, 'trunk'));
+  assert.strictEqual(R(path.join(app, 'Views', 'Home', 'Index.cshtml')), 'home\r\n');
+  assert.strictEqual(R(path.join(rc, 'Index.cshtml')), 'index (task)\r\n', 'svn revert leaves added files there, unversioned');
+  assert.deepStrictEqual((await s.testReverted(T.id)).sort(), ['Web/Views/Home/Index.cshtml', 'Web/Views/Reports/Index.cshtml', 'Web/Views/Reports/List.cshtml']);
+  const e2 = await s.endTest(T.id);
+  assert(!e2.errors.length && !e2.kept.length && !e2.edited.length, JSON.stringify(e2));
+  assert.deepStrictEqual(st(), before);
+  assert.strictEqual(R(path.join(rc, 'Index.cshtml')), 'index (old copy)\r\n');
+  assert.strictEqual(R(path.join(rc, 'Mine.txt')), 'user note\r\n');
+  assert.strictEqual(R(path.join(app, 'Web.config')), '<configuration debug="true"/>\r\n');
+  ok('로컬 반영 reverted by hand with svn revert: told apart from an edit, 되돌리기 puts everything back');
+
   // 3) build detection: fake MSBuild + the .sln above the scope
   W(path.join(wc, 'trunk', 'App.sln'), '');
   const fake = path.join(ROOT, 'msbuild.cmd');

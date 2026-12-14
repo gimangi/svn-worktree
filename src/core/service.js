@@ -19,7 +19,7 @@ const commitHook = require('./commitHook');
 const projectInstructions = require('./instructions');
 const { decode } = proc;
 const { Git } = require('./git');
-const { Svn } = require('./svn');
+const { Svn, parseStatus } = require('./svn');
 const env = require('./env');
 const store = require('./store');
 const inUse = require('./inUse');
@@ -3645,13 +3645,20 @@ class Service {
       step('커밋 여부 확인');
       committed = await this.commitDone(task.id);
       step(committed ? '커밋됨: 남은 작업 변경 정리' : `커밋 안 됨: ${isTest ? '로컬에 반영한 ' : ''}작업 변경 되돌리기`);
+      const gone = isTest && !committed ? new Set(await this.testReverted(task.id).catch(() => [])) : new Set();
       if (isTest && !committed) {
         // task files someone changed in the working copy during the test: keep a copy before they are reverted
+        // (not the ones reverted by hand with svn revert: that is SVN BASE, nothing of the user's)
         for (const f of task.landed.files) {
           const abs = fromPosix(scope.svnPath, f);
           const cur = readFileOrNull(abs);
           const was = (m.landedHash || {})[f];
-          if (was === undefined || (cur === null ? was === null : was === hashBuf(cur))) continue;
+          if (was === undefined || (cur === null ? was === null : was === hashBuf(cur))) {
+            // svn revert leaves an added file there, unversioned: it goes while it is still what was put
+            if (gone.has(f) && cur !== null) { try { fs.unlinkSync(abs); } catch (_) { /* in use */ } }
+            continue;
+          }
+          if (gone.has(f)) continue;
           const copy = cur === null ? null : path.join(m.stash, 'edited-during-test', ...f.split('/'));
           if (copy) { store.ensureDir(path.dirname(copy)); fs.writeFileSync(copy, cur); }
           edited.push({ path: f, copy, deleted: cur === null });
@@ -3667,6 +3674,11 @@ class Service {
       // the task's own files go; a folder the task added goes only when that leaves it empty (what the user put
       // there during 로컬 반영 / 커밋 준비 stays where it is)
       leftInDirs = this._removeAdded(pend.filter((x) => x.item === 'added')).map((p) => relPosix(root, p));
+      // folders the task added whose add was reverted by hand: unversioned now, and empty once its files are gone
+      if (gone.size) {
+        const unver = st.filter((e) => e.item === 'unversioned').map((e) => key(e.path));
+        for (const d of [...dirs].sort((a, b) => b.length - a.length)) if (unver.some((u) => d === u || d.startsWith(u + path.sep))) pruneEmptyDirs(d);
+      }
       if (leftInDirs.length) step(`작업이 추가한 폴더에 다른 파일이 있어 폴더는 남김: ${leftInDirs.slice(0, 10).join(', ')}${leftInDirs.length > 10 ? ` 외 ${leftInDirs.length - 10}개` : ''}`);
       const cl = (await svn.status(root)).filter((e) => e.changelist === task.changelist).map((e) => e.path);
       if (cl.length) await svn.withTargets(['changelist', '--remove'], cl, { okCodes: [1] });
@@ -3850,6 +3862,32 @@ class Service {
     const item = this._testItems(scope).find((x) => ['building', 'applied'].includes(x.status) && x.task === m.task) || null;
     const ready = m.phase === 'ready' && !(item && item.status === 'building');
     return { scope: scope.id, task: m.task, no, title, sha: m.sha, at: m.at, phase: m.phase, ready, building: !!item && item.status === 'building', svnPath: scope.svnPath, item: item ? item.id : null, by: item ? item.by : 'user' };
+  }
+
+  /**
+   * Files of the task applied locally (로컬 반영) that the user reverted in the working copy since (svn revert): back at
+   * SVN BASE, or an added file left unversioned / gone. Not the ones edited there. [] when nothing is applied.
+   * One svn status of those files.
+   * @returns {Promise<string[]>} scope-relative paths
+   */
+  async testReverted(ref) {
+    const { scope, task } = this.resolveTask(ref);
+    const m = this._commitMarker(scope);
+    if (!m || m.kind !== 'test' || m.task !== task.id || !m.applied || !m.landedHash) return [];
+    const files = Object.keys(m.landedHash);
+    if (!files.length) return [];
+    const svn = await this.svn();
+    const xml = await svn.withTargets(['status', '--xml', '--ignore-externals', '--depth', 'empty', '-v'], files.map((f) => fromPosix(scope.svnPath, f)), { okCodes: [1] });
+    const st = new Map(parseStatus(xml).map((e) => [key(e.path), e.item]));
+    return files.filter((f) => {
+      const abs = fromPosix(scope.svnPath, f);
+      const item = st.get(key(abs)) || null; // -v lists unchanged files too: not listed = not versioned
+      const cur = readFileOrNull(abs);
+      const was = m.landedHash[f];
+      if (was === null) return cur !== null && item === 'normal'; // deleted by the task, there again
+      if (item === null || item === 'unversioned' || item === 'none') return true; // added by the task, not scheduled any more
+      return item === 'normal' && cur !== null && hashBuf(cur) !== was;
+    });
   }
 
   /** The commit being prepared in a scope's working copy (not a local apply: that is testState), for the task tree. Reads one small file. */

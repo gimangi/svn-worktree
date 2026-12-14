@@ -159,7 +159,8 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     const st = stateOf(t);
     if (st && st.task === t.id) {
       const info = await service.taskInfo(t.id, { checkSvn: false });
-      if (info.tip === st.sha) {
+      // reverted by hand in the working copy (svn revert) since: not there any more, applied again like a new commit
+      if (info.tip === st.sha && !(await service.testReverted(t.id)).length) {
         const a = await unlessStale(vscode.window.showInformationMessage(`#${t.no} 이미 로컬에 반영돼 있습니다 (${short(st.sha)}).`, '다시 빌드', '되돌리기'), () => taskState.applied(t));
         if (a === '다시 빌드') return rebuild(t);
         if (a === '되돌리기') return endLocal(t);

@@ -79,7 +79,7 @@ function liveState(svc, a) {
     const no = (x) => (x === 'local' ? 'local' : `#${(st.live.find((t) => t.id === x) || st.out.find((t) => t.id === x) || {}).no || '?'}`);
     return {
       scope: st.scope, svnPath: st.svnPath, paused: st.paused,
-      live: st.live.map((t) => ({ task: t.id, no: t.no, title: t.title, files: t.files })),
+      live: st.live.map((t) => ({ task: t.id, no: t.no, title: t.title, files: t.files, ...(t.held ? { revertedByUser: t.held } : {}) })),
       out: st.out.map((t) => ({ task: t.id, no: t.no, title: t.title, by: t.by, with: t.with.map(no), files: t.files })),
     };
   });
@@ -90,7 +90,8 @@ function liveState(svc, a) {
     res.task = { task: one.task.id, no: one.task.no, state: !enabled ? 'off' : !me ? 'none' : sc.live.includes(me) ? 'live' : 'out', ...(me && me.by ? { by: me.by, with: me.with, files: me.files } : {}) };
     res.next = {
       off: '자동 반영 is off: the task is not on the working copy. To test it there: svnwt_test_request.',
-      live: 'The task is on the working copy as its worktree is now (edits follow in about a second). Test it there; nothing to request or release. Not built: svnwt_local_build_run when the local site needs a build and the user asked you to check the change.',
+      live: me && me.revertedByUser ? `The task is on the working copy except ${me.revertedByUser} file(s) the user reverted there (svn revert): those are not put again on their own. svnwt_live_apply puts them back (the user is asked unless they told you to).`
+        : 'The task is on the working copy as its worktree is now (edits follow in about a second). Test it there; nothing to request or release. Not built: svnwt_local_build_run when the local site needs a build and the user asked you to check the change.',
       out: me && me.by === 'user' ? 'The user took this task out of the working copy. svnwt_live_apply puts it back (the user is asked unless they told you to).'
         : me && me.with && me.with.includes('local') ? 'Kept out: the user\'s own local changes touch the same files. Tell the user; svnwt_test_request applies it with those changes set aside.'
           : 'Kept out: other tasks on the working copy change the same files. svnwt_live_apply switches to this task (the user is asked unless they told you to).',

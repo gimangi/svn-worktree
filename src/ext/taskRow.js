@@ -47,14 +47,15 @@ function scopeWcState(service, scopeId) {
 
 /**
  * Where 자동 반영 has the task, for what the tree row and the review offer: 'live' (on the working copy now: nothing
- * left to apply), 'out' (kept out: 로컬에 반영 puts it in) or null. While a 로컬 반영 / 커밋 준비 holds the working copy
+ * left to apply), 'part' (there, but the user reverted some of its files in the working copy: 로컬에 반영 puts them
+ * again), 'out' (kept out: 로컬에 반영 puts it in) or null. While a 로컬 반영 / 커밋 준비 holds the working copy
  * the live files are set aside, so nothing is 'live' then.
  * @param {object|null} live liveRecord of the scope
  */
 function liveState(live, t, { local = null, commit = null } = {}) {
   if (!live || t.status !== 'active') return null;
   if ((local && local.task) || (commit && commit.task)) return null;
-  if (live.tasks && live.tasks[t.id]) return 'live';
+  if (live.tasks && live.tasks[t.id]) return (live.tasks[t.id].held || []).length ? 'part' : 'live';
   return live.out && live.out[t.id] ? 'out' : null;
 }
 
@@ -78,7 +79,8 @@ function taskRow(service, scope, t, tasks, { local, commit, live = null }) {
   // 자동 반영 (src/core/live.js): on the working copy with the other tasks, or kept out by a collision
   if (live && t.status === 'active' && !mineLocal && !prepared) {
     const out = live.out && live.out[t.id];
-    if (live.tasks && live.tasks[t.id]) description += ' · 로컬 반영됨';
+    const held = live.tasks && live.tasks[t.id] ? (live.tasks[t.id].held || []).length : 0;
+    if (live.tasks && live.tasks[t.id]) description += ` · 로컬 반영됨${held ? ` · 되돌린 파일 ${held}개` : ''}`;
     else if (out && out.by !== 'user') description += ` · 충돌: ${out.with.map((w) => (w === 'local' ? '로컬 변경' : `#${(tasks.find((x) => x.id === w) || {}).no || '?'}`)).join(', ')}`;
   }
   // how far the user got reading the diff (확인 / 보류, counted by the review: src/core/viewed.js)
