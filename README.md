@@ -51,6 +51,7 @@ SVN에 커밋한 작업이 생기면 작업 보기 맨 아래 *사용 요약* �
    - 반영된 작업에는 *로컬에 반영* 버튼이 없습니다. 작업 줄에 *커밋 준비* 가 보이고, 우클릭 메뉴와 리뷰 화면에 *빌드*, *로컬에서 빼기* 가 있습니다.
    - 상태 표시줄 *#N #M* 에서 작업별 *로컬에서 빼기* / *로컬에 반영*, *빌드*, *자동 반영 끄기*. 끄면 (설정 `svnwt.localApply.live`) 반영한 작업을 모두 빼고 아래 방식만 씁니다.
    - 아래 로컬 반영이나 커밋 준비 중에는 자동 반영을 멈추고, 끝나면 이어서 반영합니다.
+   - 채팅에서 에이전트에게 시켜도 됩니다: "#3 로컬에 반영해 줘", "#2 로컬에서 빼 줘", "자동 반영 꺼 줘". 에이전트가 시키지 않은 전환을 하려 할 때는 *예 / 아니요 / 항상* 으로 묻습니다 (설정 `svnwt.localApply.agentRequests`).
    자동 반영을 끈 경우, 또는 로컬 변경과 겹칠 때 리뷰 화면의 *로컬에 반영* 은 다음과 같습니다.
    - 다른 로컬 변경은 잠시 빼 두고 SVN BASE 위에 이 작업만 올린 뒤 scope 의 빌드 명령을 실행합니다 (처음 반영할 때 한 번 묻고, scope 우클릭 *로컬 반영 빌드 명령 설정…* 으로 바꿈. scope 폴더에서 `cmd.exe` 로 실행).
    - 다른 로컬 변경이 있으면 반영 방법을 먼저 고릅니다. 고른 방법은 scope 별로 기억해 다음에 맨 위에 나오고, 에이전트의 테스트 요청도 그 방법으로 반영합니다.
@@ -58,7 +59,7 @@ SVN에 커밋한 작업이 생기면 작업 보기 맨 아래 *사용 요약* �
    - *빼 두고 반영*: 빼 둘 로컬 변경 목록이 뜹니다. 체크한 파일은 빼 두지 않고 working copy 에 그대로 둡니다 (로컬 사이트용 설정 파일 등). 이 작업이 고치는 파일은 목록에 없고 항상 빼 둡니다. 체크한 파일은 scope 별로 기억해 다음에는 체크된 채로 뜨고, 에이전트의 테스트 요청으로 반영할 때는 묻지 않고 그대로 둡니다.
    - 확인한 뒤 *커밋 준비* 를 누르면 그대로 두었던 변경도 이때 빼 두고 changelist 만 붙입니다. TortoiseSVN 으로 바로 커밋해도 svnwt 가 감지해서 정리합니다. *되돌리기* 하면 빼 둔 변경이 그대로 돌아옵니다. 반영 중에 working copy 에서 고친 작업 파일은 보관본에 복사한 뒤 되돌립니다.
    - 이 방식은 한 번에 한 작업만 반영됩니다. 상태 표시줄 *#N 로컬 반영됨* 에서 커밋 준비 / 다시 빌드 / 되돌리기.
-   - **에이전트 테스트**: 에이전트는 `svnwt_test_request` 로 반영을 요청하고, 요청은 차례로 처리됩니다. 반영 전에 *예 / 아니요 / 항상* 을 묻습니다 (설정 `svnwt.localApply.agentRequests`). 에이전트는 반영·빌드가 끝나면 로컬 사이트를 테스트하고 `svnwt_test_release` 로 돌려줍니다. DB 를 같이 쓰므로 데이터를 바꾸는 테스트는 요청에 표시하고 테스트 데이터만 씁니다.
+   - **에이전트 테스트**: 자동 반영으로 이미 반영된 작업은 요청 없이 바로 테스트합니다. 그 밖에는 에이전트가 `svnwt_test_request` 로 반영을 요청하고, 요청은 차례로 처리됩니다. 반영 전에 *예 / 아니요 / 항상* 을 묻습니다 (설정 `svnwt.localApply.agentRequests`). 에이전트는 반영·빌드가 끝나면 로컬 사이트를 테스트하고 `svnwt_test_release` 로 돌려줍니다. DB 를 같이 쓰므로 데이터를 바꾸는 테스트는 요청에 표시하고 테스트 데이터만 씁니다.
 5. **커밋 준비 (사람)** — 리뷰 화면의 *커밋 준비* 를 누른 뒤, scope 폴더에서 TortoiseSVN 커밋 창을 열어 OK 를 누릅니다.
    - scope 안의 다른 로컬 변경(다른 작업, 직접 고친 것, 기존 changelist)은 잠시 따로 보관하고 SVN BASE 로 되돌립니다. scope 밖은 건드리지 않습니다.
    - 깨끗한 BASE 위에 git 의 **이 작업만** 올립니다. 커밋 창에는 이 작업 파일만 작업 이름 changelist (`svnwt-<번호>-<제목>`) 로 묶여 체크돼 있습니다. 커밋 메시지는 클립보드에 있습니다.
@@ -121,6 +122,7 @@ SVN에 커밋한 작업이 생기면 작업 보기 맨 아래 *사용 요약* �
 | `svnwt_task_review_get` / `svnwt_task_review_submit` | PR 형태 리뷰 |
 | `svnwt_task_attach_screenshots` | UI 테스트 스크린샷·동영상을 리뷰 화면에 첨부 (Playwright 출력 자동 수집) |
 | `svnwt_test_request` / `svnwt_test_wait` / `svnwt_test_release` / `svnwt_test_queue` | 작업을 로컬(SVN working copy)에 반영해 테스트 요청 (차례 대기, 사용자 확인) / 반영·빌드 결과 기다리기 / 테스트 끝내고 되돌리기 / 큐 보기 |
+| `svnwt_live_state` / `svnwt_live_apply` / `svnwt_live_take_back` / `svnwt_live_set` | 자동 반영: 로컬에 반영된 작업·충돌 조회 / 작업을 로컬에 반영 (같은 파일을 변경한 작업은 뺌, 사용자가 시키지 않았으면 확인) / 로컬에서 빼기 / 켜기·끄기 |
 | `svnwt_task_changelist` / `svnwt_task_unland` | 리뷰 대기 표시 / changelist 되돌리기 |
 | `svnwt_rule_add` / `svnwt_rule_list` | 앞으로 항상 지킬 규칙 저장 / 목록 |
 | `svnwt_task_remove` / `svnwt_path_map` | 작업 보관 (worktree 삭제, 커밋 기록 유지) / SVN 경로 ↔ worktree 경로 변환 |
@@ -187,6 +189,7 @@ test\local-apply.js                # 로컬 반영: 빼 두기·그대로 두기
 test\local-merge.js                # 로컬 반영의 합쳐서 반영: 합치기·충돌·되돌리기·커밋 준비 (VS Code 없이)
 test\live.js                       # 자동 반영: 여러 작업 반영, 충돌·전환, 직접 고친 파일, 로컬 반영 중 멈춤 (VS Code 없이)
 test\live-ui.js                    # 자동 반영 화면 쪽: worktree 감시, 충돌 알림과 전환, 끄기 (가짜 VS Code)
+test\live-agent.js                 # 자동 반영을 에이전트가 조작: 조회, 전환 확인, 빼기, 켜기·끄기, 창이 없을 때 (가짜 VS Code)
 test\upgrade.js [ref]               # 이전 버전(git ref)이 만든 데이터를 현재 코드가 이어받는지
 test\ui\upgrade-ext.js old.vsix new.vsix  # 설치본 위에 새 vsix 를 덮어 설치하는 업그레이드
 ```

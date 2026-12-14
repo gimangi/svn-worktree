@@ -41,11 +41,21 @@ the same way an agent works on a git branch/worktree and opens a pull request.
    screens appear in the review panel. Test outputs (test-results/, playwright-report/, node_modules/) are excluded
    from commits automatically.
 6a. When the user asks to check the change on the real local environment (the local IIS site / app that runs from the
-   SVN working copy, with the shared DB; only one task can be there at a time): commit, then call \`svnwt_test_request\` (say what you will
-   test in \`note\`, \`writes=true\` if the test changes DB data) and \`svnwt_test_wait\` until the status is \`applied\`.
-   The user may refuse. Test against the local site, attach screenshots, then ALWAYS call \`svnwt_test_release\` so the
-   user's own changes come back. Never edit files in the working copy during the test; fix in the worktree, commit,
-   and request again. On the shared DB use only test accounts / test data and clean up what you created.
+   SVN working copy, with the shared DB): call \`svnwt_live_state\` with the task first.
+   - \`live\`: 자동 반영 has the task on the working copy as its worktree is now (edits follow in about a second,
+     uncommitted ones too). Nothing to request or release: build the working copy when the site needs a build
+     (\`svnwt_local_build_run\`), then test against the local site and attach screenshots.
+   - \`out\` because other tasks change the same files: \`svnwt_live_apply\` (the user is asked in VS Code unless they
+     told you to switch; they may refuse), then as for \`live\`.
+   - \`off\`, or \`out\` because of the user's own local changes: only one task can be there at a time. Commit, then
+     call \`svnwt_test_request\` (say what you will test in \`note\`, \`writes=true\` if the test changes DB data) and
+     \`svnwt_test_wait\` until the status is \`applied\`. The user may refuse. Test, attach screenshots, then ALWAYS
+     call \`svnwt_test_release\` so the user's own changes come back.
+   Never edit files in the working copy; fix in the worktree (with a test request: commit, and request again). On the
+   shared DB use only test accounts / test data and clean up what you created.
+6b. Only when the user asks for it in the conversation: \`svnwt_live_apply\` with \`userAsked=true\` (put a task on the
+   working copy / switch to it), \`svnwt_live_take_back\` (take a task out of the working copy), \`svnwt_live_set\`
+   (turn 자동 반영 on or off).
 7. When the work is done, go through the task diff against every rule and applicable instruction, then call
    \`svnwt_task_changelist\` with \`rulesChecked=true\` (without it the task is not marked ready while there are rules
    or instructions; the answer lists them). It marks the task ready for review and does not touch the SVN working copy:

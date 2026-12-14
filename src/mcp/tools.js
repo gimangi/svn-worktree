@@ -5,6 +5,7 @@ const { REVIEW_STEPS, AGENT_INSTRUCTIONS, WORKFLOW_CORE } = require('./instructi
 const vsTools = require('./vsTools');
 const examples = require('../core/examples');
 const viewed = require('../core/viewed');
+const { createLive } = require('../core/live');
 
 /**
  * What the user marked while reading the diff in the review panel (src/core/viewed.js): files set aside for another
@@ -59,6 +60,44 @@ function rulesBeforeFirstCommit(svc, ref, ctx) {
       mustFollow: MUST_FOLLOW, rules, projectInstructions, ...outsideFiles(svc, scope.id), ...workflowField(ctx, false),
     };
   } catch (_) { return null; }
+}
+
+/** 자동 반영 (src/core/live.js) for this service: the working-copy side of it runs here too, the watching is the window's. */
+function liveOf(svc) {
+  if (!svc._liveApi) svc._liveApi = createLive(svc);
+  return svc._liveApi;
+}
+
+/** svnwt_live_state: per scope what is on the working copy and what is kept out, task numbers instead of ids in `with`. */
+function liveState(svc, a) {
+  const live = liveOf(svc);
+  const one = a.task ? svc.resolveTask(a.task) : null;
+  const ids = one ? [one.scope.id] : a.scope ? [svc.resolveScope(a.scope).id] : svc.listScopes().map((s) => s.id);
+  const enabled = live.enabled();
+  const scopes = ids.map((id) => {
+    const st = live.state(id);
+    const no = (x) => (x === 'local' ? 'local' : `#${(st.live.find((t) => t.id === x) || st.out.find((t) => t.id === x) || {}).no || '?'}`);
+    return {
+      scope: st.scope, svnPath: st.svnPath, paused: st.paused,
+      live: st.live.map((t) => ({ task: t.id, no: t.no, title: t.title, files: t.files })),
+      out: st.out.map((t) => ({ task: t.id, no: t.no, title: t.title, by: t.by, with: t.with.map(no), files: t.files })),
+    };
+  });
+  const res = { enabled, scopes };
+  if (one) {
+    const sc = scopes[0];
+    const me = sc.live.find((t) => t.task === one.task.id) || sc.out.find((t) => t.task === one.task.id);
+    res.task = { task: one.task.id, no: one.task.no, state: !enabled ? 'off' : !me ? 'none' : sc.live.includes(me) ? 'live' : 'out', ...(me && me.by ? { by: me.by, with: me.with, files: me.files } : {}) };
+    res.next = {
+      off: '자동 반영 is off: the task is not on the working copy. To test it there: svnwt_test_request.',
+      live: 'The task is on the working copy as its worktree is now (edits follow in about a second). Test it there; nothing to request or release. Not built: svnwt_local_build_run when the local site needs a build and the user asked you to check the change.',
+      out: me && me.by === 'user' ? 'The user took this task out of the working copy. svnwt_live_apply puts it back (the user is asked unless they told you to).'
+        : me && me.with && me.with.includes('local') ? 'Kept out: the user\'s own local changes touch the same files. Tell the user; svnwt_test_request applies it with those changes set aside.'
+          : 'Kept out: other tasks on the working copy change the same files. svnwt_live_apply switches to this task (the user is asked unless they told you to).',
+      none: sc.paused ? 'A 로컬 반영 / 커밋 준비 holds the working copy; 자동 반영 goes on when it ends.' : 'Not on the working copy yet: it changes nothing so far, or the edit was made a moment ago (call again in a few seconds).',
+    }[res.task.state];
+  }
+  return res;
 }
 
 const str = (description) => ({ type: 'string', description });
@@ -448,8 +487,67 @@ const TOOLS = [
     handler: (svc, a) => svc.attachArtifacts(a.task, { paths: a.paths, dir: a.dir, title: a.title, status: a.status, summary: a.summary }),
   },
   {
+    name: 'svnwt_live_state',
+    description: 'Which tasks are on the SVN working copy now through 자동 반영 (live apply): what changes in a task worktree is copied onto the working copy about a second later, uncommitted edits too, for every active task at once, so the local site that runs from the working copy shows it. Call it before checking a change on the local environment. enabled=false: the user turned 자동 반영 off. live = tasks on the working copy. out = tasks kept out: `with` lists the tasks that change the same files ("local" = the user\'s own local changes), by "user" = the user took it out. paused = a 로컬 반영 / 커밋 준비 holds the working copy for now. Changes nothing.',
+    inputSchema: { type: 'object', properties: { scope: str('Optional scope id or path.'), task: { ...TASK, description: `Optional: only the scope of this task, with the task's own place as \`task\`. ${TASK.description}` } } },
+    handler: (svc, a) => liveState(svc, a),
+  },
+  {
+    name: 'svnwt_live_apply',
+    description: 'Put a task that 자동 반영 keeps out (svnwt_live_state: out) on the SVN working copy. The tasks that change the same files are taken out of the working copy (their worktrees are untouched; they go back in when this task is committed, archived or taken out). userAsked=true ONLY when the user told you in this conversation to apply / switch to this task; otherwise the user is asked in VS Code (예 / 아니요 / 항상) and the call waits for the answer: state "asking" or "queued" = call it again to keep waiting, "rejected" = the user said no. state "local" = the user\'s own local changes are in the way: it cannot go in this way (tell the user, or use svnwt_test_request). state "off" = 자동 반영 is off. A task with nothing in its way is put in at once. Does not build.',
+    inputSchema: {
+      type: 'object', required: ['task'], properties: {
+        task: TASK,
+        userAsked: bool('true only if the user asked for this in the conversation. Default false: the user is asked in VS Code before other tasks are taken out.'),
+        timeoutSec: { type: 'number', description: 'How long to wait for the user\'s answer (default 60, max 600).' },
+      },
+    },
+    async handler(svc, a) {
+      const r = await liveOf(svc).applyFor(a.task, { asked: !!a.userAsked, timeoutSec: a.timeoutSec || 60 });
+      const names = (list) => (list || []).map((x) => (x.local ? 'the user\'s local changes' : `#${x.no}`)).join(', ');
+      const hints = {
+        live: () => `On the working copy now${r.tookOut && r.tookOut.length ? ` (taken out: ${names(r.tookOut)})` : ''}; later edits in the worktree follow by themselves. Not built: when the local site needs a build and the user asked you to check the change there, svnwt_local_build_run.`,
+        off: () => '자동 반영 is off. Only if the user wants it on: svnwt_live_set on=true. To test this task alone on the working copy: svnwt_test_request.',
+        paused: () => 'A 로컬 반영 or 커밋 준비 holds the working copy. 자동 반영 goes on by itself when that ends: try again then.',
+        unreadable: () => 'The worktree is in the middle of a rebase / merge. Finish it (svnwt_task_sync), then call again.',
+        empty: () => 'The task changes nothing yet: there is nothing to put on the working copy.',
+        local: () => `Not applied: the user's own local changes in the working copy touch the same files (${(r.files || []).join(', ')}). Tell the user; svnwt_test_request can apply the task with those changes set aside (the user is asked).`,
+        queued: () => 'No VS Code window has taken the question yet (a window with svnwt must be open). Call svnwt_live_apply again to keep waiting.',
+        asking: () => 'The user is being asked in VS Code. Call svnwt_live_apply again to keep waiting.',
+        rejected: () => 'The user said no. Tell them which tasks are in the way; do not ask again unless they want it.',
+        failed: () => 'Could not apply (reason). Check svnwt_live_state.',
+      };
+      const hint = hints[r.state] ? hints[r.state]() : null;
+      return Object.assign({}, r, hint ? { next: hint } : {});
+    },
+  },
+  {
+    name: 'svnwt_live_take_back',
+    description: 'Only when the user asks: take a task out of the SVN working copy (자동 반영: 로컬에서 빼기). Its files there go back to the SVN state; a file the user edited in the working copy is copied to the 보관본 list first (stash). The worktree is untouched, and the task stays out until svnwt_live_apply.',
+    inputSchema: { type: 'object', required: ['task'], properties: { task: TASK } },
+    async handler(svc, a) {
+      const live = liveOf(svc);
+      if (!live.enabled()) return { ok: false, state: 'off', next: '자동 반영 is off: no task is on the working copy through it.' };
+      const r = await live.takeBack(a.task);
+      return { ok: true, task: r.task, stash: r.stash || null, next: r.stash ? 'Taken out. The user had edited some of its files in the working copy: tell them the copies are in the 보관본 list.' : 'Taken out. svnwt_live_apply (userAsked=true) puts it back when the user asks.' };
+    },
+  },
+  {
+    name: 'svnwt_live_set',
+    description: 'Only when the user asks: turn 자동 반영 on or off (the VS Code setting svnwt.localApply.live; it applies to every project). Off takes every task out of the SVN working copy; on puts the active tasks back within a few seconds. A VS Code window with svnwt makes the change, so one must be open.',
+    inputSchema: { type: 'object', required: ['on'], properties: { on: bool('true = on, false = off.'), timeoutSec: { type: 'number', description: 'How long to wait for VS Code (default 30).' } } },
+    async handler(svc, a) {
+      if (typeof a.on !== 'boolean') throw new Error('on must be true or false.');
+      const r = await liveOf(svc).setFor(a.on, { timeoutSec: a.timeoutSec || 30 });
+      const next = r.ok ? (r.changed ? `자동 반영 is ${a.on ? 'on' : 'off'} now.` : `자동 반영 was already ${a.on ? 'on' : 'off'}.`)
+        : r.state === 'failed' ? 'VS Code could not change the setting (reason).'
+          : 'No VS Code window has made the change yet (a window with svnwt must be open). Call svnwt_live_set again to keep waiting, or tell the user to change the setting svnwt.localApply.live.';
+      return Object.assign({}, r, { next });
+    },
+  },
+  {
     name: 'svnwt_test_request',
-    description: 'Ask to test a task on the real local environment (the SVN working copy the local IIS site / app runs from, shared DB). Only one task can be there at a time, so requests wait in a queue and the user is asked before yours is applied. svnwt then puts ONLY this task (as of the given commit, default: the newest) on the working copy with every other local change set aside, and runs the scope\'s build command. Commit your work first (svnwt_task_commit). Then call svnwt_test_wait.',
+    description: 'Ask to test a task on the real local environment (the SVN working copy the local IIS site / app runs from, shared DB) with every other local change set aside. Not needed while 자동 반영 has the task on the working copy already (svnwt_live_state: enabled and the task under live): test it there. Only one task can be there at a time this way, so requests wait in a queue and the user is asked before yours is applied. svnwt then puts ONLY this task (as of the given commit, default: the newest) on the working copy with every other local change set aside, and runs the scope\'s build command. Commit your work first (svnwt_task_commit). Then call svnwt_test_wait.',
     inputSchema: {
       type: 'object', required: ['task'], properties: {
         task: TASK,
@@ -501,7 +599,7 @@ const TOOLS = [
   },
   {
     name: 'svnwt_local_build_run',
-    description: 'Only when the user asks to build the SVN working copy. Builds the working copy of a scope (NOT a task worktree: it says nothing about a task\'s uncommitted or unapplied changes, so it is no check of your edits) with its saved (or detected) build command and returns ok, exit code, the last output lines and the log file. Can take minutes on the user\'s PC. Does not change source files.',
+    description: 'Only when the user asks to build the SVN working copy, or asks you to check on the local site a task that 자동 반영 has on the working copy (svnwt_live_state: live). Builds the working copy of a scope (NOT a task worktree: it says nothing about a task\'s uncommitted or unapplied changes, so it is no check of your edits) with its saved (or detected) build command and returns ok, exit code, the last output lines and the log file. Can take minutes on the user\'s PC. Does not change source files.',
     inputSchema: { type: 'object', required: ['scope'], properties: { scope: str('Scope id or path.') } },
     handler: (svc, a) => svc.runLocalBuild(a.scope),
   },

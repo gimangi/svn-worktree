@@ -23,6 +23,8 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
   let item = null;
   let lastSig = '';
   let lastFull = 0;
+  let pumping = false;
+  let toggling = null;
 
   const scopes = () => { try { return service.listScopes(); } catch (_) { return []; } };
   const activeTasks = () => scopes().flatMap((s) => {
@@ -218,13 +220,86 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     update();
   }
 
+  /**
+   * What agents ask for through the MCP server (src/core/live.js, live-control.json): this window keeps its setting
+   * there for the server to read, turns 자동 반영 on / off for it, and asks the user before a switch the user did not
+   * tell the agent to make (예 / 아니요 / 항상, the setting of the agents' 로컬 반영 requests).
+   */
+  async function pump() {
+    if (pumping) return;
+    pumping = true;
+    try {
+      await live.setEnabled(enabled());
+      const front = !vscode.window.state || vscode.window.state.focused !== false;
+      const it = await live.claimRequest({ minAgeMs: front ? 0 : 6000 });
+      if (!it) return;
+      // not awaited: a question the user leaves open must not hold the next request
+      (it.kind === 'set' ? setByAgent(it) : applyByAgent(it))
+        .catch((e) => { log(`자동 반영 요청 ${it.id}: ${e.message}`); return live.finishRequest(it.id, { status: 'failed', reason: e.message }); })
+        .catch(() => {});
+    } finally { pumping = false; }
+  }
+
+  async function setByAgent(it) {
+    if (enabled() !== it.on) {
+      const c = cfg();
+      const T = vscode.ConfigurationTarget;
+      const ins = c.inspect ? c.inspect('localApply.live') : null;
+      await c.update('localApply.live', it.on, ins && ins.workspaceValue !== undefined && T.Workspace !== undefined ? T.Workspace : T.Global);
+      for (let i = 0; i < 30 && enabled() !== it.on; i++) await new Promise((r) => setTimeout(r, 100));
+      if (toggling) await toggling; // off: every task is out before the agent hears "done"
+    }
+    if (enabled() !== it.on) { await live.finishRequest(it.id, { status: 'failed', reason: '설정 svnwt.localApply.live 값이 바뀌지 않았습니다 (폴더 설정에 값이 있음).' }); return; }
+    await live.setEnabled(it.on);
+    refreshAll();
+    update();
+    vscode.window.setStatusBarMessage(`에이전트 요청으로 자동 반영을 ${it.on ? '켰습니다' : '껐습니다'}`, 8000);
+    await live.finishRequest(it.id, { status: 'done' });
+  }
+
+  async function applyByAgent(it) {
+    const t = service.resolveTask(it.task).task;
+    const mode = cfg().get('localApply.agentRequests') || 'ask';
+    let a = mode === 'always' ? '예' : mode === 'never' ? '아니요' : null;
+    if (!a) {
+      const others = (it.with || []).filter((x) => !x.local).map((x) => `#${x.no}`);
+      a = await vscode.window.showInformationMessage(others.length
+        ? `에이전트가 #${t.no} "${t.title}" 작업을 로컬에 반영하려고 합니다. 같은 파일을 변경한 ${others.join(', ')} 작업은 로컬에서 뺍니다. 반영할까요?`
+        : `에이전트가 로컬에서 뺀 #${t.no} "${t.title}" 작업을 다시 반영하려고 합니다. 반영할까요?`, '예', '아니요', '항상');
+      // answered late (from the notification center): the request was dropped or taken up again meanwhile
+      let cur = null;
+      try { cur = live.requestItem(it.id); } catch (_) { /* gone */ }
+      if (!cur || cur.status !== 'asking' || cur.pid !== process.pid) return;
+    }
+    if (a === '항상') {
+      await cfg().update('localApply.agentRequests', 'always', vscode.ConfigurationTarget.Global);
+      vscode.window.setStatusBarMessage('앞으로 에이전트의 로컬 반영 요청은 묻지 않고 반영합니다 (svnwt.localApply.agentRequests 설정)', 8000);
+    }
+    if (a !== '예' && a !== '항상') { await live.finishRequest(it.id, { status: 'rejected', reason: a === '아니요' ? '사용자가 거절했습니다.' : '사용자가 답하지 않고 닫았습니다.' }); return; }
+    const wasOut = new Set(live.state(t.scopeId).out.map((x) => x.id));
+    const r = await live.switchTo(t.id);
+    refreshAll();
+    update();
+    if (!r.ok) {
+      const reason = r.paused ? '로컬 반영 또는 커밋 준비 중입니다.' : r.blockedBy && r.blockedBy.with.includes('local') ? '로컬 변경과 같은 파일을 변경합니다.' : '로컬에 반영하지 못했습니다.';
+      await live.finishRequest(it.id, { status: 'failed', reason });
+      return;
+    }
+    const out = r.out.filter((x) => x.by === 'switched' && x.with.includes(t.id) && !wasOut.has(x.id));
+    vscode.window.setStatusBarMessage(`#${t.no} 로컬에 반영했습니다${out.length ? ` (${out.map((x) => `#${x.no}`).join(', ')} 뺌)` : ''}`, 8000);
+    await live.finishRequest(it.id, { status: 'done', liveFiles: (r.live.find((x) => x.id === t.id) || {}).files || 0, tookOut: out.map((x) => ({ id: x.id, no: x.no, title: x.title })) });
+  }
+
   function tick() {
     try { follow(); update(); } catch (e) { log(`자동 반영: ${e.message}`); }
+    pump().catch((e) => log(`자동 반영 요청: ${e.message}`));
   }
 
   function start(ctx) {
     ctx.subscriptions.push(vscode.commands.registerCommand('svnwt.liveMenu', () => menu()));
-    ctx.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration('svnwt.localApply.live')) onToggle(); }));
+    ctx.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('svnwt.localApply.live')) toggling = onToggle().catch((err) => log(`자동 반영 설정: ${err.message}`));
+    }));
     ctx.subscriptions.push(vscode.window.onDidChangeWindowState((w) => {
       if (!w.focused || !enabled() || Date.now() - lastFull < 30000) return;
       lastFull = Date.now();

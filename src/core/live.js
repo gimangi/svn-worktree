@@ -393,7 +393,158 @@ function createLive(service) {
     });
   }
 
-  return { sync, state, taskState, switchTo, takeBack, clear, desired, _read: read, BASE_REF };
+  // ---- what an agent asks for through the MCP server (a process of its own: it has no settings and shows nothing) ----
+  // <svnwt home>/live-control.json
+  //   enabled: the setting svnwt.localApply.live as a window last wrote it here
+  //   items: [{ id, kind: 'set'|'apply', on, task, no, title, why, with, files, status, pid, at, ... }]
+  //     status: queued -> asking (a window took it) -> done | rejected | failed | cancelled
+  const controlFile = () => path.join(store.appHome(), 'live-control.json');
+  const OPEN = ['queued', 'asking'];
+  const readControl = () => {
+    const c = store.readJson(controlFile(), null) || {};
+    return { enabled: c.enabled !== false, items: Array.isArray(c.items) ? c.items : [] };
+  };
+  async function editControl(fn) {
+    return store.withLock(path.join(store.appHome(), 'live-control.lock'), async () => {
+      const c = readControl();
+      const before = JSON.stringify(c);
+      const r = await fn(c);
+      const done = c.items.filter((x) => !OPEN.includes(x.status)).slice(-20);
+      c.items = c.items.filter((x) => OPEN.includes(x.status) || done.includes(x));
+      if (JSON.stringify(c) !== before) store.writeJson(controlFile(), c);
+      return r;
+    }, { op: '자동 반영 요청', timeoutMs: 30000 });
+  }
+
+  /** Is 자동 반영 on (as the window last said; on when no window ever said). */
+  const enabled = () => readControl().enabled;
+
+  /** The window: its setting, for the MCP server to read. Writes only on a change. */
+  async function setEnabled(on) {
+    if (readControl().enabled === !!on) return;
+    await editControl((c) => { c.enabled = !!on; });
+  }
+
+  /** Something only a window can do: change the setting ('set'), or ask the user before a switch ('apply'). */
+  async function request({ kind, on = null, task = null, why = null, with: withList = [], files = [] }) {
+    const t = task ? s.resolveTask(task).task : null;
+    return editControl((c) => {
+      const same = (x) => OPEN.includes(x.status) && x.kind === kind && (kind === 'set' ? true : x.task === t.id);
+      let it = c.items.find((x) => same(x) && (kind !== 'set' || x.on === !!on));
+      // the other way round, still waiting: the newer wish wins
+      for (const x of c.items.filter((y) => same(y) && y !== it)) Object.assign(x, { status: 'cancelled', reason: '새 요청으로 바뀜', endedAt: now() });
+      if (!it) {
+        it = { id: `${Date.now().toString(36)}-${kind}${t ? `-${t.no}` : ''}`, kind, status: 'queued', at: now() };
+        if (kind === 'set') it.on = !!on;
+        else Object.assign(it, { task: t.id, scope: t.scopeId, no: t.no, title: t.title, why, with: withList, files });
+        c.items.push(it);
+      }
+      return Object.assign({}, it);
+    });
+  }
+
+  function requestItem(id) {
+    const it = readControl().items.find((x) => x.id === id);
+    if (!it) throw new Error(`자동 반영 요청을 찾을 수 없습니다: ${id}`);
+    return it;
+  }
+
+  /** The window: the next request to handle, marked "asking" (one window gets it). A request whose window is gone waits again. */
+  async function claimRequest({ minAgeMs = 0 } = {}) {
+    const alive = (x) => x.status !== 'asking' || store.pidAlive(x.pid);
+    // minAgeMs: a window the user is not looking at leaves a fresh request to the one in front
+    const mine = (x) => x.status === 'queued' && Date.now() - Date.parse(x.at) >= minAgeMs;
+    if (!readControl().items.some((x) => mine(x) || !alive(x))) return null; // polled: no lock, no write
+    return editControl((c) => {
+      for (const x of c.items) if (!alive(x)) { x.status = 'queued'; delete x.pid; }
+      const it = c.items.find(mine);
+      if (!it) return null;
+      Object.assign(it, { status: 'asking', pid: process.pid, askedAt: now() });
+      return Object.assign({}, it);
+    });
+  }
+
+  async function finishRequest(id, patch) {
+    return editControl((c) => {
+      const it = c.items.find((x) => x.id === id);
+      if (!it) return null;
+      Object.assign(it, patch, { endedAt: now() });
+      delete it.pid;
+      return Object.assign({}, it);
+    });
+  }
+
+  /** Wait until a window has dealt with the request (or the time is up: the item as it is, still queued / asking). */
+  async function waitRequest(id, { timeoutSec = 60 } = {}) {
+    const end = Date.now() + Math.max(1, Math.min(600, timeoutSec)) * 1000;
+    for (;;) {
+      const it = requestItem(id);
+      if (!OPEN.includes(it.status) || Date.now() >= end) return it;
+      await store.sleep(500);
+    }
+  }
+
+  /**
+   * What putting the task on the working copy would take, with nothing changed:
+   *   live (it is there) | free (nothing in the way) | tasks (live tasks change the same files: they would go out) |
+   *   local (the user's own local change is in the way: it cannot go in) | excluded (the user took it out) |
+   *   paused (로컬 반영 / 커밋 준비 holds the working copy) | unreadable (the worktree is in a rebase) |
+   *   empty (the task changes nothing yet)
+   */
+  async function plan(ref) {
+    const { scope, task } = s.resolveTask(ref);
+    if (task.status !== 'active') throw new Error('진행 중인 작업만 로컬에 반영할 수 있습니다.');
+    if (s._commitMarker(scope)) return { state: 'paused' };
+    const rec = read(scope);
+    const want = await desired(scope, task);
+    if (!want) return { state: 'unreadable' };
+    if (!want.size) return { state: 'empty' };
+    const c = await collisions(scope, await s.svn(), rec, task.id, want);
+    const all = new Map(s._listTaskFiles(scope).map((t) => [t.id, t]));
+    const withList = c.with.map((x) => (x === 'local' ? { local: true } : { id: x, no: all.get(x) ? all.get(x).no : null, title: all.get(x) ? all.get(x).title : '' }));
+    if (c.with.includes('local')) return { state: 'local', with: withList, files: c.files };
+    if (c.with.length) return { state: 'tasks', with: withList, files: c.files };
+    if (rec.out[task.id] && rec.out[task.id].by === 'user') return { state: 'excluded', with: [], files: [] };
+    return { state: rec.tasks[task.id] ? 'live' : 'free', with: [], files: [] };
+  }
+
+  /**
+   * An agent wants the task on the working copy. Nothing in the way, or the user told it to (`asked`): done here.
+   * Else a switch that takes other tasks out (or puts back a task the user took out) is the user's to allow: a window
+   * asks, and this waits. state: live | off | paused | unreadable | empty | local | queued | asking | rejected | failed
+   */
+  async function applyFor(ref, { asked = false, timeoutSec = 60 } = {}) {
+    const { scope, task } = s.resolveTask(ref);
+    if (!enabled()) return { ok: false, state: 'off' };
+    const p = await plan(task.id);
+    if (['paused', 'unreadable', 'empty', 'local'].includes(p.state)) return Object.assign({ ok: false }, p);
+    if (asked || p.state === 'live' || p.state === 'free') {
+      const wasOut = new Set(Object.keys(read(scope).out));
+      const r = await switchTo(task.id);
+      if (r.paused) return { ok: false, state: 'paused' };
+      if (!r.ok) return { ok: false, state: r.blockedBy && r.blockedBy.with.includes('local') ? 'local' : 'failed', with: r.blockedBy ? r.blockedBy.with : [], files: r.blockedBy ? r.blockedBy.files : [] };
+      const me = r.live.find((x) => x.id === task.id);
+      return { ok: true, state: 'live', files: me.files, tookOut: r.out.filter((x) => x.by === 'switched' && x.with.includes(task.id) && !wasOut.has(x.id)).map((x) => ({ id: x.id, no: x.no, title: x.title })) };
+    }
+    const it = await request({ kind: 'apply', task: task.id, why: p.state, with: p.with, files: p.files });
+    const done = await waitRequest(it.id, { timeoutSec });
+    if (done.status === 'done') return { ok: true, state: 'live', files: done.liveFiles, tookOut: done.tookOut || [], request: done.id };
+    return { ok: false, state: done.status, request: done.id, reason: done.reason || null, with: p.with, files: p.files };
+  }
+
+  /** An agent turns 자동 반영 on or off: a window changes the setting (and takes every task out when off). */
+  async function setFor(on, { timeoutSec = 30 } = {}) {
+    if (enabled() === !!on) return { ok: true, enabled: !!on, changed: false };
+    const it = await request({ kind: 'set', on });
+    const done = await waitRequest(it.id, { timeoutSec });
+    if (done.status === 'done') return { ok: true, enabled: !!on, changed: true };
+    return { ok: false, enabled: enabled(), state: done.status, request: done.id, reason: done.reason || null };
+  }
+
+  return {
+    sync, state, taskState, switchTo, takeBack, clear, desired, _read: read, BASE_REF,
+    enabled, setEnabled, request, requestItem, claimRequest, finishRequest, waitRequest, plan, applyFor, setFor,
+  };
 }
 
 /** The scope's live.json as it is (one small file; null when nothing is live). */
