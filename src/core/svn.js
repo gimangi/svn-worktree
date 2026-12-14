@@ -29,6 +29,12 @@ function tagText(xml, tag) {
   return m ? xmlUnescape(m[1]) : null;
 }
 
+/**
+ * A path as an svn target: svn reads what follows the last '@' as a peg revision ("logo@2x.png": "a peg revision is
+ * not allowed here", and the whole command stops, for every target of it). An '@' at the end means "no peg revision".
+ */
+const peg = (p) => (String(p).includes('@') ? `${p}@` : p);
+
 class Svn {
   constructor(exe) {
     this.exe = exe;
@@ -58,7 +64,7 @@ class Svn {
     let len = 0;
     const flush = async () => {
       if (!batch.length) return;
-      out.push(await this.exec([...args, '--', ...batch], opts));
+      out.push(await this.exec([...args, '--', ...batch.map(peg)], opts));
       batch = [];
       len = 0;
     };
@@ -73,7 +79,7 @@ class Svn {
 
   /** @returns {Promise<{kind:string, path:string, url:string, relativeUrl:string, revision:number, repoRoot:string, uuid:string, wcRoot:string}>} */
   async info(target) {
-    const xml = await this.exec(['info', '--xml', target]);
+    const xml = await this.exec(['info', '--xml', peg(target)]);
     return parseInfo(xml)[0];
   }
 
@@ -91,7 +97,7 @@ class Svn {
     const args = ['status', '--xml', '--ignore-externals'];
     if (verbose) args.push('-v');
     if (noIgnore) args.push('--no-ignore');
-    args.push(target);
+    args.push(peg(target));
     const xml = await this.exec(args);
     return parseStatus(xml);
   }
@@ -111,14 +117,14 @@ class Svn {
 
   /** Pristine (BASE) content in working-copy form (keywords expanded, native eol). */
   async catBase(file) {
-    const r = await this.raw(['cat', '-r', 'BASE', file]);
+    const r = await this.raw(['cat', '-r', 'BASE', peg(file)]);
     if (r.code !== 0) return null;
     return r.stdout;
   }
 
   /** @returns {Promise<Array<{path:string, name:string, value:string}>>} */
   async propgetRecursive(prop, target) {
-    const r = await this.raw(['propget', prop, '-R', '--xml', target]);
+    const r = await this.raw(['propget', prop, '-R', '--xml', peg(target)]);
     if (r.code !== 0) return [];
     const xml = decode(r.stdout);
     const res = [];
@@ -135,7 +141,7 @@ class Svn {
 
   /** Inherited value of a property (from ancestors), e.g. svn:global-ignores. */
   async propgetInherited(prop, target) {
-    const r = await this.raw(['propget', prop, '--show-inherited-props', '--xml', target]);
+    const r = await this.raw(['propget', prop, '--show-inherited-props', '--xml', peg(target)]);
     if (r.code !== 0) return [];
     const xml = decode(r.stdout);
     const vals = [];
@@ -213,4 +219,4 @@ function parseLog(xml) {
   return res;
 }
 
-module.exports = { Svn, parseStatus, parseInfo, parseLog };
+module.exports = { Svn, parseStatus, parseInfo, parseLog, peg };

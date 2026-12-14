@@ -19,7 +19,7 @@ const commitHook = require('./commitHook');
 const projectInstructions = require('./instructions');
 const { decode } = proc;
 const { Git } = require('./git');
-const { Svn, parseStatus } = require('./svn');
+const { Svn, parseStatus, peg } = require('./svn');
 const env = require('./env');
 const store = require('./store');
 const inUse = require('./inUse');
@@ -455,7 +455,7 @@ class Service {
     const git = await this.git(scope);
     const started = Date.now();
     let updateOutput = null;
-    if (svnUpdate) updateOutput = (await svn.exec(['update', '--accept', 'postpone', scope.svnPath])).trim();
+    if (svnUpdate) updateOutput = (await svn.exec(['update', '--accept', 'postpone', peg(scope.svnPath)])).trim();
     const info = await svn.info(scope.svnPath);
     const T = { start: started };
     const lap = (k) => { T[k] = Date.now() - (T._last || T.start); T._last = Date.now(); };
@@ -2303,6 +2303,12 @@ class Service {
         if (earlier) m = await this._merge3(scope, ours, ours, theirs);
       }
       const item = { path: rel, abs, action: m.action, merged: !!m.merged, content: m.content, reason: m.reason, svnStatus: s ? s.item : (ours ? 'normal' : 'none') };
+      // The task's new file is there already, with the task's content, but not versioned (an svn revert left it, it
+      // could not be deleted when it was set aside, someone copied it there): nothing to write, but without svn add
+      // it is missing from the commit. Not listed by svn status = unchanged, or ignored / in an unversioned folder:
+      // only a file the SVN base does not have is added then (svn add --force passes over a versioned file).
+      if (m.action === 'none' && ours !== null && theirs !== null && bufEq(ours, theirs)
+        && (s ? s.item === 'unversioned' : (refRev === base ? reference : await git.blob(base, rel)) === null)) item.addOnly = true;
       if (s && s.changelist && s.changelist !== task.changelist) {
         if (!s.changelist.startsWith('svnwt-')) {
           item.action = 'overlap';
@@ -2409,7 +2415,7 @@ class Service {
       }
     }
     for (const mv of moves) {
-      const r = await svn.raw(['move', '--parents', fromPosix(scope.svnPath, mv.from), fromPosix(scope.svnPath, mv.to)]);
+      const r = await svn.raw(['move', '--parents', peg(fromPosix(scope.svnPath, mv.from)), peg(fromPosix(scope.svnPath, mv.to))]);
       if (r.code !== 0) {
         errors.push(`svn move ${mv.from} -> ${mv.to}: ${decode(r.stderr).trim()}`);
         const src = plan.find((p) => p.path === mv.from);
@@ -2441,6 +2447,8 @@ class Service {
           continue;
         }
         if (p.svnStatus === 'none' || p.svnStatus === 'unversioned') toAdd.push(p.abs);
+      } else if (p.action === 'none' && p.addOnly) {
+        toAdd.push(p.abs);
       } else if (p.action === 'delete') {
         // never delete a path that is the same file (case-insensitive FS) as one we just wrote
         if (plan.some((q) => q !== p && q.action === 'write' && q.path.toLowerCase() === p.path.toLowerCase())) continue;
@@ -3142,7 +3150,7 @@ class Service {
       }
       check();
       step('working copy 전체 diff 저장 (추가 보관본)');
-      try { const d = await svn.raw(['diff', root]); if (d.code === 0 && d.stdout.length) fs.writeFileSync(path.join(dir, 'working-copy.diff'), d.stdout); } catch (_) { /* extra copy only */ }
+      try { const d = await svn.raw(['diff', peg(root)]); if (d.code === 0 && d.stdout.length) fs.writeFileSync(path.join(dir, 'working-copy.diff'), d.stdout); } catch (_) { /* extra copy only */ }
       check();
     } catch (e) {
       // nothing in the working copy was touched yet
@@ -3542,7 +3550,6 @@ class Service {
     const root = scope.svnPath;
     const CHANGED = ['modified', 'added', 'deleted', 'replaced', 'conflicted', 'missing', 'merged'];
     const cur = this.resolveTask(task.id).task;
-    const saved = new Set(m.entries.map((e) => key(e.path)));
     step('이전 반영분 빼기');
     m.phase = 'stashing'; // interrupted from here on: the next start restores everything (like an interrupted 커밋 준비)
     delete m.revs;
@@ -3553,7 +3560,11 @@ class Service {
     const st = await svn.status(root);
     const pend = st.filter((e) => mine.has(key(e.path)) && CHANGED.includes(e.item));
     await this._revertItems(svn, pend);
-    this._removeAdded(pend.filter((x) => x.item === 'added' && !saved.has(key(x.path))));
+    // every file the task added goes, also at a path that was set aside when 커밋 준비 began (자동 반영 had the same
+    // new file there, or the user): what is there now is the task's version, the other one is in the stash. Left
+    // there, unversioned, the apply below found "its" file in place and never ran svn add: the new file was missing
+    // from the commit dialog (or, changed by the new commit, "양쪽에서 새로 추가됨" undid the whole 커밋 준비).
+    this._removeAdded(pend.filter((x) => x.item === 'added'));
     const cl = (await svn.status(root)).filter((e) => e.changelist === task.changelist).map((e) => e.path);
     if (cl.length) await svn.withTargets(['changelist', '--remove'], cl, { okCodes: [1] });
     cur.landed = null;
@@ -3693,7 +3704,7 @@ class Service {
     for (const dst of m.entries.filter((x) => !x.isDir && x.item === 'added' && x.movedFrom)) {
       const src = m.entries.find((x) => x !== dst && x.movedTo && key(x.path) === key(dst.movedFrom) && key(x.movedTo) === key(dst.path));
       if (!src || !fs.existsSync(src.path) || (committed && dst.changelist && dst.changelist === task.changelist)) continue;
-      const r = await svn.raw(['move', '--parents', src.path, dst.path]);
+      const r = await svn.raw(['move', '--parents', peg(src.path), peg(dst.path)]);
       if (r.code !== 0) { errors.push(`svn move ${relPosix(root, src.path)} -> ${relPosix(root, dst.path)}: ${decode(r.stderr).trim()}`); continue; }
       if (dst.copy) fs.writeFileSync(dst.path, fs.readFileSync(dst.copy));
       handled.add(src);
@@ -3742,7 +3753,7 @@ class Service {
       for (const [cl, paths] of groups) {
         for (const p of paths) {
           if (now_.get(key(p)) === cl) continue;
-          const r = await svn.raw(['changelist', cl, p]);
+          const r = await svn.raw(['changelist', cl, peg(p)]);
           if (r.code !== 0) errors.push(`changelist ${cl} ${relPosix(root, p)}: ${decode(r.stderr).trim()}`);
         }
       }
