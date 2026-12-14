@@ -10,6 +10,7 @@
  */
 const path = require('path');
 const fs = require('fs');
+const reads = require('../core/liveRead');
 
 const SKIP_DIRS = new Set(['.git', '.vs', 'bin', 'obj', 'node_modules', 'packages', 'testresults']);
 
@@ -40,22 +41,26 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
 
   /** Watchers for the active tasks' worktrees; a change of the list or of a status syncs the scope whole. */
   function follow() {
-    if (!enabled()) { for (const [id, x] of watchers) { x.w.close(); watchers.delete(id); } return; }
+    if (!enabled()) { for (const [id, x] of watchers) { x.w.close(); watchers.delete(id); reads.watched(id, false); } return; }
     const tasks = activeTasks();
     const sig = tasks.map((t) => `${t.id}:${t.status}:${t.workPath}`).sort().join('|');
     const want = new Map(tasks.map((t) => [t.id, t]));
-    for (const [id, x] of watchers) if (!want.has(id) || want.get(id).workPath !== x.dir) { x.w.close(); watchers.delete(id); }
+    for (const [id, x] of watchers) if (!want.has(id) || want.get(id).workPath !== x.dir) { x.w.close(); watchers.delete(id); reads.watched(id, false); }
     for (const t of tasks) {
       if (watchers.has(t.id) || !t.workPath || !fs.existsSync(t.workPath)) continue;
       try {
         const w = fs.watch(t.workPath, { recursive: true, persistent: false }, (_ev, name) => {
           const segs = String(name || '').toLowerCase().split(/[\\/]/);
+          // what was read of this worktree is old now (git is asked again by the next sync, src/core/liveRead.js);
+          // git's own files tell through the index / HEAD, build outputs start no sync but count as a change
+          if (!name || segs[0] !== '.git') reads.touched(t.id);
           if (name && segs.slice(0, -1).some((x) => SKIP_DIRS.has(x))) return;
           if (name && SKIP_DIRS.has(segs[0])) return;
           mark(t.scopeId, t.id);
         });
-        w.on('error', () => { w.close(); watchers.delete(t.id); });
+        w.on('error', () => { w.close(); watchers.delete(t.id); reads.watched(t.id, false); });
         watchers.set(t.id, { dir: t.workPath, w });
+        reads.watched(t.id, true); // from here on a change in the worktree is seen: an unchanged one is not read with git again
       } catch (e) { log(`자동 반영: worktree 감시 실패 #${t.no}: ${e.message}`); }
     }
     // the list or a status changed (task created, committed, archived, rebased onto a new base…): every scope whole
@@ -335,10 +340,10 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     // a save in a worktree from this window (diff editor): at once, not only through the watcher
     ctx.subscriptions.push(vscode.workspace.onDidSaveTextDocument((doc) => {
       if (!enabled() || doc.uri.scheme !== 'file') return;
-      try { const f = service.findByPath(doc.uri.fsPath); if (f.location === 'worktree') mark(f.scope.id, f.task.id); } catch (_) { /* not ours */ }
+      try { const f = service.findByPath(doc.uri.fsPath); if (f.location === 'worktree') { reads.touched(f.task.id); mark(f.scope.id, f.task.id); } } catch (_) { /* not ours */ }
     }));
     const iv = setInterval(tick, 4000);
-    ctx.subscriptions.push({ dispose: () => { clearInterval(iv); clearTimeout(timer); for (const x of watchers.values()) x.w.close(); watchers.clear(); if (item) item.dispose(); } });
+    ctx.subscriptions.push({ dispose: () => { clearInterval(iv); clearTimeout(timer); for (const [id, x] of watchers) { x.w.close(); reads.watched(id, false); } watchers.clear(); if (item) item.dispose(); } });
     tick();
   }
 

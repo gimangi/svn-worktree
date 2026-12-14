@@ -52,26 +52,10 @@ function createLive(service) {
     if (!task.workPath || !fs.existsSync(task.workPath)) return null;
     const gd = s._wtGitDir(task.workPath);
     if (!gd || ['rebase-merge', 'rebase-apply', 'MERGE_HEAD'].some((f) => fs.existsSync(path.join(gd, f)))) return null;
-    const git = await s.git(scope);
-    const { base } = await s._range(scope, task);
-    const o = { cwd: task.workPath, env: { GIT_OPTIONAL_LOCKS: '0' } };
-    const [d, u] = await Promise.all([
-      git.raw(['diff', '--name-status', '--no-renames', '-z', base, '--'], o),
-      git.raw(['ls-files', '--others', '--exclude-standard', '-z'], o),
-    ]);
-    if (d.code !== 0 || u.code !== 0) return null;
-    const isOut = s._buildOutputMatcher(scope);
-    const out = new Map();
-    const parts = decode(d.stdout).split('\0');
-    for (let i = 0; i + 1 < parts.length; i += 2) {
-      const st = parts[i];
-      const rel = parts[i + 1];
-      if (!st || !rel || isOut(rel)) continue;
-      out.set(rel, { op: st[0] === 'A' ? 'A' : st[0] === 'D' ? 'D' : 'M', src: path.join(task.workPath, ...rel.split('/')) });
-    }
-    for (const rel of decode(u.stdout).split('\0').filter(Boolean)) {
-      if (!isOut(rel)) out.set(rel, { op: 'A', src: path.join(task.workPath, ...rel.split('/')) });
-    }
+    // git only when the worktree or its refs changed since the last read (src/core/liveRead.js)
+    const list = await require('./liveRead').list(s, scope, task, gd, BASE_REF);
+    if (!list) return null;
+    const out = new Map(list.map(([rel, op]) => [rel, { op, src: path.join(task.workPath, ...rel.split('/')) }]));
     // a worktree file that cannot be read (being written): left as it is this time
     for (const [rel, e] of out) {
       if (e.op === 'D') continue;

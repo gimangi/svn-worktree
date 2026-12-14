@@ -189,6 +189,7 @@ test\ui\viewed.js                  # 확인 / 보류 표시: 리뷰 화면, diff
 test\local-apply.js                # 로컬 반영: 빼 두기·그대로 두기·되돌리기, 빌드 찾기 (VS Code 없이)
 test\local-merge.js                # 로컬 반영의 합쳐서 반영: 합치기·충돌·되돌리기·커밋 준비 (VS Code 없이)
 test\live.js                       # 자동 반영: 여러 작업 반영, 충돌·전환, 직접 고친 파일, SVN에서 revert한 파일, 변경이 없을 때 svn 실행 0회, 로컬 반영 중 멈춤 (VS Code 없이)
+test\live-cost.js                  # 자동 반영 비용: 변경이 없으면 git·svn 실행 0회, 고친 작업만 git 2회 (VS Code 없이)
 test\live-ui.js                    # 자동 반영 화면 쪽: worktree 감시, 충돌 알림과 전환, 끄기 (가짜 VS Code)
 test\live-agent.js                 # 자동 반영을 에이전트가 조작: 조회, 전환 확인, 빼기, 켜기·끄기, 창이 없을 때 (가짜 VS Code)
 test\upgrade.js [ref]               # 이전 버전(git ref)이 만든 데이터를 현재 코드가 이어받는지
