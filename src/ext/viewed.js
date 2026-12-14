@@ -11,7 +11,8 @@
  *   becomes 확인됨 by itself (not one with a held block). Review comments of the latest review show at their lines.
  * - a block by hand: 블록 확인 / 블록 보류 / 블록 확인 취소 for the block at the cursor (the blocks of the selection;
  *   else the one on screen nearest to the cursor): Space and Shift+Space (toggles), the title bar, the right-click
- *   menu. A block made unread by hand is not read again while it stays on screen.
+ *   menu. A click on a line number of a block (beside its ✓ / ○ or its band) is Space for that block. A block made
+ *   unread by hand is not read again while it stays on screen.
  * - 커밋 준비 asks once when files are left (only on a task where marks were used).
  */
 const vscode = require('vscode');
@@ -228,7 +229,7 @@ function showBar() {
   const mine = blocks && blocks.right === c.nav.right;
   const b = mine && (blocks.hunks.length > 1 || blocks.held.size) ? ` · 블록 ${blocks.seen.size}/${blocks.hunks.length}${blocks.held.size ? ` · 블록 보류 ${blocks.held.size}` : ''}` : '';
   bar.text = `$(checklist) ${n.ok === n.total ? '모두 확인됨' : `확인 ${n.ok}/${n.total}`}${st === 'hold' && !(mine && blocks.held.size) ? ' · 보류' : st === 'changed' ? ' · 변경됨' : ''}${b}`;
-  bar.tooltip = `#${c.task.no} 남은 파일${n.hold ? ` · 보류 ${n.hold}` : ''}\nAlt+Shift+↓ 다음 안 읽은 블록 · Space 블록 확인/확인 취소 · Shift+Space 블록 보류\nAlt+Enter 파일 확인하고 다음 파일 · Alt+Shift+Enter 파일 보류`;
+  bar.tooltip = `#${c.task.no} 남은 파일${n.hold ? ` · 보류 ${n.hold}` : ''}\nAlt+Shift+↓ 다음 안 읽은 블록 · Space, 줄 번호 클릭 블록 확인/확인 취소 · Shift+Space 블록 보류\nAlt+Enter 파일 확인하고 다음 파일 · Alt+Shift+Enter 파일 보류`;
   bar.show();
 }
 
@@ -366,12 +367,12 @@ const BLOCK_DONE = { ok: '블록 확인', hold: '블록 보류', null: '블록 �
  * (package.json: 블록 확인 ↔ 블록 확인 취소, 블록 보류 ↔ 블록 보류 풀기). A block made
  * unread stays unread while on screen; the file follows (확인됨 when every block is read, 보류 with a held block).
  */
-async function setBlocksInDiff(state) {
+async function setBlocksInDiff(state, only) {
   const c = shown && shown.c;
   const b = blocks;
   if (!c || !b || c.task.id !== b.taskId || c.f.path !== b.f.path) return;
   if (c.task.status === 'archived') { vscode.window.showInformationMessage('보관한 작업에는 확인 표시를 할 수 없습니다.'); return; }
-  const ts = targetBlocks();
+  const ts = only || targetBlocks();
   if (!ts.length) { vscode.window.setStatusBarMessage(b.hunks.length ? '화면에 변경 블록이 없습니다.' : '변경 블록이 없습니다.', 3000); return; }
   const ids = ts.map(hunkKey);
   const was = ids.map(stateOfBlock);
@@ -386,6 +387,65 @@ async function setBlocksInDiff(state) {
   const at = ts.map((h) => { const [x, y] = hunkLines(h); return x === y ? `${x}` : `${x}-${y}`; }).join(', ');
   vscode.window.setStatusBarMessage(`${!next && was.every((x) => x === 'hold') ? '블록 보류 풀기' : BLOCK_DONE[next]} · ${at}줄`, 3000);
   if (!markRead()) changed(b.taskId);
+}
+
+// ------------------------------------------------------------------ a block by a click on its line number
+// A click on the ✓ / ○ itself never reaches an extension (VS Code has no event for the icon column). A click on the
+// line number beside it does, as a selection: that one whole line, made by the mouse in a single step. A triple
+// click on the code ends in the same selection, but through a caret (and a word) on that line just before.
+const CLICK_AGAIN_MS = 500; // the same press may select the line again (the mouse moved a little)
+const TRIPLE_MS = 700;
+let lastCaret = null; // { u, line, t }: the last mouse selection that was not one whole line
+let numClick = null; // { u, line, t, h, was }: the block toggled by the last click on a line number
+let caretTimer = null;
+
+/** The line (0-based) a selection covers as a whole, the way a click on its line number selects it; -1 = not that. */
+function wholeLine(ed, sels) {
+  if (sels.length !== 1 || sels[0].isEmpty || sels[0].start.character !== 0) return -1;
+  const { start, end } = sels[0];
+  if (end.line === start.line + 1 && end.character === 0) return start.line;
+  // the last line has no line after it
+  return end.line === start.line && start.line === ed.document.lineCount - 1 && end.character === ed.document.lineAt(start.line).text.length ? start.line : -1;
+}
+
+/** The line stays selected after the click: a caret instead, so the next click on the same number is seen again. */
+function caretSoon(ed, line) {
+  clearTimeout(caretTimer);
+  caretTimer = setTimeout(() => {
+    try { if (wholeLine(ed, ed.selections) === line) ed.selection = new vscode.Selection(line, 0, line, 0); } catch (_) { /* editor closed */ }
+  }, CLICK_AGAIN_MS);
+}
+
+/** A click on a line number of a block: 블록 확인 ↔ 블록 확인 취소 (what Space does). Read-only diff only. */
+function onMouseSelection(e) {
+  if (e.kind !== vscode.TextEditorSelectionChangeKind.Mouse || !blocks || !blocks.hunks.length) return;
+  const ed = e.textEditor;
+  const u = ed.document.uri.toString();
+  if ((u !== blocks.right && u !== blocks.left) || vscode.Uri.parse(blocks.right).scheme === 'file') return; // edit mode: a plain selection
+  const now = Date.now();
+  const line = wholeLine(ed, e.selections);
+  if (line < 0) {
+    const s = e.selections[0];
+    // dragged on from the number just clicked (several lines selected): that was a selection, not a click
+    if (numClick && numClick.u === u && now - numClick.t < 3000 && e.selections.length === 1 && s.start.line <= numClick.line && s.end.line > numClick.line && s.end.line - s.start.line > 1) {
+      const { h, was } = numClick;
+      numClick = null;
+      clearTimeout(caretTimer);
+      setBlocksInDiff(was === 'todo' ? null : was, [h]);
+      return;
+    }
+    lastCaret = { u, line: s.active.line, t: now };
+    return;
+  }
+  if (lastCaret && lastCaret.u === u && lastCaret.line === line && now - lastCaret.t < TRIPLE_MS) return; // a triple click on the code
+  if (numClick && numClick.u === u && numClick.line === line && now - numClick.t < CLICK_AGAIN_MS) { caretSoon(ed, line); return; }
+  const left = u === blocks.left && u !== blocks.right;
+  const h = blocks.hunks.find((x) => { const [a, b] = sideLines(x, left); return a <= line + 1 && line + 1 <= b; });
+  if (!h) return;
+  const was = stateOfBlock(hunkKey(h));
+  numClick = { u, line, t: now, h, was };
+  caretSoon(ed, line);
+  setBlocksInDiff(was === 'ok' ? null : 'ok', [h]);
 }
 
 /** In the diff: mark the file 확인 / 보류 (or take the mark off). A new mark moves on to the next open file. */
@@ -522,6 +582,7 @@ function register(ctx, reg, lend) {
   let selTimer = null;
   ctx.subscriptions.push(vscode.window.onDidChangeTextEditorSelection((e) => {
     if (!blocks) return;
+    try { onMouseSelection(e); } catch (_) { /* the click stays a selection */ }
     const u = e.textEditor.document.uri.toString();
     if (u !== blocks.right && u !== blocks.left) return;
     clearTimeout(selTimer);

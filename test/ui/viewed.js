@@ -7,7 +7,8 @@ require('../hide-windows');
  * 1. Review: a mark column; clicking a mark / Space = 확인, H = 보류; "확인 n/N" and the bar.
  * 2. Diff, by change block: a block on screen for a moment is read (✓ beside it); Alt+↓ and scrolling read the
  *    next ones; the file becomes 확인됨 by itself with its last block, not a held file. A block by hand: Space
- *    확인 ↔ 확인 취소 (not read again while on screen), Shift+Space 보류 (the file is 보류), the right-click menu,
+ *    확인 ↔ 확인 취소 (not read again while on screen), a click on its line number the same (not a triple click on
+ *    the code, not a drag over line numbers), Shift+Space 보류 (the file is 보류), the right-click menu,
  *    the title bar buttons following the block at the cursor. Alt+Enter on a marked file takes its 확인 off and
  *    makes its blocks unread; on an open file it marks it and moves on.
  * 3. A new commit to one block of a marked file: 변경됨 (no separate link); in the file's diff the other blocks stay
@@ -167,6 +168,15 @@ async function main() {
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...k });
     await sleep(300);
   };
+  /** The middle of line number n in the diff's right side. */
+  const lineNo = (n) => d.eval(`(() => { const e = [...document.querySelectorAll('.monaco-diff-editor .editor.modified .margin .line-numbers')].find((x) => x.textContent.trim() === '${n}' && x.getBoundingClientRect().width > 0); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`);
+  const clickAt = async (p) => {
+    if (!p) throw new Error('nothing to click');
+    await d.mouse('mouseMoved', p.x, p.y);
+    await sleep(80);
+    await d.mouse('mousePressed', p.x, p.y);
+    await d.mouse('mouseReleased', p.x, p.y);
+  };
   /** Right-click on the first line of the diff's right side: the labels of the context menu. */
   const contextMenu = async () => {
     const b = await editorBox();
@@ -275,6 +285,28 @@ async function main() {
     await space();
     st = await untilStatus(/확인 2\/4/, 'Space again: 블록 확인, the file 확인됨');
     check('Space again: 블록 확인, the file is 확인됨 again', /확인 2\/4/.test(st), st);
+    // a click on the line number beside the ✓: the same as Space for that block, and again to put it back
+    await clickAt(await lineNo(1));
+    st = await untilStatus(/확인 1\/4/, 'click on the line number: 블록 확인 취소').catch((e) => e.message);
+    g = await untilGutter((x) => x.unread >= 1);
+    await shot('2-number-click');
+    await sleep(2000);
+    const stayed = await marksBar();
+    check('a click on the line number beside the ✓: 블록 확인 취소 (○), it stays unread on screen', /확인 1\/4/.test(st) && /확인 1\/4/.test(stayed) && g.unread >= 1 && g.read === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
+    await clickAt(await lineNo(1));
+    st = await untilStatus(/확인 2\/4/, 'click on the line number again: 블록 확인').catch((e) => e.message);
+    g = await untilGutter((x) => x.read >= 1);
+    check('a click on the same line number again: 블록 확인 (✓), the file is 확인됨 again', /확인 2\/4/.test(st) && g.read >= 1 && g.unread === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
+    // a triple click on the code selects the same whole line: not a click on the number
+    await sleep(800);
+    {
+      const b = await editorBox();
+      await d.mouse('mouseMoved', b.x + 60, b.y + 8);
+      for (const n of [1, 2, 3]) { await d.mouse('mousePressed', b.x + 60, b.y + 8, 'left', n); await d.mouse('mouseReleased', b.x + 60, b.y + 8, 'left', n); }
+    }
+    await sleep(1500);
+    st = await marksBar();
+    check('a triple click on the code (the same selection) changes nothing', /확인 2\/4/.test(st) && /select|선택/.test(await status()), st);
     await space(true);
     st = await untilStatus(/보류/, 'Shift+Space: 블록 보류');
     g = await untilGutter((x) => x.held >= 1);
@@ -335,6 +367,21 @@ async function main() {
     check('after the file is marked by itself the diff keeps the keyboard (Alt+↑ moves on)', ln === '3', `Ln ${ln} · focus ${focusAfter}`);
     check('scrolling to the last block: read, and the file becomes 확인됨', /확인 2\/4/.test(st) && acts.includes('블록 확인 취소') && g.read >= 1 && g.unread === 0, `${st} · ✓ ${g.read} ○ ${g.unread}`);
     await shot('2-all-blocks');
+    // dragging over line numbers from a block is a selection of lines: the block is as it was
+    {
+      const from = await lineNo(3);
+      const to = await lineNo(6);
+      await d.mouse('mouseMoved', from.x, from.y);
+      await d.mouse('mousePressed', from.x, from.y);
+      await sleep(150);
+      for (let i = 1; i <= 4; i++) { await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x, y: from.y + ((to.y - from.y) * i) / 4, button: 'left', buttons: 1 }); await sleep(60); }
+      await d.mouse('mouseReleased', to.x, to.y);
+      await sleep(1500);
+      st = await marksBar();
+      g = await gutter();
+      const sel = await status();
+      check('dragging over line numbers from a block selects the lines, the block stays read', /확인 2\/4/.test(st) && g.read >= 1 && g.unread === 0 && /select|선택/.test(sel), `${st} · ✓ ${g.read} ○ ${g.unread} · ${(/Ln[^|]*/.exec(sel) || [''])[0]}`);
+    }
 
     // a held file is not marked by reading it
     await backToReview();
