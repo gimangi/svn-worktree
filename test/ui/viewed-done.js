@@ -2,15 +2,17 @@
 require('../hide-windows');
 /**
  * The end of a second look: every file was 확인됨, the agent changed something after a review comment, and the user
- * reads what changed in the diff. Once everything is read again the diff says so and the next Alt+↓ asks
- * "모두 확인했습니다" (test/ui/viewed.js has the marks themselves and the question after going around all files).
+ * reads what changed in the diff. The moment everything is read again "모두 확인했습니다" comes up in the diff
+ * (test/ui/viewed.js has the marks themselves and the question after going around all files).
  *   Code.exe (ELECTRON_RUN_AS_NODE=1) test\ui\viewed-done.js
  *
- * 1. A commit to one block of a marked file, read with Alt+Shift+↓: the status bar says 모두 확인했습니다, nothing is
- *    asked by itself; the next Alt+↓ asks at once (not after going around the files), once.
+ * 1. A commit to one block of a marked file, read with Alt+Shift+↓: "모두 확인했습니다" at once (not after going
+ *    around the files); Alt+↓ takes it away and moves on, and it is not asked again.
  * 2. The diff stays in front while the agent works: an uncommitted change to a file 확인됨 is an unread block (not
- *    one the mark covers); the commit shows in the diff without leaving it; a block read before its commit counts,
- *    also when the commit was made with git itself (no event: seen at the next move in the diff).
+ *    one the mark covers); the commit shows in the diff without leaving it, read with Alt+Shift+↑: asked at once.
+ *    A block read before its commit counts: the commit completes the task while nobody moves in the diff, so the
+ *    status bar says 모두 확인했습니다 and the next Alt+↓ asks (no list under someone typing elsewhere). Also when
+ *    the commit was made with git itself (no event: seen at the next move in the diff).
  * 3. A file 변경됨 with nothing left to read (the commit took a block away), not in front: Alt+Shift+↓ marks it
  *    and asks.
  * 4. The last block confirmed by hand (Space): asked at once; Enter closes the review.
@@ -217,15 +219,11 @@ async function main() {
     await d.key('ArrowDown', { alt: true, shift: true });
     let at = await untilLn(75);
     st = await safe(untilStatus(/모두 확인됨/, 'the changed block read: every file 확인됨', 10000));
-    let all = await status();
-    let asked = await pick();
-    await shot('1-read');
-    check('the changed block read (Alt+Shift+↓): the status bar says 모두 확인했습니다, nothing is asked by itself', at === 75 && /모두 확인됨/.test(st) && /모두 확인했습니다/.test(all) && asked === '', `Ln ${at} · ${st} · ${asked}`);
-    await d.key('ArrowDown', { alt: true });
-    asked = await untilPick();
+    let all = '';
+    let asked = await untilPick();
     at = await lnNow();
     await shot('1-asked');
-    check('the next Alt+↓: "모두 확인했습니다" at once, 리뷰 닫기 first (the diff stays where it is)', DONE.test(asked) && at === 75 && /long\.cpp/.test(await diffTab()), `${asked} · Ln ${at}`);
+    check('the changed block read (Alt+Shift+↓): "모두 확인했습니다" comes up in the diff at once, 리뷰 닫기 first', at === 75 && /모두 확인됨/.test(st) && DONE.test(asked) && /long\.cpp/.test(await diffTab()), `Ln ${at} · ${st} · ${asked}`);
     await d.key('ArrowDown', { alt: true });
     at = await untilLn(145);
     asked = await untilPick(false);
@@ -252,9 +250,8 @@ async function main() {
     await d.key('ArrowUp', { alt: true, shift: true });
     at = await untilLn(3);
     st = await safe(untilStatus(/모두 확인됨/, 'read: every file 확인됨', 10000));
-    await d.key('ArrowDown', { alt: true });
     asked = await untilPick();
-    check('Alt+Shift+↑ to it, read, Alt+↓: "모두 확인했습니다"', at === 3 && /모두 확인됨/.test(st) && DONE.test(asked), `Ln ${at} · ${st} · ${asked}`);
+    check('Alt+Shift+↑ to it, read: "모두 확인했습니다" at once', at === 3 && /모두 확인됨/.test(st) && DONE.test(asked), `Ln ${at} · ${st} · ${asked}`);
     await d.key('Escape');
     await untilPick(false);
     // the block on screen while the agent changes and commits it: read before its commit
@@ -277,7 +274,7 @@ async function main() {
     all = await status();
     asked = await pick();
     await shot('2-watched');
-    check('a block read on screen before its commit: the file is 확인됨 again once it is committed, and the diff says 모두 확인했습니다', at === 3 && g.unread === 0 && /모두 확인됨/.test(st) && /모두 확인했습니다/.test(all) && asked === '', `Ln ${at} · ✓ ${g.read} ○ ${g.unread} · ${st} · ${asked}`);
+    check('a block read on screen before its commit: 확인됨 again once it is committed; nobody moved in the diff, so the status bar says 모두 확인했습니다 and nothing comes up', at === 3 && g.unread === 0 && /모두 확인됨/.test(st) && /모두 확인했습니다/.test(all) && asked === '', `Ln ${at} · ✓ ${g.read} ○ ${g.unread} · ${st} · ${asked}`);
     await d.key('ArrowDown', { alt: true });
     asked = await untilPick();
     check('then Alt+↓ asks', DONE.test(asked), asked);
@@ -293,10 +290,11 @@ async function main() {
     at = await untilLn(75);
     const now3 = (await svc.taskInfo(task.id, { checkSvn: false })).files;
     for (let i = 0; i < 48 && viewedCore.summary(now3, viewedCore.read(svc, task.id)).by[LONG].state !== 'ok'; i++) await sleep(250);
-    all = await status();
-    await d.key('ArrowDown', { alt: true });
-    asked = await untilPick();
-    check('a commit made with git itself: the file is 확인됨 again at the next move in the diff, then Alt+↓ asks', at === 75 && /모두 확인했습니다/.test(all) && DONE.test(asked), `Ln ${at} · ${all.split(' | ').filter((x) => /확인/.test(x)).join(' + ')} · ${asked}`);
+    // completed by that move: asked at once (on a slow machine the move may be too long ago by then: the next Alt+↓)
+    asked = await untilPick(true, 10);
+    const byItself = !!asked;
+    if (!asked) { await d.key('ArrowDown', { alt: true }); asked = await untilPick(); }
+    check('a commit made with git itself: the file is 확인됨 again at the next move in the diff, and "모두 확인했습니다"', at === 75 && DONE.test(asked), `Ln ${at} · ${byItself ? 'at once' : 'after Alt+↓'} · ${asked}`);
     await d.key('Escape');
     await untilPick(false);
 

@@ -150,7 +150,8 @@ async function main() {
   };
   const editorBox = () => d.eval(`(() => { const e = [...document.querySelectorAll('.monaco-diff-editor .editor.modified .view-lines')].find((x) => x.getBoundingClientRect().width > 0); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.left, y: b.top, w: b.width, h: b.height }; })()`);
   const focusDiff = async () => {
-    const b = await editorBox();
+    let b = await editorBox();
+    for (let i = 0; i < 40 && !b; i++) { await sleep(250); b = await editorBox(); } // a diff that is still being drawn
     if (!b) throw new Error('modified editor not found');
     await d.mouse('mouseMoved', b.x + 60, b.y + 8);
     await d.mouse('mousePressed', b.x + 60, b.y + 8);

@@ -9,8 +9,10 @@
  *   scroll, minimap alike): a ✓ beside its first line and a green band beside its other lines (○ and amber while
  *   it is not, ‖ and purple while held), the same colours in the scroll bar. A file whose blocks are all read
  *   becomes 확인됨 by itself (not one with a held block). Review comments of the latest review show at their lines.
- * - the end: when that was the task's last file the status bar says 모두 확인했습니다 and the next Alt+↓ asks
- *   (extension.js offerCloseReview: 리뷰 닫기); a block confirmed by hand asks at once. Never by itself, while reading.
+ * - the end: when that was the task's last file, "모두 확인했습니다" comes up in the diff at once (extension.js
+ *   offerCloseReview: Enter = 리뷰 닫기), however the last block was read (Alt+↓/↑, Alt+Shift+↓/↑, scroll, by hand).
+ *   Only when the user was not moving in the diff (the agent's commit completed it) the status bar says so and the
+ *   next Alt+↓ asks: a list that takes the keyboard must not come up under someone typing in the chat.
  * - a block by hand: 블록 확인 / 블록 보류 / 블록 확인 취소 for the block at the cursor (the blocks of the selection;
  *   else the one on screen nearest to the cursor): Space and Shift+Space (toggles), the title bar, the right-click
  *   menu. A click on a line number of a block (beside its ✓ / ○ or its band) is Space for that block. A block made
@@ -152,12 +154,17 @@ async function followTip() {
   if (!c) return;
   try {
     const r = await rangeOf(c.task.id);
-    if (shown && shown.c === c && r.tip !== c.tip) onDiff();
+    if (shown && shown.c === c && r.tip !== c.tip) onDiff(true);
   } catch (_) { /* task gone */ }
 }
 
-// The task whose last file became 확인됨 in the diff in front, not asked about yet: the next Alt+↓ / Alt+Shift+↓ asks
-// "모두 확인했습니다" (takeDone). Gone when a file is open again or another tab comes in front.
+// When the user last moved in the diff in front (scrolled, stepped, opened it): a file completed within ASK_MS of
+// that was completed by reading.
+let moved = 0;
+const ASK_MS = 2500;
+// The task whose last file became 확인됨 in the diff in front while the user was not moving in it, not asked about
+// yet: the next Alt+↓ / Alt+Shift+↓ asks "모두 확인했습니다" (takeDone). Gone when a file is open again or another
+// tab comes in front.
 let doneTask = null;
 let doneMsg = null; // its status bar message, taken away with it
 function dropDone() {
@@ -173,8 +180,8 @@ function takeDone(taskId) {
 
 /**
  * Every block of the file in front is read: the file becomes 확인됨. Returns true when it was marked now.
- * When that was the last file of the task: byHand (a block confirmed with a key or a click) asks at once, reading
- * leaves it to the next Alt+↓ (a question that comes up while the last block is being read would be in the way).
+ * When that was the last file of the task: "모두 확인했습니다" at once (byHand: a block confirmed with a key or a
+ * click; else the user moved in the diff a moment ago), or left to the next Alt+↓ (see the top of the file).
  */
 function markRead(byHand = false) {
   const b = blocks;
@@ -189,8 +196,7 @@ function markRead(byHand = false) {
     all = n.ok === n.total;
   } catch (_) { return false; /* read-only home */ }
   if (!all) vscode.window.setStatusBarMessage(`$(pass) ${path.posix.basename(c.f.path)} 확인됨`, 4000);
-  else if (byHand) api.offerDone(c.task.id);
-  else {
+  else if (byHand || (Date.now() - moved < ASK_MS && vscode.window.state.focused)) { dropDone(); api.offerDone(c.task.id); } else {
     dropDone();
     doneTask = c.task.id;
     doneMsg = vscode.window.setStatusBarMessage(`$(pass-filled) #${c.task.no} 모두 확인했습니다 · Alt+↓ 리뷰 닫기`, 8000);
@@ -217,7 +223,7 @@ async function settle(taskId, files) {
 function onScroll(e) {
   if (!blocks) return;
   const u = e.textEditor.document.uri.toString();
-  if (u === blocks.right || u === blocks.left) blockContext(); // the block nearest to the cursor may be another one now
+  if (u === blocks.right || u === blocks.left) { moved = Date.now(); blockContext(); } // the block nearest to the cursor may be another one now
   if (u !== blocks.right) return;
   // a block taller than the screen cannot stay on it: its lines count as they pass
   if (blocks.hunks.length) addVisible(e.textEditor, 'tall');
@@ -294,9 +300,13 @@ function showBar() {
   bar.show();
 }
 
-/** Context keys, status bar, blocks and "last looked at" for the diff in front. Called whenever the active tab changes. */
-async function onDiff() {
+/**
+ * Context keys, status bar, blocks and "last looked at" for the diff in front. Called whenever the active tab changes.
+ * background: not something the user did in the diff (an event, the file changed on disk).
+ */
+async function onDiff(background = false) {
   if (!api) return;
+  if (background !== true) moved = Date.now();
   const my = ++seq;
   let c = null;
   try { c = await current(); } catch (_) { /* task gone */ }
@@ -342,7 +352,7 @@ function changed(taskId) {
 
 /** Something happened to the tasks (a commit of the agent …): the diff in front reads its file's state again. */
 function follow() {
-  if (shown) onDiff();
+  if (shown) onDiff(true);
 }
 
 /** Why a file is held: asked when it is put on hold (Esc = not held). */
@@ -661,7 +671,7 @@ function register(ctx, reg, lend) {
   ctx.subscriptions.push(vscode.workspace.onDidChangeTextDocument((e) => {
     if (!blocks || e.document.uri.toString() !== blocks.right) return;
     clearTimeout(docTimer);
-    docTimer = setTimeout(() => onDiff(), 1000);
+    docTimer = setTimeout(() => onDiff(true), 1000);
   }));
   // the diff came back into view (another tab was in front): draw its blocks again
   ctx.subscriptions.push(vscode.window.onDidChangeVisibleTextEditors(() => { if (blocks && rightEditor()) { drawBlocks(); if (shown) drawComments(shown.c); } }));
