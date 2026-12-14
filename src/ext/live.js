@@ -163,7 +163,7 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     if (a === '빌드 로그') vscode.commands.executeCommand('vscode.open', vscode.Uri.file(b.logFile));
   }
 
-  async function syncNow(scopeId, ids = null, { deep = !ids } = {}) {
+  async function syncNow(scopeId, ids = null, { deep = false } = {}) {
     try { const r = await live.sync(scopeId, { tasks: ids, deep }); if (r.changed) { refreshAll(); update(); } } catch (e) { log(`자동 반영 (${scopeId}): ${e.message}`); }
   }
 

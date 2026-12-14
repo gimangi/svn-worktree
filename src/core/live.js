@@ -8,6 +8,8 @@
  * Record: <scope home>/live.json
  *   tasks: { <id>: { no, since, put, files: { <rel>: { op: 'M'|'A'|'D', hash } }, dirs: [<rel>], held: [<rel>] } }   hash: what was written
  *          put: when the user last put it in (switchTo)
+ *          chk: { wc, off } the last look at svn for reverted files: wc.db then (wcStamp) and the live files that were
+ *               not what was written; while both are the same, svn is not asked again
  *          held: files the user reverted in the working copy (svn revert): not put again until 로컬에 반영 (switchTo)
  *   out:   { <id>: { no, with: [<id>|'local'], files: [<rel>], by: 'conflict'|'switched'|'user', at } }
  *   notified: { <signature>: at }   one notice per collision, whichever window syncs first
@@ -78,6 +80,16 @@ function createLive(service) {
     }
     return out;
   }
+
+  /**
+   * Changes whenever svn writes to the working copy (revert, add, delete, commit, update…): .svn/wc.db. null: not found.
+   * What svn would say about a file can only change when this or the file itself does, so svn status is not started
+   * again while both are the same (a process costs ~100 ms here, and a sync runs after every edit of an agent).
+   */
+  function wcStamp(scope) {
+    try { const st = fs.statSync(path.join(scope.wcRoot || scope.svnPath, '.svn', 'wc.db')); return `${st.mtimeMs}:${st.size}`; } catch (_) { return null; }
+  }
+  const fileStamp = (abs) => { try { const st = fs.statSync(abs); return `${st.mtimeMs}:${st.size}`; } catch (_) { return '-'; } };
 
   /**
    * svn status of these working-copy files, by key (a file not listed is unchanged).
@@ -168,10 +180,11 @@ function createLive(service) {
    * Put the task's desired files on the working copy (it collides with nothing). `prev`: its record so far.
    * A live file the user edited in the working copy is left alone (copied to 보관본 when the task takes it back).
    * A live file the user reverted there (svn revert: back at SVN BASE, an added file unversioned or gone) is held: left
-   * as it is and not put again, until `reput` (로컬에 반영 of the task). `deep`: look for reverted added files too
-   * (their content is still what was written, only svn tells), else only when another file is not as written.
+   * as it is and not put again, until `reput` (로컬에 반영 of the task). svn is asked about the live files only when
+   * it wrote to the working copy since the last look (`stamp`: wcStamp when the sync began) or other files differ
+   * from what was written than then (prev.chk), or with `look` (asked for by the user).
    */
-  async function putIn(scope, svn, task, want, prev, skip, { deep = false, reput = false } = {}) {
+  async function putIn(scope, svn, task, want, prev, skip, { look = false, reput = false, stamp = null } = {}) {
     const root = scope.svnPath;
     const ent = { no: task.no, since: (prev && prev.since) || now(), files: {}, dirs: [...((prev && prev.dirs) || [])] };
     const had = (prev && prev.files) || {};
@@ -189,10 +202,15 @@ function createLive(service) {
     const fresh = [...want.keys()].filter((rel) => (!had[rel] || drop[rel]) && !held.has(rel));
     // live files that are not what was written (edited, or reverted), and the added ones (reverted: unversioned)
     const kept = Object.entries(had).filter(([rel]) => !drop[rel]);
-    const off = kept.filter(([rel, f]) => { const cur = readOrNull(fromPosix(root, rel)); return f.op === 'D' ? cur !== null : hash(cur) !== f.hash; }).map(([rel]) => rel);
-    const check = new Set(off);
-    if (deep || off.length) for (const [rel, f] of kept) if (f.op === 'A') check.add(rel);
+    const off = [];
+    const offRel = new Set();
+    for (const [rel, f] of kept) { const h = hash(readOrNull(fromPosix(root, rel))); if (f.op === 'D' ? h !== null : h !== f.hash) { off.push(`${rel}:${h}`); offRel.add(rel); } }
+    const chk = prev && prev.chk;
+    const known = !look && !reput && (stamp === null ? !off.length : !!chk && chk.wc === stamp && chk.off === off.sort().join('|'));
+    const check = new Set();
+    if (!known) for (const [rel, f] of kept) if (f.op === 'A' || offRel.has(rel)) check.add(rel);
     const st = await statusOf(svn, [...fresh, ...check].map((rel) => fromPosix(root, rel)), { verbose: true });
+    const offNow = []; // live files left as they are, not what was written (the user's edits)
     const reverted = (rel, f, cur) => {
       if (!check.has(rel)) return false;
       const e = st.get(key(fromPosix(root, rel)));
@@ -208,7 +226,7 @@ function createLive(service) {
       let f = had[rel] && !drop[rel] ? had[rel] : null;
       const cur = readOrNull(abs);
       if (held.has(rel)) continue; // reverted in the working copy: stays out
-      if (skip.has(key(abs))) { if (f) ent.files[rel] = f; continue; } // unsaved in an editor: next time
+      if (skip.has(key(abs))) { if (f) { ent.files[rel] = f; if (offRel.has(rel)) offNow.push(`${rel}:unsaved`); } continue; } // unsaved in an editor: next time (svn is asked again then)
       if (f && reverted(rel, f, cur)) {
         if (!reput) {
           held.add(rel);
@@ -219,7 +237,7 @@ function createLive(service) {
         }
         f = null; // put again like a new file
       }
-      if (f && hash(cur) !== f.hash) { ent.files[rel] = f; continue; } // edited in the working copy: the user's now
+      if (f && hash(cur) !== f.hash) { ent.files[rel] = f; offNow.push(`${rel}:${hash(cur)}`); continue; } // edited in the working copy: the user's now
       if (w.op === 'D') {
         if (cur !== null || !f) del.push(abs);
         ent.files[rel] = { op: 'D', hash: null };
@@ -246,12 +264,27 @@ function createLive(service) {
       ent.dirs = ent.dirs.filter((d) => fs.existsSync(fromPosix(root, d)));
     }
     if (held.size) ent.held = [...held].sort();
+    if (known) ent.chk = chk || { wc: stamp, off: '' }; else if (stamp !== null) ent.chk = { wc: stamp, off: offNow.sort().join('|') };
     saved.done();
     return { ent, changed: wrote + add.length + del.length + dropped.length + heldNow };
   }
 
+  const collSeen = new Map(); // scope:task -> { sig, stamp, rest, st } the last svn status of collisions()
+  /**
+   * What the sync itself wrote with svn (add, delete, revert of live files) is no news: everything that was looked at
+   * with wc.db as it was when the sync began (`from`) counts as looked at with wc.db as it is now.
+   * (svn used by someone else in that same moment is missed until svn writes again; a reverted edit is still seen
+   * by its content.)
+   */
+  function sameWc(scope, rec, from) {
+    const to = wcStamp(scope);
+    if (from === null || to === null || from === to) return;
+    for (const e of Object.values(rec.tasks)) if (e.chk && e.chk.wc === from) e.chk.wc = to;
+    for (const [k, c] of collSeen) if (k.startsWith(`${scope.id}:`) && c.stamp === from) collSeen.set(k, { ...c, stamp: to, sig: `${to}${c.rest}` });
+  }
+
   /** Live files of other tasks and local changes of the user among `want`: why the task cannot go in. */
-  async function collisions(scope, svn, rec, id, want) {
+  async function collisions(scope, svn, rec, id, want, stamp = wcStamp(scope)) {
     const owner = new Map();
     for (const [tid, t] of Object.entries(rec.tasks)) if (tid !== id) for (const rel of Object.keys(t.files || {})) owner.set(rel.toLowerCase(), tid);
     // its own live files, and the ones the user reverted (held: not put, so nothing collides)
@@ -264,7 +297,12 @@ function createLive(service) {
       if (o) { withIds.add(o); files.push(rel); } else if (!mine.has(rel.toLowerCase())) unknown.push(rel);
     }
     // a file no live task has there yet: changed locally by the user? (an add over an unversioned file too)
-    const st = await statusOf(svn, unknown.map((rel) => fromPosix(scope.svnPath, rel)));
+    // a task kept out is looked at again with every sync: svn is asked only when it wrote since, or a file changed
+    // (`stamp`: wc.db when the sync began, so that what the sync wrote before it got here is no news either)
+    const sig = stamp === null ? null : `${stamp}|${unknown.map((rel) => `${rel}:${fileStamp(fromPosix(scope.svnPath, rel))}`).join('|')}`;
+    const was = collSeen.get(`${scope.id}:${id}`);
+    const st = sig !== null && was && was.sig === sig ? was.st : await statusOf(svn, unknown.map((rel) => fromPosix(scope.svnPath, rel)));
+    if (sig !== null) collSeen.set(`${scope.id}:${id}`, { sig, stamp, rest: sig.slice(stamp.length), st }); else collSeen.delete(`${scope.id}:${id}`);
     for (const rel of unknown) {
       const e = st.get(key(fromPosix(scope.svnPath, rel)));
       if (!e || !CHANGED.includes(e.item)) continue;
@@ -283,17 +321,18 @@ function createLive(service) {
    * Bring the working copy in line with the worktrees: `tasks` (ids) are read again, null = every active task.
    * `force`: the task the user switches to; the live tasks it collides with are taken out first, and the files of it
    * the user reverted in the working copy are put again.
-   * `deep`: look for reverted added files too (one svn status more per task; default: when every task is read).
+   * `deep`: ask svn about the live files even when nothing seems to have changed (the user asked for the task).
    * A task whose files were all reverted is out like one the user took out (by 'user'), until switchTo.
    * @returns {Promise<{paused?: boolean, live: Array, out: Array, notify: Array, changed: number}>}
    */
-  async function sync(scopeRef, { tasks = null, force = null, deep = !tasks } = {}) {
+  async function sync(scopeRef, { tasks = null, force = null, deep = false } = {}) {
     const scope = s.resolveScope(scopeRef);
     if (s._commitMarker(scope)) return { paused: true, live: [], out: [], notify: [], changed: 0 };
     return s._scopeLock(scope, `${scope.id}: 자동 반영`, async () => {
       if (s._commitMarker(scope)) return { paused: true, live: [], out: [], notify: [], changed: 0 };
       const svn = await s.svn();
       const rec = read(scope);
+      const stamp = wcStamp(scope);
       const all = new Map(s._listTaskFiles(scope).map((t) => [t.id, t]));
       const active = (t) => t && t.status === 'active' && t.workPath && fs.existsSync(t.workPath);
       let changed = 0;
@@ -334,7 +373,7 @@ function createLive(service) {
         if (force === id) {
           // the user picked this one: the live tasks it collides with go out (not when the user's own change is in
           // the way too: it could not go in anyway)
-          const c = await collisions(scope, svn, rec, id, want);
+          const c = await collisions(scope, svn, rec, id, want, stamp);
           for (const o of c.with.includes('local') ? [] : c.with) {
             const files = Object.keys(rec.tasks[o].files || {}).filter((f) => want.has(f)).sort();
             await takeOut(scope, svn, all.get(o) || { id: o, no: rec.tasks[o].no, title: '' }, rec.tasks[o]);
@@ -343,7 +382,7 @@ function createLive(service) {
             changed++;
           }
         }
-        const c = await collisions(scope, svn, rec, id, want);
+        const c = await collisions(scope, svn, rec, id, want, stamp);
         if (c.with.length) {
           if (rec.tasks[id]) { await takeOut(scope, svn, t, rec.tasks[id]); delete rec.tasks[id]; changed++; }
           const was = rec.out[id];
@@ -358,7 +397,7 @@ function createLive(service) {
           if (rec.tasks[id]) { await takeOut(scope, svn, t, rec.tasks[id]); delete rec.tasks[id]; changed++; }
           continue;
         }
-        const r = await putIn(scope, svn, t, want, rec.tasks[id] || null, new Set(store.unsavedFiles().map(key)), { deep: deep || force === id, reput: force === id });
+        const r = await putIn(scope, svn, t, want, rec.tasks[id] || null, new Set(store.unsavedFiles().map(key)), { look: deep || force === id || (stamp === null && !tasks), reput: force === id, stamp });
         changed += r.changed;
         if (!Object.keys(r.ent.files).length && r.ent.held) { // every file reverted by the user: out until 로컬에 반영
           delete rec.tasks[id];
@@ -367,6 +406,7 @@ function createLive(service) {
         }
         rec.tasks[id] = r.ent;
       }
+      sameWc(scope, rec, stamp);
       write(scope, rec);
       if (changed) store.touchEvents({ scope: scope.id, live: changed });
       return { live: liveList(scope, rec, all), out: outList(rec, all), notify, changed };
@@ -444,9 +484,11 @@ function createLive(service) {
     if (s._commitMarker(scope)) throw new Error('로컬 반영 또는 커밋 준비 중에는 뺄 수 없습니다.');
     return s._scopeLock(scope, `${scope.id}: 자동 반영 빼기`, async () => {
       const rec = read(scope);
+      const stamp = wcStamp(scope);
       let stash = null;
       if (rec.tasks[task.id]) { stash = await takeOut(scope, await s.svn(), task, rec.tasks[task.id]); delete rec.tasks[task.id]; }
       rec.out[task.id] = { no: task.no, with: [], files: [], by: 'user', at: now() };
+      sameWc(scope, rec, stamp);
       write(scope, rec);
       store.touchEvents({ scope: scope.id, task: task.id, live: 'out' });
       return { task: task.id, stash };

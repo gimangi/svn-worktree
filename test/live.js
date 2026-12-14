@@ -9,7 +9,18 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const assert = require('assert');
-const { execFileSync } = require('child_process');
+const cp = require('child_process');
+const { execFileSync } = cp;
+
+// the svn processes the service starts (proc.js takes spawn from child_process when it loads): a sync runs after every
+// edit of an agent, so with nothing new in the working copy it must start none
+const svnRuns = [];
+const realSpawn = cp.spawn;
+cp.spawn = function (cmd, args, opts) {
+  if (/^svn(\.exe)?$/i.test(path.basename(cmd))) svnRuns.push((args || []).find((a) => !a.startsWith('-')) || '');
+  return realSpawn.call(this, cmd, args, opts);
+};
+const countSvn = async (fn) => { svnRuns.length = 0; const r = await fn(); return { r, svn: svnRuns.slice() }; };
 
 const ROOT = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'svnwt-live-'));
 process.env.SVNWT_HOME = path.join(ROOT, 'home');
@@ -69,7 +80,12 @@ async function main() {
   r = await live.sync(scope.id);
   assert.strictEqual(r.notify.length, 0, 'told once');
   assert.strictEqual(r.changed, 0);
-  ok('a sync with nothing new changes nothing and tells nothing again');
+  // the task kept out and the added files are looked at with every sync: svn only while something is new
+  let c = await countSvn(() => live.sync(scope.id));
+  assert.deepStrictEqual(c.svn, [], 'every task, nothing new: no svn process');
+  c = await countSvn(() => live.sync(scope.id, { tasks: [T1.id] }));
+  assert.deepStrictEqual(c.svn, [], 'one task, nothing new: no svn process');
+  ok('a sync with nothing new changes nothing, tells nothing again and starts no svn');
 
   // 2) the agent goes on in the worktree
   W(tw(T1, 'A.cs'), 'A one v2\r\n');
@@ -101,6 +117,10 @@ async function main() {
   W(tw(T2, 'B.cs'), 'B two v2\r\n');
   r = await live.sync(scope.id, { tasks: [T2.id] });
   assert.strictEqual(R(f('B.cs')), 'B by hand\r\n');
+  W(tw(T2, 'B.cs'), 'B two v3\r\n');
+  c = await countSvn(() => live.sync(scope.id, { tasks: [T2.id] }));
+  assert.deepStrictEqual(c.svn, [], 'the hand edit was looked at once: svn is not asked with every edit of the agent');
+  assert.strictEqual(R(f('B.cs')), 'B by hand\r\n');
   const tb = await live.takeBack(T2.id);
   assert.strictEqual(R(f('B.cs')), 'B.cs base\r\n');
   assert.strictEqual(R(f('C.cs')), 'C.cs base\r\n');
@@ -121,6 +141,14 @@ async function main() {
   assert.deepStrictEqual(o4.with, ['local']);
   assert.strictEqual(R(f('D.cs')), 'D mine\r\n');
   assert(r.notify.some((x) => x.task === T4.id && x.with[0].local));
+  c = await countSvn(() => live.sync(scope.id));
+  assert.deepStrictEqual(c.svn, [], 'a task kept out by a local change: svn is not asked again while nothing changed');
+  W(f('D.cs'), 'D mine v2\r\n');
+  c = await countSvn(() => live.sync(scope.id));
+  assert.deepStrictEqual(c.svn, ['status'], 'the local change changed: asked once');
+  assert.deepStrictEqual(c.r.out.find((x) => x.id === T4.id).with, ['local']);
+  W(f('D.cs'), 'D mine\r\n');
+  r = await live.sync(scope.id);
   r = await live.switchTo(T4.id);
   assert(!r.ok && r.blockedBy.with[0] === 'local');
   assert.strictEqual(R(f('A.cs')), 'A three\r\n', 'nothing taken out for a switch that cannot happen');
@@ -200,6 +228,25 @@ async function main() {
   r = await live.switchTo(T2.id);
   assert(!fs.existsSync(f('C.cs')) && !live.taskState(T2.id).held);
   assert.strictEqual(R(f('B.cs')), 'B by hand again\r\n', 'a hand edit is not overwritten by 로컬에 반영');
+  // svn is asked when svn wrote (the reverts above) or a live file differs: once per task, then not again
+  c = await countSvn(() => live.sync(scope.id));
+  assert(c.svn.every((x) => x === 'status') && c.svn.length <= 2, JSON.stringify(c.svn));
+  c = await countSvn(() => live.sync(scope.id));
+  assert.deepStrictEqual(c.svn, [], 'after the reverts were seen: no svn process');
+  // what the sync writes with svn itself (svn add of a new file) is no news for the other tasks
+  W(tw(T1, 'Sub/New3.cs'), 'new three\r\n');
+  c = await countSvn(() => live.sync(scope.id, { tasks: [T1.id] }));
+  assert.deepStrictEqual(c.svn, ['status', 'status', 'add'], JSON.stringify(c.svn)); // in the way of a local change? versioned? then the add
+  c = await countSvn(() => live.sync(scope.id));
+  assert.deepStrictEqual(c.svn, [], 'the sync\'s own svn add does not make svn be asked about every task again');
+  fs.unlinkSync(tw(T1, 'Sub/New3.cs'));
+  r = await live.sync(scope.id, { tasks: [T1.id] });
+  // a revert of an added file alone (the file stays as it was, only svn knows): seen by the next sync of any kind
+  svn('revert', f('Sub/New1.cs'));
+  c = await countSvn(() => live.sync(scope.id, { tasks: [T1.id] }));
+  assert.deepStrictEqual(live._read(scope).tasks[T1.id].held, ['Web/Sub/New1.cs'], JSON.stringify(c.svn));
+  r = await live.switchTo(T1.id);
+  assert(r.ok && !live.taskState(T1.id).held);
   ok('some files reverted by hand: held until 로컬에 반영, a hand edit stays the user\'s');
 
   // 10) clear: only the user's change is left
