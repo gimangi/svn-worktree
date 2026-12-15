@@ -94,8 +94,9 @@ async function main() {
   const panels = [];
   const ran = [];
   const subs = [];
+  const live = createLive(s);
   const ui = createLiveUi({
-    vscode, service: s, live: createLive(s), refreshAll: () => {}, log: () => {}, output: { appendLine() {}, show() {} },
+    vscode, service: s, live, refreshAll: () => {}, log: () => {}, output: { appendLine() {}, show() {} },
     withCancel: (_t, fn) => fn({}), unlessStale: (q, gone) => Promise.resolve(q).then((a) => (a && !gone(a) ? a : undefined)), openTaskFile: async (id, rel) => { ran.push(['diff', id, rel]); return true; },
   });
 
@@ -152,7 +153,7 @@ async function main() {
   assert.deepStrictEqual(ran[ran.length - 1], ['diff', T1.id, 'Web/A.cs']);
   // the page itself: drawn from what was sent, with a stand-in for the DOM
   {
-    const root = { innerHTML: '', addEventListener() {} };
+    const root = { innerHTML: '', addEventListener() {}, querySelectorAll: () => [] };
     const listeners = [];
     const g = global;
     const keep = [g.acquireVsCodeApi, g.document, g.window, g.setInterval];
@@ -224,6 +225,31 @@ async function main() {
   assert.strictEqual(R(f('C.cs')), 'C mine\r\n');
   assert.strictEqual(shown().note.text, 'C.cs: 내 변경으로 되돌렸습니다.');
   ok('a file the user changed locally stays the user\'s; picked for a task and back on the screen');
+
+  // 4b) collisions while a notice is still up: kept, then one notice for all of them
+  {
+    const T3 = await s.createTask(scope.id, { title: 'three' });
+    const T4 = await s.createTask(scope.id, { title: 'four' });
+    note2.answer(undefined); // the notice of step 4 was still up
+    asked.length = 0;
+    W(tw(T3, 'B.cs'), 'B three\r\n');
+    const first = await until('a notice', () => asked.find((x) => x.message.startsWith(`#${T3.no}: #${T2.no} 작업과 겹치는 파일 1개`)));
+    W(tw(T4, 'B.cs'), 'B four\r\n');
+    W(tw(T4, 'D.cs'), 'D four\r\n');
+    await until('D.cs of #4 is in', () => fs.existsSync(f('D.cs')) && R(f('D.cs')) === 'D four\r\n');
+    W(tw(T3, 'D.cs'), 'D three\r\n');
+    await until('both wait', () => { const a = live.taskState(T3.id); const b = live.taskState(T4.id); return a && a.wait === 2 && b && b.wait === 1; });
+    await sleep(500);
+    assert.strictEqual(asked.length, 1, JSON.stringify(asked.map((x) => x.message)));
+    first.answer(undefined);
+    const many = await until('one notice for the rest', () => asked.find((x) => x.message.startsWith('작업 2개')));
+    assert.strictEqual(many.message, `작업 2개(#${T3.no}, #${T4.no})에 다른 작업이나 로컬 변경과 겹치는 파일이 있습니다. 겹치는 파일 2개는 반영하지 않았습니다.`);
+    assert.deepStrictEqual([many.buttons, asked.length], [['로컬 반영 보기'], 2]);
+    many.answer(undefined);
+    await s.removeTask(T3.id, { force: true });
+    await s.removeTask(T4.id, { force: true });
+  }
+  ok('collisions while a notice is up are kept and told as one notice');
 
   // 5) turned off: every task out, the local change stays
   await vscode.workspace.getConfiguration().update('localApply.live', false);

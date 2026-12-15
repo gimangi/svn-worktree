@@ -4,6 +4,9 @@
  * column per task and one for the user's own local changes; the cell says who has the file there. A file two tasks
  * change is picked here (a click on the waiting cell), a task can be alone on the working copy, taken out or put back.
  *
+ * Many tasks or files: the table scrolls inside its frame, the file names and the task headers stay in place, the
+ * columns get narrow from six tasks on, and *충돌 n* shows the contested files alone.
+ *
  * A webview panel (an editor tab), so it is there in the Agents window too, which has no views and no status bar.
  * Cheap: what it shows comes from live.json and the task files (no process); it is sent only when it changed.
  */
@@ -52,13 +55,20 @@ const CSS = `
   .banner { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; border: 1px solid var(--line); background: var(--vscode-editorWidget-background, transparent); }
   .banner .grow { min-width: 0; }
   .banner.warn { border-color: var(--warn); }
-  .wrap { display: inline-block; max-width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; vertical-align: top; }
-  table { border-collapse: collapse; }
-  th, td { border-bottom: 1px solid var(--line); padding: 6px 10px; text-align: center; vertical-align: middle; }
+  .wrap { display: inline-block; max-width: 100%; max-height: max(260px, calc(100vh - 210px)); overflow: auto; border: 1px solid var(--line); border-radius: 6px; vertical-align: top; }
+  table { border-collapse: separate; border-spacing: 0; }
+  th, td { border-bottom: 1px solid var(--line); padding: 6px 10px; text-align: center; vertical-align: middle; background-color: var(--vscode-editor-background); }
   tr:last-child td { border-bottom: 0; }
-  th { font-weight: 400; vertical-align: top; padding: 10px; min-width: 132px; background: var(--vscode-editorWidget-background, transparent); }
-  th.file, td.file { text-align: left; min-width: 300px; padding-right: 28px; }
-  th.file { vertical-align: bottom; color: var(--muted); }
+  th { font-weight: 400; vertical-align: top; padding: 10px; min-width: 132px; background-color: var(--vscode-editorWidget-background, var(--vscode-editor-background)); position: sticky; top: 0; z-index: 2; }
+  th.file, td.file { text-align: left; min-width: 300px; padding-right: 28px; position: sticky; left: 0; z-index: 1; box-shadow: inset -1px 0 0 var(--line); }
+  th.file { vertical-align: bottom; color: var(--muted); z-index: 3; }
+  table.compact th { min-width: 84px; padding: 8px 6px; }
+  table.compact .th-name { max-width: 96px; }
+  table.compact th.file, table.compact td.file { min-width: 240px; }
+  .filter { display: inline-flex; gap: 4px; margin-left: 10px; }
+  .chip { padding: 0 8px; border-radius: 10px; border: 1px solid var(--line); background: none; color: var(--muted); font-size: .92em; }
+  .chip.on { color: var(--vscode-foreground); border-color: var(--vscode-focusBorder); }
+  .chip.warn.on { color: var(--warn); border-color: var(--warn); }
   th.dim { opacity: .55; }
   th.focus { box-shadow: inset 0 2px 0 var(--c); }
   .th-name { display: inline-flex; align-items: center; gap: 6px; max-width: 190px; background: none; border: 0; padding: 0; font-weight: 600; }
@@ -72,9 +82,9 @@ const CSS = `
   .ib { display: inline-flex; padding: 4px; border-radius: 4px; background: none; border: 1px solid transparent; color: var(--muted); }
   .ib:hover { color: var(--vscode-foreground); background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,.2)); }
   .ib.on { color: var(--c); border-color: var(--c); }
-  tbody tr:hover td { background: var(--vscode-list-hoverBackground); }
-  tr.contested td { background: color-mix(in srgb, var(--warn) 9%, transparent); }
-  tr.contested td.file { box-shadow: inset 3px 0 0 var(--warn); }
+  tr.contested td { background-image: linear-gradient(color-mix(in srgb, var(--warn) 9%, transparent), color-mix(in srgb, var(--warn) 9%, transparent)); }
+  tbody tr:hover td { background-image: linear-gradient(var(--vscode-list-hoverBackground), var(--vscode-list-hoverBackground)); }
+  tr.contested td.file { box-shadow: inset 3px 0 0 var(--warn), inset -1px 0 0 var(--line); }
   .fname { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; background: none; border: 0; padding: 0; text-align: left; }
   .fname:hover b { text-decoration: underline; }
   .fname b { font-weight: 600; white-space: nowrap; }
@@ -116,15 +126,17 @@ function client(ICONS) {
     return m < 1 ? '방금' : m < 60 ? `${m}분 전` : m < 1440 ? `${Math.floor(m / 60)}시간 전` : `${Math.floor(m / 1440)}일 전`;
   };
   let data = null;
+  const only = {}; // scope -> true: the contested files alone
+  const scroll = {}; // scope -> where its table was scrolled to (kept over a redraw)
 
-  function pill(t) {
+  function pill(t, compact) {
     if (t.state === 'live') return `<span class="pill on">반영됨 ${t.in}</span>`;
-    if (t.state === 'part') return `<span class="pill">일부 반영 ${t.in}/${t.total}</span>`;
+    if (t.state === 'part') return `<span class="pill">${compact ? '' : '일부 반영 '}${t.in}/${t.total}</span>`;
     if (t.state === 'wait') return `<span class="pill">대기 ${t.total}</span>`;
     return '<span class="pill off">뺌</span>';
   }
 
-  function head(b, t) {
+  function head(b, t, compact) {
     const d = `data-task="${esc(t.id)}"`;
     const acts = [];
     const alone = b.solo === t.id;
@@ -138,7 +150,7 @@ function client(ICONS) {
     const run = t.agent === 'running' ? icon('spin', 'spin') : t.agent === 'waiting' ? icon('clock') : '';
     return `<th style="${color(t.no)}" class="${t.state === 'out' ? 'dim' : ''}${data.focus === t.id ? ' focus' : ''}">
       <button class="th-name" data-act="openReview" ${d} title="${tip(`#${t.no} ${t.title}`, t.agent === 'running' ? '에이전트 실행 중' : t.agent === 'waiting' ? '명령 승인 대기' : '', '리뷰 열기')}"><span class="sw"></span><span class="tt">#${t.no} ${esc(t.title)}</span>${run}</button>
-      <div>${pill(t)}</div><div class="th-acts">${acts.join('')}</div></th>`;
+      <div>${pill(t, compact)}</div><div class="th-acts">${acts.join('')}</div></th>`;
   }
 
   function cell(b, f, t) {
@@ -163,10 +175,14 @@ function client(ICONS) {
 
   function board(b, many) {
     const on = b.tasks.filter((t) => t.in > 0);
-    const files = b.files.slice().sort((x, y) => (y.contested ? 1 : 0) - (x.contested ? 1 : 0) || x.rel.localeCompare(y.rel));
-    const inFiles = files.filter((f) => f.owner && f.owner !== 'local').length;
-    const contested = files.filter((f) => f.contested).length;
-    const mine = files.some((f) => f.local);
+    const every = b.files.slice().sort((x, y) => (y.contested ? 1 : 0) - (x.contested ? 1 : 0) || x.rel.localeCompare(y.rel));
+    const inFiles = every.filter((f) => f.owner && f.owner !== 'local').length;
+    const contested = every.filter((f) => f.contested).length;
+    if (!contested) only[b.scope] = false;
+    const files = only[b.scope] ? every.filter((f) => f.contested) : every;
+    const compact = b.tasks.length > 5;
+    const filter = contested && every.length > contested ? `<span class="filter"><button class="chip${only[b.scope] ? '' : ' on'}" data-view="all" data-scope="${esc(b.scope)}">전체 ${every.length}</button><button class="chip warn${only[b.scope] ? ' on' : ''}" data-view="contested" data-scope="${esc(b.scope)}">충돌 ${contested}</button></span>` : '';
+    const mine = every.some((f) => f.local);
     const solo = b.solo ? b.tasks.find((t) => t.id === b.solo) : null;
     let h = many ? `<h2>${esc(b.name)}</h2>` : '';
     h += `<div class="top">
@@ -179,7 +195,7 @@ function client(ICONS) {
     if (b.paused) h += `<div class="banner warn">${icon('warning')}<div class="grow">로컬 반영 또는 커밋 준비 중입니다. 끝나면 자동 반영을 이어 갑니다.</div></div>`;
     else if (solo) h += `<div class="banner" style="${color(solo.no)}">${icon('solo')}<div class="grow">#${solo.no} ${esc(solo.title)} 작업만 반영 중입니다.</div><button class="btn primary" data-act="soloOff" data-scope="${esc(b.scope)}" data-wait="1">모두 반영</button></div>`;
     if (!b.tasks.length) return h + '<div class="empty">반영된 작업이 없습니다. worktree에서 변경하면 여기에 표시됩니다.</div>';
-    h += `<div class="wrap"><table><thead><tr><th class="file">파일 ${files.length}개</th>${b.tasks.map((t) => head(b, t)).join('')}${mine ? `<th><span class="th-name" style="cursor:default">${icon('person')}내 변경</span></th>` : ''}</tr></thead><tbody>`;
+    h += `<div class="wrap" data-scope="${esc(b.scope)}"><table class="${compact ? 'compact' : ''}"><thead><tr><th class="file">파일 ${every.length}개${filter}</th>${b.tasks.map((t) => head(b, t, compact)).join('')}${mine ? `<th><span class="th-name" style="cursor:default">${icon('person')}내 변경</span></th>` : ''}</tr></thead><tbody>`;
     for (const f of files) {
       const i = f.rel.lastIndexOf('/');
       const tags = (f.op === 'A' ? '<span class="tag">추가</span>' : f.op === 'D' ? '<span class="tag">삭제</span>' : '') + (f.owner && f.owner !== 'local' && age(f.at) < 60000 ? '<span class="tag new">방금</span>' : '');
@@ -204,7 +220,9 @@ function client(ICONS) {
       }
     }
     if (data.note) h += `<div class="note${data.note.warn ? ' warn' : ''}">${esc(ago(data.note.at))} · ${esc(data.note.text)}</div>`;
+    for (const w of root.querySelectorAll('.wrap')) scroll[w.dataset.scope] = [w.scrollLeft, w.scrollTop];
     root.innerHTML = h;
+    for (const w of root.querySelectorAll('.wrap')) { const at = scroll[w.dataset.scope]; if (at) { w.scrollLeft = at[0]; w.scrollTop = at[1]; } }
   }
 
   window.addEventListener('message', (e) => { // eslint-disable-line no-undef
@@ -214,6 +232,8 @@ function client(ICONS) {
     render();
   });
   root.addEventListener('click', (e) => {
+    const v = e.target.closest('[data-view]');
+    if (v) { only[v.dataset.scope] = v.dataset.view === 'contested'; render(); return; }
     const el = e.target.closest('[data-act]');
     if (!el || body.classList.contains('busy')) return;
     const m = Object.assign({}, el.dataset);

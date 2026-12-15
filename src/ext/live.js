@@ -87,7 +87,7 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
         syncing++;
         try { r = await live.sync(scopeId, { tasks: ids ? [...ids] : null }); } catch (e) { log(`자동 반영 (${scopeId}): ${e.message}`); continue; } finally { syncing--; }
         if (r.changed) { log(`자동 반영 (${scopeId}): ${r.live.map((x) => `#${x.no}${x.wait ? ` (대기 ${x.wait})` : ''}`).join(' ') || '없음'}${r.out.length ? `, 뺌 ${r.out.map((x) => `#${x.no}`).join(' ')}` : ''}`); refreshAll(); }
-        for (const n of r.notify) tell(n).catch((e) => log(`자동 반영 알림: ${e.message}`));
+        notice(r.notify);
       }
       update();
     })();
@@ -100,7 +100,31 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
   const taskOf = (id) => service.resolveTask(id).task;
   const after = () => { refreshAll(); update(); };
 
-  /** One notice per collision: the files that wait and who has them; the rest of the task is in. */
+  /**
+   * Collisions are told one notice at a time: while one is on screen (or waits in the notification center) the next
+   * ones are kept, and shown as one notice when it goes. Many tasks colliding at once do not stack up notices; the
+   * status bar item counts the files meanwhile.
+   */
+  const kept = [];
+  let telling = false;
+  function notice(list) {
+    kept.push(...list);
+    if (telling || !kept.length) return;
+    // what was picked or went away while it waited is not news any more
+    const batch = kept.splice(0).filter((n) => { try { const st = live.taskState(n.task); return st && st.state === 'live' && n.files.some((f) => st.waiting[f] !== undefined); } catch (_) { return false; } });
+    if (!batch.length) return;
+    telling = true;
+    (batch.length === 1 ? tell(batch[0]) : tellMany(batch)).catch((e) => log(`자동 반영 알림: ${e.message}`)).then(() => { telling = false; notice([]); });
+  }
+
+  async function tellMany(list) {
+    const nos = [...new Set(list.map((n) => n.no))].sort((a, b) => a - b).map((no) => `#${no}`);
+    const files = new Set(list.flatMap((n) => n.files));
+    const a = await vscode.window.showWarningMessage(`작업 ${nos.length}개(${nos.join(', ')})에 다른 작업이나 로컬 변경과 겹치는 파일이 있습니다. 겹치는 파일 ${files.size}개는 반영하지 않았습니다.`, '로컬 반영 보기');
+    if (a) showBoard(null);
+  }
+
+  /** One collision: the files that wait and who has them; the rest of the task is in. */
   async function tell(n) {
     const local = n.with.some((x) => x.local);
     const others = n.with.filter((x) => !x.local).map((x) => `#${x.no}`);
@@ -250,7 +274,8 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     if (!on.length && !out.length) { if (item) item.hide(); return; }
     if (!item) item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
     const solo = list.some((x) => x.solo);
-    item.text = `${solo ? '$(target)' : '$(sync)'} ${on.map((x) => `#${x.no}`).join(' ') || '없음'}${wait ? ` · $(warning) ${wait}` : ''}`;
+    const nos = on.map((x) => `#${x.no}`);
+    item.text = `${solo ? '$(target)' : '$(sync)'} ${(nos.length > 5 ? [...nos.slice(0, 4), `외 ${nos.length - 4}`] : nos).join(' ') || '없음'}${wait ? ` · $(warning) ${wait}` : ''}`;
     item.tooltip = [
       on.length ? `로컬 반영됨: ${on.map((x) => `#${x.no} ${x.title}`).join(', ')}` : '',
       solo ? '한 작업만 반영 중' : '',

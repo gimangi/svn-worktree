@@ -635,7 +635,8 @@ function createLive(service) {
       const off = [];
       for (const [rel, f] of Object.entries(e.files || {})) {
         const h = hashOf(fromPosix(scope.svnPath, rel));
-        if (f.op === 'D' ? h !== null : h !== f.hash) off.push(`${rel}:${h}`);
+        // with when it was written: the same file reverted again after it was put again is news
+        if (f.op === 'D' ? h !== null : h !== f.hash) off.push(`${rel}:${h}:${f.at || ''}`);
       }
       if (off.length) out.push({ id, sig: `${e.put || ''}|${off.join('|')}` });
     }

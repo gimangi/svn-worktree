@@ -13,6 +13,8 @@ require('../hide-windows');
  * 5. A task picked for a file the user changed: the user's version goes to the 보관본 list, and comes back (the copy
  *    leaves the list).
  * 6. 로컬에서 빼기 / 다시 반영 from the column.
+ * 7. Six more tasks while the screen is open: their columns appear by themselves, narrow; scrolled sideways the file
+ *    names stay; *충돌 n* shows the contested files alone.
  */
 const fs = require('fs');
 const os = require('os');
@@ -67,7 +69,7 @@ async function setup() {
   const T2 = await mk('로그 정리', { 'Web/Pay.cs': 'Pay two\r\n', 'Web/Log.cs': 'Log two\r\n', 'Web/web.config': 'config two\r\n' });
   const T3 = await mk('메일 템플릿', { 'Web/Mail/Mail.html': 'mail three\r\n', 'Web/Mail/Mailer.cs': 'mailer three\r\n' });
   W(path.join(trunk, 'Web', 'web.config'), 'config mine\r\n');
-  return { svc, scope, trunk, T1, T2, T3 };
+  return { svc, scope, trunk, T1, T2, T3, mk };
 }
 
 function launch(folder) {
@@ -88,7 +90,7 @@ const check = (name, ok, note) => { results.push({ name, ok }); console.log(`${o
 
 async function main() {
   killIsolated();
-  const { scope, trunk, T1, T2, T3 } = await setup();
+  const { scope, trunk, T1, T2, T3, mk } = await setup();
   const { createLive } = require('../../src/core/live');
   const { Service } = require('../../src/core/service');
   const live = createLive(new Service());
@@ -187,6 +189,25 @@ async function main() {
     check('로컬에서 빼기 / 다시 반영 from the column', outOk && R('Web/Views/PayView.cshtml') === 'view one\r\n' && R('Web/Pay.cs') === 'Pay two\r\n', `${JSON.stringify(out)} ${JSON.stringify(outRows)}`);
     await shot('7-end');
     void scope;
+
+    // ---------------------------------------------------------------- 7. more tasks
+    const names = ['주문 조회', '권한 정리', '배치 수정', '로그인 화면', '통계 쿼리', '알림 설정'];
+    for (let i = 0; i < names.length; i++) await mk(names[i], { [`Web/Area${i}/File${i}.cs`]: `f${i}\r\n`, ...(i % 2 ? { 'Web/Pay.cs': `Pay ${i}\r\n` } : { 'Web/Log.cs': `Log ${i}\r\n` }) });
+    await page(`(doc) => doc.querySelectorAll('thead th').length >= 10 && doc.querySelectorAll('tbody tr').length === 12 || undefined`, 60000);
+    await sleep(1500);
+    const geo = () => page(`(doc) => { const w = doc.querySelector('.wrap'); const f = doc.querySelector('tbody td.file'); const h = doc.querySelector('thead th:nth-child(2)'); return { compact: doc.querySelector('table').classList.contains('compact'), scrollW: w.scrollWidth, clientW: w.clientWidth, left: Math.round(f.getBoundingClientRect().left - w.getBoundingClientRect().left), headTop: Math.round(h.getBoundingClientRect().top - w.getBoundingClientRect().top), cols: doc.querySelectorAll('thead th').length, bodyW: doc.documentElement.scrollWidth, winW: doc.documentElement.clientWidth }; }`);
+    const g0 = await geo();
+    await shot('8-many');
+    await page(`(doc) => { const w = doc.querySelector('.wrap'); w.scrollLeft = w.scrollWidth; w.scrollTop = 40; return true; }`);
+    await sleep(400);
+    const g1 = await geo();
+    await shot('9-many-scrolled');
+    await page(`(doc) => { doc.querySelector('[data-view="contested"]').click(); return true; }`);
+    await sleep(300);
+    const contestedOnly = await cells();
+    await shot('10-contested-only');
+    check('nine tasks: columns appear by themselves and get narrow, the page does not grow sideways, file names and headers stay while the table scrolls, 충돌 n filters',
+      g0.cols === 11 && g0.compact && g0.bodyW <= g0.winW && g1.left <= 1 && g1.headTop <= 1 && contestedOnly.length === 3 && contestedOnly.every((x) => /!/.test(x)), `${JSON.stringify(g0)} ${JSON.stringify(g1)} ${JSON.stringify(contestedOnly)}`);
   } catch (e) {
     await shot('error');
     check('ran to the end', false, e.message.split('\n')[0]);
