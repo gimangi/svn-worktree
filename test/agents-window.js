@@ -138,6 +138,13 @@ async function main() {
     assert.strictEqual(row(a, [a, b], none).contextValue, 'task.active');
     assert.deepStrictEqual(shown('view/item/context', 'viewItem', 'task.active'), ['svnwt.applyLocal']);
     for (const x of ['svnwt.liveBoard', 'svnwt.liveBuild', 'svnwt.liveTakeBack']) assert(pkg.contributes.commands.some((y) => y.command === x), x);
+    // 로컬 반영 보기 is a scope's (task row, scope row); every scope is 전체 로컬 반영 보기: the view title, and the screen's
+    // own title bar (the Agents window has no view) when there is more than one scope
+    const menus = pkg.contributes.menus;
+    const has = (menu, cmd, re) => menus[menu].filter((y) => y.command === cmd && (!re || re.test(y.when))).length;
+    assert.deepStrictEqual([has('view/title', 'svnwt.liveBoardAll'), has('view/title', 'svnwt.liveBoard'), has('view/item/context', 'svnwt.liveBoard', /viewItem == scope /)], [1, 0, 2]);
+    assert.strictEqual(has('editor/title', 'svnwt.liveBoardAll', /activeWebviewPanelId == 'svnwt\.live' && svnwt\.manyScopes/), 1);
+    assert(pkg.contributes.commands.some((y) => y.command === 'svnwt.liveBoardAll' && y.title === '전체 로컬 반영 보기'));
     ok('자동 반영이 맡은 작업: 로컬에 반영 대신 로컬 반영 보기, 파일이 반영돼 있으면 커밋 준비·빌드·로컬에서 빼기도');
 
     // the review's status box

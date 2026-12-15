@@ -15,6 +15,8 @@ require('../hide-windows');
  * 6. 로컬에서 빼기 / 다시 반영 from the column.
  * 7. Six more tasks while the screen is open: their columns appear by themselves, narrow; scrolled sideways the file
  *    names stay; *충돌 n* shows the contested files alone.
+ * 8. A second scope, named unlike its folder: the screen stays the first scope's; 전체 로컬 반영 보기 shows both under
+ *    their scope names.
  */
 const fs = require('fs');
 const os = require('os');
@@ -69,7 +71,7 @@ async function setup() {
   const T2 = await mk('로그 정리', { 'Web/Pay.cs': 'Pay two\r\n', 'Web/Log.cs': 'Log two\r\n', 'Web/web.config': 'config two\r\n' });
   const T3 = await mk('메일 템플릿', { 'Web/Mail/Mail.html': 'mail three\r\n', 'Web/Mail/Mailer.cs': 'mailer three\r\n' });
   W(path.join(trunk, 'Web', 'web.config'), 'config mine\r\n');
-  return { svc, scope, trunk, T1, T2, T3, mk };
+  return { svc, scope, trunk, T1, T2, T3, mk, svn, wc };
 }
 
 function launch(folder) {
@@ -90,7 +92,7 @@ const check = (name, ok, note) => { results.push({ name, ok }); console.log(`${o
 
 async function main() {
   killIsolated();
-  const { scope, trunk, T1, T2, T3, mk } = await setup();
+  const { scope, trunk, T1, T2, T3, mk, svc, svn, wc } = await setup();
   const { createLive } = require('../../src/core/live');
   const { Service } = require('../../src/core/service');
   const live = createLive(new Service());
@@ -142,6 +144,10 @@ async function main() {
     await sleep(500);
     const first = await cells();
     const heads = await page(`(doc) => [...doc.querySelectorAll('thead th')].map((th) => th.textContent.replace(/\\s+/g, ' ').trim())`);
+    const tabs = () => d.eval(`[...document.querySelectorAll('.tabs-container .tab .label-name')].map((e) => e.textContent.trim())`);
+    const tab2 = await tabs();
+    const words = await page(`(doc) => doc.body.textContent.replace(/\\s+/g, ' ') + ' ' + [...doc.querySelectorAll('[title]')].map((e) => e.title).join(' ')`);
+    check('the screen is the scope\'s, named in its tab; no how-to wording on it', tab2.includes('로컬 반영: trunk') && !/누르면|여기에 표시/.test(words), `${JSON.stringify(tab2)} ${/누르면[^ ]* [^ ]*|여기에 표시/.exec(words) || ''}`);
     const tiles = await page(`(doc) => [...doc.querySelectorAll('.tile')].map((t) => t.textContent.replace(/\\s+/g, ' ').trim())`);
     await shot('2-board');
     check('the screen: a column per task and 내 변경, contested files on top, who has which file',
@@ -208,6 +214,29 @@ async function main() {
     await shot('10-contested-only');
     check('nine tasks: columns appear by themselves and get narrow, the page does not grow sideways, file names and headers stay while the table scrolls, 충돌 n filters',
       g0.cols === 11 && g0.compact && g0.bodyW <= g0.winW && g1.left <= 1 && g1.headTop <= 1 && contestedOnly.length === 3 && contestedOnly.every((x) => /!/.test(x)), `${JSON.stringify(g0)} ${JSON.stringify(g1)} ${JSON.stringify(contestedOnly)}`);
+
+    // ---------------------------------------------------------------- 8. a second scope
+    const rel = path.join(wc, 'rel');
+    W(path.join(rel, 'Api', 'Order.cs'), 'order base\r\n');
+    svn('add', rel);
+    svn('commit', '-m', 'rel', rel);
+    svn('update', rel);
+    const erp = (await svc.initScope(rel, { name: 'erp' })).scope;
+    const U1 = await svc.createTask(erp.id, { title: '주문 API' });
+    W(path.join(U1.workPath, 'Api', 'Order.cs'), 'order one\r\n');
+    await until('the task of the second scope is on its working copy', () => { try { return fs.readFileSync(path.join(rel, 'Api', 'Order.cs'), 'utf8') === 'order one\r\n'; } catch (_) { return false; } }, 90000);
+    await sleep(1500);
+    const stay = await page(`(doc) => ({ h2: [...doc.querySelectorAll('h2')].map((e) => e.textContent), heads: doc.querySelectorAll('thead th').length })`);
+    const tabStay = await tabs();
+    await d.command('SVN Worktree: 전체 로컬 반영 보기');
+    await page(`(doc) => doc.querySelectorAll('h2').length === 2 || undefined`, 30000);
+    await sleep(500);
+    const both = await page(`(doc) => [...doc.querySelectorAll('h2')].map((e) => e.textContent)`);
+    const tabAll = await tabs();
+    await shot('11-all-scopes');
+    check('a second scope: the open screen stays its scope\'s; 전체 로컬 반영 보기 shows both, under the scope names (not the folder\'s)',
+      stay.h2.length === 0 && stay.heads === 11 && tabStay.includes('로컬 반영: trunk') && JSON.stringify(both.slice().sort()) === JSON.stringify(['erp', 'trunk']) && tabAll.includes('로컬 반영') && !tabAll.includes('로컬 반영: trunk'),
+      `${JSON.stringify(stay)} ${JSON.stringify(tabStay)} ${JSON.stringify(both)} ${JSON.stringify(tabAll)}`);
   } catch (e) {
     await shot('error');
     check('ran to the end', false, e.message.split('\n')[0]);

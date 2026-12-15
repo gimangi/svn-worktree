@@ -7,11 +7,13 @@
  * Many tasks or files: the table scrolls inside its frame, the file names and the task headers stay in place, the
  * columns get narrow from six tasks on, and *충돌 n* shows the contested files alone.
  *
+ * One scope at a time: the scope of the task, scope row or notice it was opened from, named in the tab title. Every
+ * scope at once is its own command (svnwt.liveBoardAll): the scopes that have something on the working copy, each
+ * under its name (the scope's id, as in the task list; not the folder of its working copy).
+ *
  * A webview panel (an editor tab), so it is there in the Agents window too, which has no views and no status bar.
  * Cheap: what it shows comes from live.json and the task files (no process); it is sent only when it changed.
  */
-const path = require('path');
-
 const ICONS = {
   check: '<path d="M3.5 8.5l3 3 6-7"/>',
   clock: '<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2 1.3"/>',
@@ -36,6 +38,9 @@ const CSS = `
   body.busy { cursor: progress; }
   body.busy button { pointer-events: none; opacity: .6; }
   h2 { font-size: 1.05em; font-weight: 600; margin: 22px 0 8px; }
+  h2 button { background: none; border: 0; padding: 0; font-weight: inherit; }
+  h2 button:hover { text-decoration: underline; }
+  .bar { display: flex; justify-content: flex-end; margin-bottom: -14px; }
   .ic { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; flex: none; }
   .spin { animation: spin 1.2s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
@@ -141,7 +146,7 @@ function client(ICONS) {
     const acts = [];
     const alone = b.solo === t.id;
     if (!b.paused) {
-      acts.push(alone ? `<button class="ib on" data-act="soloOff" data-scope="${esc(b.scope)}" data-wait="1" title="${tip('이 작업만 반영 중', '누르면 모든 작업을 다시 반영')}">${icon('solo')}</button>`
+      acts.push(alone ? `<button class="ib on" data-act="soloOff" data-scope="${esc(b.scope)}" data-wait="1" title="모두 반영">${icon('solo')}</button>`
         : `<button class="ib" data-act="solo" ${d} data-wait="1" title="이 작업만 반영">${icon('solo')}</button>`);
       if (t.state !== 'out' && t.wait + t.held > 0) acts.push(`<button class="ib" data-act="win" ${d} data-wait="1" title="겹치는 파일 모두 이 작업으로">${icon('all')}</button>`);
       if (t.state !== 'out') acts.push(`<button class="ib" data-act="takeBack" ${d} data-wait="1" title="로컬에서 빼기">${icon('out')}</button>`);
@@ -157,18 +162,17 @@ function client(ICONS) {
     const c = f.cells[t.id];
     if (!c) return '<td></td>';
     const d = `data-task="${esc(t.id)}" data-rel="${esc(f.rel)}"`;
-    const name = f.rel.split('/').pop();
     if (c === 'in' || c === 'edited') {
-      return `<td><button class="dot on" style="${color(t.no)}" data-act="openDiff" ${d} title="${tip(`#${t.no} 반영됨${f.at ? ` · ${ago(f.at)}` : ''}`, c === 'edited' ? 'working copy에서 직접 수정됨' : '', '변경 보기')}">${icon(c === 'edited' ? 'pencil' : 'check')}</button></td>`;
+      return `<td><button class="dot on" style="${color(t.no)}" data-act="openDiff" ${d} title="${tip('변경 보기', f.at ? `${ago(f.at)} 반영` : '')}">${icon(c === 'edited' ? 'pencil' : 'check')}</button></td>`;
     }
     if (c === 'out' || b.paused) return `<td><span class="dot none" title="${c === 'out' ? '로컬에서 뺌' : '반영 안 됨'}">${icon('minus')}</span></td>`;
-    return `<td><button class="dot off" style="${color(t.no)}" data-act="pick" ${d} data-wait="1" title="${tip(c === 'held' ? 'SVN에서 되돌린 파일' : '반영 대기', `누르면 ${name} 파일을 #${t.no} 작업으로 반영`)}">${icon(c === 'held' ? 'undo' : 'clock')}</button></td>`;
+    return `<td><button class="dot off" style="${color(t.no)}" data-act="pick" ${d} data-wait="1" title="#${t.no} 작업으로 반영">${icon(c === 'held' ? 'undo' : 'clock')}</button></td>`;
   }
 
   function localCell(b, f) {
-    if (f.local === 'in') return `<td><span class="dot on" style="--c:var(--vscode-foreground)" title="내 변경이 working copy에 있음">${icon('person')}</span></td>`;
+    if (f.local === 'in') return `<td><span class="dot on" style="--c:var(--vscode-foreground)">${icon('person')}</span></td>`;
     if (f.local === 'saved' && !b.paused) {
-      return `<td><button class="dot off" style="--c:var(--vscode-foreground)" data-act="pickLocal" data-scope="${esc(b.scope)}" data-rel="${esc(f.rel)}" data-wait="1" title="${tip('내 변경은 보관본에 있음', '누르면 내 변경으로 되돌림')}">${icon('archive')}</button></td>`;
+      return `<td><button class="dot off" style="--c:var(--vscode-foreground)" data-act="pickLocal" data-scope="${esc(b.scope)}" data-rel="${esc(f.rel)}" data-wait="1" title="${tip('내 변경으로 되돌리기', '내 변경은 보관본에 있음')}">${icon('archive')}</button></td>`;
     }
     return '<td></td>';
   }
@@ -184,17 +188,17 @@ function client(ICONS) {
     const filter = contested && every.length > contested ? `<span class="filter"><button class="chip${only[b.scope] ? '' : ' on'}" data-view="all" data-scope="${esc(b.scope)}">전체 ${every.length}</button><button class="chip warn${only[b.scope] ? ' on' : ''}" data-view="contested" data-scope="${esc(b.scope)}">충돌 ${contested}</button></span>` : '';
     const mine = every.some((f) => f.local);
     const solo = b.solo ? b.tasks.find((t) => t.id === b.solo) : null;
-    let h = many ? `<h2>${esc(b.name)}</h2>` : '';
+    const off = `<button class="btn" data-act="off" title="모든 작업을 로컬에서 뺌">${icon('power')}자동 반영 끄기</button>`;
+    let h = many ? `<h2><button data-act="openScope" data-scope="${esc(b.scope)}" title="이 scope만 보기">${esc(b.name)}</button></h2>` : '';
     h += `<div class="top">
       <div class="tile"><b>${on.length}</b><span>반영 중인 작업</span></div>
       <div class="tile"><b>${inFiles}</b><span>반영된 파일</span></div>
       <div class="tile${contested ? ' warn' : ''}"><b>${contested}</b><span>충돌 파일</span></div>
       <div class="grow"></div>
-      <div class="acts"><button class="btn" data-act="build" data-scope="${esc(b.scope)}">${icon('build')}빌드</button>
-      <button class="btn" data-act="off" title="모든 작업을 로컬에서 빼고 자동 반영을 끕니다">${icon('power')}자동 반영 끄기</button></div></div>`;
-    if (b.paused) h += `<div class="banner warn">${icon('warning')}<div class="grow">로컬 반영 또는 커밋 준비 중입니다. 끝나면 자동 반영을 이어 갑니다.</div></div>`;
+      <div class="acts"><button class="btn" data-act="build" data-scope="${esc(b.scope)}">${icon('build')}빌드</button>${many ? '' : off}</div></div>`;
+    if (b.paused) h += `<div class="banner warn">${icon('warning')}<div class="grow">로컬 반영 또는 커밋 준비 중에는 자동 반영이 멈춥니다.</div></div>`;
     else if (solo) h += `<div class="banner" style="${color(solo.no)}">${icon('solo')}<div class="grow">#${solo.no} ${esc(solo.title)} 작업만 반영 중입니다.</div><button class="btn primary" data-act="soloOff" data-scope="${esc(b.scope)}" data-wait="1">모두 반영</button></div>`;
-    if (!b.tasks.length) return h + '<div class="empty">반영된 작업이 없습니다. worktree에서 변경하면 여기에 표시됩니다.</div>';
+    if (!b.tasks.length) return h + '<div class="empty">반영된 작업이 없습니다.</div>';
     h += `<div class="wrap" data-scope="${esc(b.scope)}"><table class="${compact ? 'compact' : ''}"><thead><tr><th class="file">파일 ${every.length}개${filter}</th>${b.tasks.map((t) => head(b, t, compact)).join('')}${mine ? `<th><span class="th-name" style="cursor:default">${icon('person')}내 변경</span></th>` : ''}</tr></thead><tbody>`;
     for (const f of files) {
       const i = f.rel.lastIndexOf('/');
@@ -210,12 +214,12 @@ function client(ICONS) {
     let h = '';
     if (!data.enabled) {
       h = `<div class="banner">${icon('power')}<div class="grow">자동 반영이 꺼져 있습니다.</div><button class="btn primary" data-act="on">자동 반영 켜기</button></div>`;
-    } else if (!data.boards.length) {
-      h = '<div class="empty">등록한 working copy가 없습니다.</div>';
     } else {
-      h = data.boards.map((b) => board(b, data.boards.length > 1)).join('');
+      // every scope: the setting is one for all of them, so its button is there once
+      if (!data.view) h = `<div class="bar"><button class="btn" data-act="off" title="모든 작업을 로컬에서 뺌">${icon('power')}자동 반영 끄기</button></div>`;
+      h += data.boards.length ? data.boards.map((b) => board(b, !data.view)).join('') : '<div class="empty">반영된 작업이 없습니다.</div>';
       if (data.boards.some((b) => b.files.length)) {
-        h += `<div class="legend"><span><span class="dot on">${icon('check')}</span>반영됨</span><span><span class="dot off">${icon('clock')}</span>대기 · 누르면 이 작업 파일로 반영</span>
+        h += `<div class="legend"><span><span class="dot on">${icon('check')}</span>반영됨</span><span><span class="dot off">${icon('clock')}</span>대기</span>
           <span><span class="dot on">${icon('pencil')}</span>working copy에서 직접 수정됨</span><span><span class="dot off">${icon('undo')}</span>SVN에서 되돌림</span><span><span class="dot none">${icon('minus')}</span>뺌</span></div>`;
       }
     }
@@ -251,22 +255,27 @@ function createLiveBoard({ vscode, service, live, act, enabled, log }) {
   let last = '';
   let note = null;
   let focus = null;
+  let view = null; // the scope shown; null: every scope
   let acting = 0;
 
   function data() {
     const boards = [];
     let scopes = [];
     try { scopes = service.listScopes(); } catch (_) { /* none */ }
+    if (view && !scopes.some((sc) => sc.id === view)) view = null; // the scope was removed meanwhile
     for (const sc of scopes) {
+      if (view && sc.id !== view) continue;
       try {
         const b = live.board(sc.id);
+        if (!view && !b.tasks.length) continue; // every scope: the ones that have something there
         const agents = new Map(service.listTasks({ scope: sc.id }).map((t) => [t.id, (t.agent && t.agent.state) || null]));
         for (const t of b.tasks) t.agent = agents.get(t.id) || null;
-        boards.push(Object.assign(b, { name: path.basename(b.svnPath) }));
+        boards.push(Object.assign(b, { name: sc.id }));
       } catch (e) { log(`로컬 반영 화면 (${sc.id}): ${e.message}`); }
     }
-    return { enabled: enabled(), boards, note, focus };
+    return { enabled: enabled(), boards, note, focus, view };
   }
+  const title = () => (view ? `로컬 반영: ${view}` : '로컬 반영');
 
   /**
    * Send what the screen shows, when it is on screen and differs from what was sent last. Not in the middle of what
@@ -275,6 +284,7 @@ function createLiveBoard({ vscode, service, live, act, enabled, log }) {
   function refresh({ force = false, done = false } = {}) {
     if (!panel || !panel.visible || (acting && !done)) return;
     const d = data();
+    if (panel.title !== title()) panel.title = title();
     const sig = JSON.stringify(d);
     if (sig === last && !force) return;
     last = sig;
@@ -301,6 +311,7 @@ function createLiveBoard({ vscode, service, live, act, enabled, log }) {
         case 'openFile': await act.openFile(m.scope, m.rel); break;
         case 'openDiff': await act.openDiff(m.task, m.rel); break;
         case 'openReview': await vscode.commands.executeCommand('svnwt.openReview', m.task); break;
+        case 'openScope': show({ scope: m.scope }); break;
         default: break;
       }
     } catch (e) { text = e.message; warn = true; } finally { acting--; }
@@ -316,11 +327,16 @@ function createLiveBoard({ vscode, service, live, act, enabled, log }) {
 <script nonce="${nonce}">(${client.toString()})(${JSON.stringify(ICONS)});</script></body></html>`;
   }
 
-  /** Open the screen (or bring it forward); `taskId`: the task the user came from, its column is marked. */
-  function show(taskId = null) {
-    focus = taskId || null;
+  /**
+   * Open the screen (or bring it forward) on one scope, or on every scope (`scope`: null). `task`: the task the
+   * user came from, its column is marked.
+   */
+  function show({ scope = null, task = null } = {}) {
+    focus = task || null;
+    if (view !== (scope || null)) note = null; // what was done in another scope
+    view = scope || null;
     if (panel) { panel.reveal(undefined, false); refresh({ force: true, done: !acting }); return panel; }
-    panel = vscode.window.createWebviewPanel('svnwt.live', '로컬 반영', { viewColumn: vscode.ViewColumn.Active, preserveFocus: false }, { enableScripts: true });
+    panel = vscode.window.createWebviewPanel('svnwt.live', title(), { viewColumn: vscode.ViewColumn.Active, preserveFocus: false }, { enableScripts: true });
     panel.onDidDispose(() => { panel = null; last = ''; note = null; });
     panel.onDidChangeViewState(() => refresh({ force: true, done: !acting }));
     panel.webview.onDidReceiveMessage((m) => { onMessage(m).catch((e) => log(`로컬 반영 화면: ${e.message}`)); });
@@ -328,7 +344,7 @@ function createLiveBoard({ vscode, service, live, act, enabled, log }) {
     return panel;
   }
 
-  return { show, refresh, isOpen: () => !!panel, _data: data, _message: onMessage, _html: html };
+  return { show, refresh, isOpen: () => !!panel, view: () => view, _data: data, _message: onMessage, _html: html };
 }
 
 module.exports = { createLiveBoard, client, ICONS };

@@ -619,6 +619,12 @@
       },
       {
         "category": "SVN Worktree",
+        "command": "svnwt.liveBoardAll",
+        "title": "전체 로컬 반영 보기",
+        "icon": "$(layers)"
+      },
+      {
+        "category": "SVN Worktree",
         "command": "svnwt.liveBuild",
         "title": "빌드",
         "icon": "$(tools)"
@@ -666,7 +672,7 @@
           "group": "navigation@3"
         },
         {
-          "command": "svnwt.liveBoard",
+          "command": "svnwt.liveBoardAll",
           "when": "view == svnwt.tasks && svnwt.hasScope && !svnwt.selecting && config.svnwt.localApply.live",
           "group": "navigation@2"
         },
@@ -771,6 +777,16 @@
           "command": "svnwt.createTask",
           "when": "view == svnwt.tasks && viewItem == scope",
           "group": "1@1"
+        },
+        {
+          "command": "svnwt.liveBoard",
+          "when": "view == svnwt.tasks && viewItem == scope && config.svnwt.localApply.live",
+          "group": "inline@2"
+        },
+        {
+          "command": "svnwt.liveBoard",
+          "when": "view == svnwt.tasks && viewItem == scope && config.svnwt.localApply.live",
+          "group": "1@2"
         },
         {
           "command": "svnwt.svnUpdateScope",
@@ -1416,6 +1432,11 @@
           "command": "svnwt.showShortcuts",
           "when": "activeWebviewPanelId == 'svnwt.review'",
           "group": "navigation@9"
+        },
+        {
+          "command": "svnwt.liveBoardAll",
+          "when": "activeWebviewPanelId == 'svnwt.live' && svnwt.manyScopes && config.svnwt.localApply.live",
+          "group": "navigation@0"
         },
         {
           "command": "svnwt.showShortcuts",

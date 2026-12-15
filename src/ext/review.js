@@ -351,19 +351,19 @@ class ReviewPanel {
       }
     } else if (t.status === 'active') {
       if (!files.length) {
-        text = agentBusy ? '에이전트가 작업하고 있습니다. 커밋한 변경이 여기에 표시됩니다.'
-          : '아직 변경이 없습니다. 에이전트에게 맡기거나 worktree를 열어 고치면, git 커밋한 변경이 여기에 표시됩니다.';
+        text = agentBusy ? '에이전트가 작업하고 있습니다. git 커밋한 변경이 아직 없습니다.'
+          : 'git 커밋한 변경이 아직 없습니다.';
         if (!agentBusy) buttons = [['delegate', '에이전트에게 맡기기…', 'primary'], ['worktree', 'worktree 열기…']];
       } else if (live.state === 'live') {
         // 자동 반영 has it there: nothing to apply, the next step is the commit
-        text = 'working copy에 반영돼 있습니다 (자동 반영). worktree에서 변경하면 바로 반영됩니다.';
+        text = 'working copy에 반영돼 있습니다 (자동 반영).';
         buttons = [['commitSvn', '커밋 준비', 'primary'], ['liveBuild', '빌드'], ['liveBoard', '로컬 반영 보기'], ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];
         links.push(['liveTakeBack', '로컬에서 빼기']);
       } else if (live.state) {
         // 자동 반영 has the task, but not every file of it is on the working copy: which, and picking them, is the 로컬 반영 screen
         const on = live.state === 'part';
         const soloNo = live.solo && live.solo !== info.task.id ? taskNo(live.solo) : null;
-        text = on ? `파일 ${live.n.total}개 중 ${live.n.in}개가 working copy에 반영돼 있습니다 (자동 반영). 나머지는 다른 작업이나 로컬 변경과 겹치거나 SVN에서 되돌린 파일입니다.`
+        text = on ? `파일 ${live.n.total}개 중 ${live.n.in}개가 working copy에 반영돼 있습니다 (자동 반영).`
           : live.state === 'wait' ? '변경한 파일이 모두 다른 작업이나 로컬 변경과 겹쳐 반영하지 않았습니다 (자동 반영).'
             : live.out && live.out.by === 'solo' && soloNo ? `${soloNo} 작업만 반영 중이라 로컬에서 뺐습니다 (자동 반영).` : '로컬에서 뺀 작업입니다 (자동 반영).';
         buttons = [['liveBoard', '로컬 반영 보기', 'primary'], ['commitSvn', '커밋 준비'], ...(on ? [['liveBuild', '빌드']] : []), ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];
@@ -437,7 +437,7 @@ class ReviewPanel {
     let agentHtml = '';
     if (agentBusy && plain) {
       // applying or committing half-done work is not the next step: what is left is watching and stopping
-      text = '에이전트가 작업하고 있습니다. 커밋한 변경은 아래에 표시됩니다.';
+      text = '에이전트가 작업하고 있습니다.';
       buttons = files.length ? [['openChanges', '모든 변경 사항 보기']] : [];
     }
     if (ag === 'waiting') {

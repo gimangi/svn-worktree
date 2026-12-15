@@ -3,8 +3,8 @@ require('./hide-windows');
 /**
  * 자동 반영 in the window (src/ext/live.js) with a fake VS Code and the real service: an edit in a worktree reaches the
  * working copy through the watcher, a collision is told once (the rest of the task is in), the 로컬 반영 screen
- * (src/ext/livePanel.js) shows who has which file and picks, *로컬에 반영* opens it, and turning the setting off takes
- * everything out.
+ * (src/ext/livePanel.js) shows who has which file and picks, *로컬에 반영* opens it, it shows one scope under the
+ * scope's name (every scope is its own command), and turning the setting off takes everything out.
  *   set ELECTRON_RUN_AS_NODE=1 & "<Code.exe>" test\live-ui.js
  */
 const fs = require('fs');
@@ -129,7 +129,9 @@ async function main() {
   assert(rowOf(T2).description.includes('일부 반영 1/2'), rowOf(T2).description);
   assert(/\.live$/.test(rowOf(T2).contextValue), rowOf(T2).contextValue);
   ui.tick();
-  assert(/\$\(warning\) 1$/.test(bar.text) && bar.command === 'svnwt.liveBoard', bar.text);
+  // one scope has tasks there: the status bar item opens that scope
+  assert(/\$\(warning\) 1$/.test(bar.text), bar.text);
+  assert.deepStrictEqual(bar.command, { command: 'svnwt.liveBoard', title: '로컬 반영 보기', arguments: [{ scope: { id: scope.id } }] });
   ok('a file two tasks change waits for the user, told once; the rest of the task is in, row and status bar say so');
 
   // 3) the 로컬 반영 screen: who has which file; a click on the waiting cell moves that file alone
@@ -152,7 +154,7 @@ async function main() {
   await board._message({ type: 'openDiff', task: T1.id, rel: 'Web/A.cs' });
   assert.deepStrictEqual(ran[ran.length - 1], ['diff', T1.id, 'Web/A.cs']);
   // the page itself: drawn from what was sent, with a stand-in for the DOM
-  {
+  const draw = (d) => {
     const root = { innerHTML: '', addEventListener() {}, querySelectorAll: () => [] };
     const listeners = [];
     const g = global;
@@ -163,9 +165,13 @@ async function main() {
     g.setInterval = () => 0;
     try {
       client(ICONS);
-      listeners[0]({ data: { type: 'data', data: JSON.parse(JSON.stringify(shown())) } });
+      listeners[0]({ data: { type: 'data', data: JSON.parse(JSON.stringify(d)) } });
     } finally { [g.acquireVsCodeApi, g.document, g.window, g.setInterval] = keep; }
-    const html = root.innerHTML;
+    return root.innerHTML;
+  };
+  {
+    const html = draw(shown());
+    assert(!/누르면|여기에 표시/.test(html), html); // a tooltip names what the click does; no how-to lines
     for (const x of [`#${T1.no} one`, `#${T2.no} two`, '일부 반영 1/2', '반영됨 1', 'data-act="pick"', 'data-act="solo"', 'data-act="win"', 'class="contested"', '충돌 파일', '자동 반영 끄기']) assert(html.includes(x), `${x}\n${html}`);
     assert.strictEqual((html.match(/data-act="pick"/g) || []).length, 1);
   }
@@ -243,13 +249,57 @@ async function main() {
     assert.strictEqual(asked.length, 1, JSON.stringify(asked.map((x) => x.message)));
     first.answer(undefined);
     const many = await until('one notice for the rest', () => asked.find((x) => x.message.startsWith('작업 2개')));
-    assert.strictEqual(many.message, `작업 2개(#${T3.no}, #${T4.no})에 다른 작업이나 로컬 변경과 겹치는 파일이 있습니다. 겹치는 파일 2개는 반영하지 않았습니다.`);
+    assert.strictEqual(many.message, `작업 2개(#${T3.no}, #${T4.no}): 겹치는 파일 2개는 반영하지 않았습니다.`);
     assert.deepStrictEqual([many.buttons, asked.length], [['로컬 반영 보기'], 2]);
     many.answer(undefined);
     await s.removeTask(T3.id, { force: true });
     await s.removeTask(T4.id, { force: true });
   }
   ok('collisions while a notice is up are kept and told as one notice');
+
+  // 4c) two scopes: the screen is one scope's (the task's, the scope row's), under the scope's name and not the
+  //     folder's; every scope is its own command and leaves out a scope with nothing there
+  {
+    assert.deepStrictEqual([shown().view, panel.title, shown().boards.map((b) => b.name)], [scope.id, `로컬 반영: ${scope.id}`, [scope.id]]);
+    W(path.join(wc, 'rel', 'Web', 'X.cs'), 'X base\r\n');
+    svn('add', path.join(wc, 'rel'));
+    svn('commit', '-m', 'rel', path.join(wc, 'rel')); // not the working copy whole: trunk has the tasks' files in it
+    svn('update', path.join(wc, 'rel'));
+    const erp = (await s.initScope(path.join(wc, 'rel'), { name: 'erp' })).scope;
+    assert.strictEqual(erp.id, 'erp');
+    const open = commands.get('svnwt.liveBoard');
+    const all = commands.get('svnwt.liveBoardAll');
+    // nothing of the new scope is there yet
+    open({ kind: 'scope', scope: { id: erp.id } });
+    assert.deepStrictEqual([shown().view, panel.title, shown().boards.map((b) => [b.name, b.tasks.length])], ['erp', '로컬 반영: erp', [['erp', 0]]]);
+    assert(/<div class="empty">반영된 작업이 없습니다\.<\/div>/.test(draw(shown())), draw(shown()));
+    all();
+    assert.deepStrictEqual([shown().view, panel.title, shown().boards.map((b) => b.name)], [null, '로컬 반영', [scope.id]]);
+    const U1 = await s.createTask(erp.id, { title: 'erp one' });
+    W(path.join(U1.workPath, 'Web', 'X.cs'), 'X one\r\n');
+    await until('the task of the second scope is in', () => R(path.join(wc, 'rel', 'Web', 'X.cs')) === 'X one\r\n');
+    all();
+    assert.deepStrictEqual(shown().boards.map((b) => b.name).sort(), ['erp', scope.id].sort());
+    const html = draw(shown());
+    assert.deepStrictEqual((html.match(/<h2><button [^>]*>[^<]*/g) || []).map((x) => x.replace(/.*>/, '')).sort(), ['erp', scope.id].sort(), html);
+    assert.strictEqual((html.match(/data-act="off"/g) || []).length, 1, 'the setting is one for every scope');
+    await board._message({ type: 'openScope', scope: 'erp' }); // a click on a scope's name
+    assert.deepStrictEqual([shown().view, panel.title], ['erp', '로컬 반영: erp']);
+    // from a task (its row, the review, a notice): that task's scope alone
+    open({ task: { id: U1.id } });
+    assert.deepStrictEqual([shown().view, shown().focus, shown().boards.map((b) => b.name)], ['erp', U1.id, ['erp']]);
+    open(T1.id);
+    assert.deepStrictEqual([shown().view, shown().focus, shown().boards.map((b) => b.name), panel.title], [scope.id, T1.id, [scope.id], `로컬 반영: ${scope.id}`]);
+    assert(!draw(shown()).includes('<h2>'), 'one scope: named in the tab title');
+    // run with nothing to go by (command palette) while there are two scopes: every scope; tasks of two scopes: the status bar too
+    assert.deepStrictEqual(ui._targetOf(undefined), {});
+    ui.tick();
+    assert.strictEqual(bar.command, 'svnwt.liveBoardAll');
+    await s.removeTask(U1.id, { force: true });
+    await until('the second scope is empty again', () => R(path.join(wc, 'rel', 'Web', 'X.cs')) === 'X base\r\n');
+    open(T1.id);
+  }
+  ok('the screen is one scope\'s, under the scope\'s name; every scope is its own command');
 
   // 5) turned off: every task out, the local change stays
   await vscode.workspace.getConfiguration().update('localApply.live', false);

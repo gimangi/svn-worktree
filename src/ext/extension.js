@@ -149,9 +149,13 @@ function refreshAll() {
  * host restarting when the window becomes a workspace) it looked as if every scope and task was gone.
  */
 let noScope = null;
+let manyScopes = null;
 function syncWelcome() {
   let none = false;
-  try { none = !service.listScopes().length; } catch (_) { /* unreadable: not "no scope" */ }
+  let many = false;
+  try { const n = service.listScopes().length; none = !n; many = n > 1; } catch (_) { /* unreadable: not "no scope" */ }
+  // the 로컬 반영 screen of one scope offers every scope in its title bar
+  if (many !== manyScopes) { manyScopes = many; vscode.commands.executeCommand('setContext', 'svnwt.manyScopes', many); }
   if (none === noScope) return;
   vscode.commands.executeCommand('setContext', 'svnwt.hasScope', !none);
   noScope = none;
@@ -2866,6 +2870,7 @@ async function activate(ctx) {
     vscode, service, live: createLive(service), refreshAll, log, output, withCancel, unlessStale,
     // a cell of the 로컬 반영 screen: the task's diff of that file (false: the task has not committed it yet)
     openTaskFile: async (taskId, rel) => { const f = (await diffRange(taskId)).files.find((x) => x.path === rel); if (f) await openFileDiff(taskId, f); return !!f; },
+    sessionTask, // the Agents window: 로컬 반영 보기 of the session's task opens that task's scope
   });
   liveUi.start(ctx);
   saved = createSaved({ vscode, service, refreshAll, log, saveUnsavedFor });
