@@ -1621,8 +1621,9 @@ class Service {
     const own = this.listScopes().map((s) => s.home).filter(Boolean);
     // files and folders 자동 반영 put there (src/core/live.js): svnwt's, not left over
     const live = new Set();
-    for (const t of Object.values((store.readJson(path.join(scope.home, 'live.json'), null) || {}).tasks || {})) {
-      for (const p of [...Object.keys(t.files || {}), ...(t.dirs || [])]) live.add(p.toLowerCase());
+    const liveRec = store.readJson(path.join(scope.home, 'live.json'), null) || {};
+    for (const t of [liveRec, ...Object.values(liveRec.tasks || {})]) {
+      for (const p of [...Object.keys(t.files || {}), ...(t.dirs || []), ...(t.adds || [])]) live.add(p.toLowerCase());
     }
     for (const e of await svn.status(scope.svnPath)) {
       if (!CHANGED.includes(e.item) && e.props !== 'modified') continue;

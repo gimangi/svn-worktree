@@ -7,8 +7,10 @@
  * a contested file (`pick`, `win`), or has one task alone on the working copy (`setSolo`).
  *
  * Record: <scope home>/live.json
- *   tasks: { <id>: { no, since, put, files: { <rel>: { op: 'M'|'A'|'D', hash, at } }, dirs: [<rel>], held: [<rel>], wait: { <rel>: <id>|'local' } } }
+ *   tasks: { <id>: { no, since, put, files: { <rel>: { op: 'M'|'A'|'D', hash, at } }, dirs: [<rel>], adds: [<rel>], held: [<rel>], wait: { <rel>: <id>|'local' } } }
  *          hash: what was written, at: when
+ *          dirs: folders it made for a new file, adds: folders of the user's (there, not versioned) that svn add put
+ *                under version control along with a new file
  *          put: when the user last put it in (switchTo)
  *          chk: { wc, off } the last look at svn for reverted files: wc.db then (wcStamp) and the live files that were
  *               not what was written; while both are the same, svn is not asked again
@@ -20,6 +22,7 @@
  *   local: { <rel, lower case>: { rel, item, stash, copy, by, at } }   the user's local change a picked task replaced:
  *          a copy in the 보관본 list, put back when the task leaves the file
  *   solo:  <id>   the one task on the working copy (the others are out by 'solo')
+ *   dirs, adds: [<rel>]   such folders of tasks that went while a file of another task was still in them (tidy)
  *   notified: { <signature>: at }   one notice per collision, whichever window syncs first
  *
  * 로컬 반영 / 커밋 준비 (the commit marker) pause it: they set the live files aside and put them back as they were.
@@ -29,12 +32,17 @@ const path = require('path');
 const crypto = require('crypto');
 const store = require('./store');
 const { decode } = require('./proc');
+const { peg } = require('./svn');
 
 const CHANGED = ['modified', 'added', 'deleted', 'replaced', 'conflicted', 'missing', 'merged', 'unversioned', 'obstructed', 'incomplete'];
 const key = (p) => path.resolve(p).toLowerCase();
 const hash = (b) => (b === null ? null : crypto.createHash('sha1').update(b).digest('hex'));
 const readOrNull = (p) => { try { return fs.readFileSync(p); } catch (_) { return null; } };
 const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch (_) { return false; } };
+const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch (_) { return false; } };
+/** The folders a file is in, deepest first ('a/b/c.cs' -> ['a/b', 'a']). */
+const parents = (rel) => { const out = []; for (let d = path.posix.dirname(rel); d && d !== '.' && d !== '/'; d = path.posix.dirname(d)) out.push(d); return out; };
+const NOT_VERSIONED = ['unversioned', 'ignored', 'none'];
 const now = () => new Date().toISOString();
 const lk = (rel) => String(rel).toLowerCase();
 
@@ -43,7 +51,7 @@ const lk = (rel) => String(rel).toLowerCase();
  * 'switched'): such a task waits for the contested files now and the rest of it goes in with the next sync.
  */
 function normalize(r) {
-  const rec = { tasks: r.tasks || {}, out: r.out || {}, notified: r.notified || {}, pick: r.pick || {}, local: r.local || {}, solo: r.solo || null };
+  const rec = { tasks: r.tasks || {}, out: r.out || {}, notified: r.notified || {}, pick: r.pick || {}, local: r.local || {}, solo: r.solo || null, dirs: r.dirs || [], adds: r.adds || [] };
   for (const [id, o] of Object.entries(rec.out)) {
     if (o.by === 'user' || o.by === 'solo') continue;
     delete rec.out[id];
@@ -63,9 +71,9 @@ function createLive(service) {
     const day = Date.now() - 24 * 3600 * 1000;
     for (const [k, at] of Object.entries(rec.notified)) if (Date.parse(at) < day) delete rec.notified[k];
     const out = Object.assign({}, rec);
-    for (const k of ['pick', 'local']) if (!Object.keys(out[k]).length) delete out[k];
+    for (const k of ['pick', 'local', 'dirs', 'adds']) if (!Object.keys(out[k]).length) delete out[k];
     if (!out.solo) delete out.solo;
-    if (!Object.keys(rec.tasks).length && !Object.keys(rec.out).length && !Object.keys(rec.notified).length && !out.pick && !out.local && !out.solo) fs.rmSync(file(scope), { force: true });
+    if (!Object.keys(rec.tasks).length && !Object.keys(rec.out).length && !Object.keys(rec.notified).length && !out.pick && !out.local && !out.solo && !out.dirs && !out.adds) fs.rmSync(file(scope), { force: true });
     else store.writeJson(file(scope), out);
   };
 
@@ -147,7 +155,7 @@ function createLive(service) {
   /**
    * Take a task's live files back out of the working copy: each goes back to its SVN BASE, unless it is not what was
    * put there any more (the user edited it, or svn update merged into it): then a copy goes to the 보관본 list first.
-   * Folders the task created go when nothing else is left in them.
+   * The folders it made are left to tidy() (another task may have a file in them).
    */
   async function takeOut(scope, svn, task, ent) {
     const root = scope.svnPath;
@@ -166,22 +174,52 @@ function createLive(service) {
     }
     if (revert.length) await svn.withTargets(['revert', '--depth', 'empty'], revert, { okCodes: [1] });
     for (const p of unlink) { try { fs.unlinkSync(p); } catch (_) { /* gone */ } }
-    await dropDirs(scope, svn, ent.dirs || []);
     return saved.done();
   }
 
-  /** Folders a live task created: reverted and removed once no file is left in them (deepest first). */
-  async function dropDirs(scope, svn, dirs) {
+  /** A task's record goes: the folders it made or versioned stay known (rec.dirs, rec.adds) until tidy() takes them back. */
+  const keep = (rec, ent) => { for (const k of ['dirs', 'adds']) rec[k] = [...new Set([...rec[k], ...((ent && ent[k]) || [])])]; };
+
+  /**
+   * The folders 자동 반영 left its mark on, of every live task and of the tasks that went (rec.dirs, rec.adds),
+   * whichever task the last file in them was of:
+   *   dirs (made for a new file): reverted and removed once no file is left in them
+   *   adds (the user's, versioned along by svn add): not versioned again once no task has a file in them; the folder
+   *        and what the user has in it stay (svn refuses while the user added something in it: it is the user's then)
+   * Run after files were taken out. Asks svn (one status) only when there is such a folder; a folder that is in the
+   * repository meanwhile (committed by hand) is left alone and forgotten.
+   */
+  async function tidy(scope, svn, rec) {
+    const abs = (d) => fromPosix(scope.svnPath, d);
     const hasFile = (d) => {
       let ents = [];
       try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch (_) { return false; }
       return ents.some((x) => (x.isDirectory() ? hasFile(path.join(d, x.name)) : true));
     };
-    for (const rel of [...dirs].sort((a, b) => b.length - a.length)) {
-      const abs = fromPosix(scope.svnPath, rel);
-      if (!fs.existsSync(abs) || hasFile(abs)) continue;
-      await svn.raw(['revert', '--depth', 'infinity', abs]);
-      try { fs.rmSync(abs, { recursive: true, force: true }); } catch (_) { /* in use */ }
+    const liveIn = (d) => Object.values(rec.tasks).some((e) => Object.keys(e.files || {}).some((rel) => lk(rel).startsWith(`${lk(d)}/`)));
+    const every = (k) => [...new Set([...rec[k], ...Object.values(rec.tasks).flatMap((e) => e[k] || [])])].filter((d) => fs.existsSync(abs(d)));
+    const deepest = (a, b) => b.length - a.length;
+    const made = every('dirs').filter((d) => !hasFile(abs(d))).sort(deepest);
+    const adds = every('adds').filter((d) => !liveIn(d)).sort(deepest);
+    // of a task that went, with files of someone else in it and none of a task: the user's now, or committed
+    const left = rec.dirs.filter((d) => fs.existsSync(abs(d)) && !made.includes(d) && !liveIn(d));
+    const done = { dirs: new Set(), adds: new Set(adds.map(lk)) };
+    if (made.length || adds.length || left.length) {
+      const st = await statusOf(svn, [...new Set([...made, ...adds, ...left])].map(abs), { verbose: true });
+      const item = (d) => { const e = st.get(key(abs(d))); return e ? e.item : 'none'; };
+      for (const d of made) {
+        const it = item(d);
+        if (it !== 'added' && !NOT_VERSIONED.includes(it)) { done.dirs.add(lk(d)); continue; }
+        if (it === 'added') await svn.raw(['revert', '--depth', 'infinity', peg(abs(d))]);
+        try { fs.rmSync(abs(d), { recursive: true, force: true }); } catch (_) { /* in use: next time */ }
+      }
+      for (const d of adds) if (item(d) === 'added') await svn.raw(['revert', '--depth', 'empty', peg(abs(d))]);
+      for (const d of left) if (item(d) !== 'added' && !NOT_VERSIONED.includes(item(d))) done.dirs.add(lk(d));
+    }
+    const still = (k) => (d) => fs.existsSync(abs(d)) && !done[k].has(lk(d));
+    for (const e of [rec, ...Object.values(rec.tasks)]) {
+      for (const k of ['dirs', 'adds']) if (e[k]) e[k] = e[k].filter(still(k));
+      if (e !== rec && e.adds && !e.adds.length) delete e.adds;
     }
   }
 
@@ -195,7 +233,7 @@ function createLive(service) {
    */
   async function putIn(scope, svn, task, want, prev, skip, { look = false, reput = false, stamp = null } = {}) {
     const root = scope.svnPath;
-    const ent = { no: task.no, since: (prev && prev.since) || now(), files: {}, dirs: [...((prev && prev.dirs) || [])] };
+    const ent = { no: task.no, since: (prev && prev.since) || now(), files: {}, dirs: [...((prev && prev.dirs) || [])], adds: [...((prev && prev.adds) || [])] };
     const had = (prev && prev.files) || {};
     const held = new Set(reput ? [] : ((prev && prev.held) || []).filter((rel) => want.has(rel)));
     if (reput) ent.put = now(); else if (prev && prev.put) ent.put = prev.put;
@@ -218,7 +256,10 @@ function createLive(service) {
     const known = !look && !reput && (stamp === null ? !off.length : !!chk && chk.wc === stamp && chk.off === off.sort().join('|'));
     const check = new Set();
     if (!known) for (const [rel, f] of kept) if (f.op === 'A' || offRel.has(rel)) check.add(rel);
-    const st = await statusOf(svn, [...fresh, ...check].map((rel) => fromPosix(root, rel)), { verbose: true });
+    // the folders of its new files that are there: one that is not versioned (the user's) is versioned along by svn add
+    const there = [...new Set(fresh.filter((rel) => want.get(rel).op === 'A').flatMap(parents))].filter((d) => isDir(fromPosix(root, d)));
+    const st = await statusOf(svn, [...fresh, ...check, ...there].map((rel) => fromPosix(root, rel)), { verbose: true });
+    const users = new Set(there.filter((d) => { const e = st.get(key(fromPosix(root, d))); return !e || NOT_VERSIONED.includes(e.item); }));
     const offNow = []; // live files left as they are, not what was written (the user's edits)
     const reverted = (rel, f, cur) => {
       if (!check.has(rel)) return false;
@@ -265,19 +306,23 @@ function createLive(service) {
         fs.writeFileSync(abs, w.buf);
         wrote++;
       }
-      if (w.op === 'A' && !f) { const e = st.get(key(abs)); if (!e || e.item === 'unversioned' || e.item === 'none') add.push(abs); }
+      if (w.op === 'A' && !f) {
+        const e = st.get(key(abs));
+        if (!e || e.item === 'unversioned' || e.item === 'none') {
+          add.push(abs);
+          for (const d of parents(rel)) if (users.has(d) && !ent.adds.includes(d)) ent.adds.push(d);
+        }
+      }
       ent.files[rel] = { op: w.op, hash: hash(w.buf), at };
     }
     if (add.length) await svn.withTargets(['add', '--force', '--parents', '--depth', 'empty'], add, { okCodes: [1] });
     if (del.length) await svn.withTargets(['delete', '--force'], del.filter((p) => fs.existsSync(p)), { okCodes: [1] });
-    if (dropped.length || heldNow) { // a folder it made whose last file went
-      await dropDirs(scope, svn, ent.dirs);
-      ent.dirs = ent.dirs.filter((d) => fs.existsSync(fromPosix(root, d)));
-    }
+    if (!ent.adds.length) delete ent.adds;
     if (held.size) ent.held = [...held].sort();
     if (known) ent.chk = chk || { wc: stamp, off: '' }; else if (stamp !== null) ent.chk = { wc: stamp, off: offNow.sort().join('|') };
     saved.done();
-    return { ent, changed: wrote + add.length + del.length + dropped.length + heldNow };
+    // tidy: files went, a folder it made may be empty now (the caller runs tidy() once it has the record)
+    return { ent, changed: wrote + add.length + del.length + dropped.length + heldNow, tidy: !!(dropped.length || heldNow) };
   }
 
   const collSeen = new Map(); // scope:task -> { sig, stamp, rest, st } the last svn status of collisions()
@@ -408,12 +453,13 @@ function createLive(service) {
       const active = (t) => t && t.status === 'active' && t.workPath && fs.existsSync(t.workPath);
       const ghost = (id, ent) => all.get(id) || { id, no: ent.no, title: '' };
       let changed = 0;
+      let went = false; // files were taken out: folders may be empty now (tidy)
       let every = !tasks;
       // tasks that are no longer active: committed ones are SVN BASE now, the others go back out
       for (const [id, ent] of Object.entries(rec.tasks)) {
         const t = all.get(id);
         if (active(t)) continue;
-        if (!t || t.status !== 'committed') await takeOut(scope, svn, ghost(id, ent), ent);
+        if (!t || t.status !== 'committed') { await takeOut(scope, svn, ghost(id, ent), ent); keep(rec, ent); went = true; }
         // committed: SVN BASE is the task's version now, the user's older one stays in the 보관본 list
         else for (const rel of Object.keys(ent.files || {})) delete rec.local[lk(rel)];
         delete rec.tasks[id];
@@ -436,6 +482,8 @@ function createLive(service) {
           await takeOut(scope, svn, ghost(id, ent), ent);
           rec.out[id] = { no: ent.no, files: wanted(ent).sort(), by: 'solo', at: now() };
           delete rec.tasks[id];
+          keep(rec, ent);
+          went = true;
           changed++;
         }
       }
@@ -473,6 +521,8 @@ function createLive(service) {
           if (prev) {
             await takeOut(scope, svn, t, prev);
             delete rec.tasks[id];
+            keep(rec, prev);
+            went = true;
             for (const rel of Object.keys(prev.files || {})) free(rel, id);
             changed++;
           }
@@ -491,15 +541,18 @@ function createLive(service) {
           oe.wait = Object.assign(oe.wait || {}, { [x.rel]: id });
           if (!took.has(x.from)) took.set(x.from, []);
           took.get(x.from).push(x.rel);
+          went = true;
           changed++;
         }
         for (const x of c.localTake) { rec.local[lk(x.rel)] = await setLocalAside(scope, svn, t, x.rel, x.item); changed++; }
         const r = await putIn(scope, svn, t, c.mine, prev, unsaved, { look: deep || force === id || (stamp === null && !tasks), reput: force === id, stamp });
         changed += r.changed;
+        if (r.tidy) went = true;
         const ent = r.ent;
         if (Object.keys(c.wait).length) ent.wait = c.wait;
         if (!Object.keys(ent.files).length && !ent.wait) {
           delete rec.tasks[id];
+          keep(rec, ent);
           // every file reverted by the user: out until the user puts the task in again
           if (ent.held) rec.out[id] = { no: t.no, files: ent.held, by: 'user', at: now() };
         } else rec.tasks[id] = ent;
@@ -527,6 +580,7 @@ function createLive(service) {
       for (const [k, pid] of Object.entries(rec.pick)) {
         if (rec.out[pid] ? !active(all.get(pid)) : !wanted(rec.tasks[pid]).some((r) => lk(r) === k)) delete rec.pick[k];
       }
+      if (went) await tidy(scope, svn, rec);
       sameWc(scope, rec, stamp);
       write(scope, rec);
       if (changed) store.touchEvents({ scope: scope.id, live: changed });
@@ -732,7 +786,14 @@ function createLive(service) {
       const stamp = wcStamp(scope);
       let stash = null;
       const files = rec.tasks[task.id] ? wanted(rec.tasks[task.id]).sort() : (rec.out[task.id] && rec.out[task.id].files) || [];
-      if (rec.tasks[task.id]) { stash = await takeOut(scope, await s.svn(), task, rec.tasks[task.id]); delete rec.tasks[task.id]; }
+      if (rec.tasks[task.id]) {
+        const svn = await s.svn();
+        const ent = rec.tasks[task.id];
+        stash = await takeOut(scope, svn, task, ent);
+        delete rec.tasks[task.id];
+        keep(rec, ent);
+        await tidy(scope, svn, rec);
+      }
       rec.out[task.id] = { no: task.no, files, by: 'user', at: now() };
       if (rec.solo === task.id) rec.solo = null;
       sameWc(scope, rec, stamp);
@@ -787,11 +848,14 @@ function createLive(service) {
       const rec = read(scope);
       const svn = await s.svn();
       const all = new Map(s._listTaskFiles(scope).map((t) => [t.id, t]));
-      for (const [id, ent] of Object.entries(rec.tasks)) await takeOut(scope, svn, all.get(id) || { id, no: ent.no, title: '' }, ent);
+      const cleared = Object.keys(rec.tasks).length;
+      for (const [id, ent] of Object.entries(rec.tasks)) { await takeOut(scope, svn, all.get(id) || { id, no: ent.no, title: '' }, ent); keep(rec, ent); }
+      rec.tasks = {};
+      await tidy(scope, svn, rec);
       for (const l of Object.values(rec.local)) await restoreLocal(scope, svn, l);
       fs.rmSync(file(scope), { force: true });
       store.touchEvents({ scope: scope.id, live: 'cleared' });
-      return { cleared: Object.keys(rec.tasks).length };
+      return { cleared };
     });
   }
 
