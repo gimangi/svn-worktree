@@ -1,8 +1,5 @@
 # 변경 이력
 
-## 다음 버전
-- **Visual Studio 지원 뺌**: Visual Studio 가 있어도 Copilot Chat 등록을 묻지 않고, `.mcp.json` 을 갱신하지 않음. *Visual Studio에서 열기*, *Visual Studio Copilot Chat에 svnwt 등록* 명령이 메뉴·명령 팔레트에 나오지 않음. 이미 등록해 둔 Visual Studio 에도 VS 전용 도구 (`svnwt_task_open`, `svnwt_task_show_changes`) 를 보이지 않음
-
 ## 0.5.33
 - **자동 업데이트가 폴더 이름으로 된 VSIX 도 찾음**: `updateUrl` 이 `.../extensions/team.svnwt` 이면 그 안의 `team.svnwt-<버전>.vsix` 를 업데이트로 봄. 전과 같이 `svn-worktree-<버전>.vsix`, `gimangi.svn-worktree-<버전>.vsix` 도 찾음
   - 팀 빌드 (`svnwt.config.json` 포함) 의 VSIX 이름도 `dist\team.svnwt-<버전>.vsix` 로 나옴. 이름을 바꾸지 않고 그대로 올리면 됨. `--public` 빌드는 전과 같이 `svn-worktree-<버전>.vsix`

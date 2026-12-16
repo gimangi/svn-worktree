@@ -699,7 +699,7 @@ const TOOLS = [
     handler: (svc, a) => svc.mapPath(path.resolve(a.path), a.task),
   },
   // listed only for a Visual Studio client (`clients`): open a worktree / a task's changes in Visual Studio
-  // ...vsTools.TOOLS, // Visual Studio 지원은 일단 뺌 (2026-12-16)
+  ...vsTools.TOOLS,
 ];
 
 const PROMPTS = [

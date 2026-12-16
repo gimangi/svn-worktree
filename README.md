@@ -143,6 +143,30 @@ SVN에 커밋한 작업이 생기면 작업 보기 맨 아래 *사용 요약* �
 
 명령줄에서도 쓸 수 있습니다: `%LOCALAPPDATA%\svnwt\server\svnwt.cmd cli task_list`
 
+## Visual Studio 2026
+
+같은 PC에서 Visual Studio(2022 17.14 이상 / 2026)와 VS Code를 오가며 쓸 수 있습니다. Visual Studio에는 확장을 설치하지 않습니다. Visual Studio의 Copilot Chat이 VS Code와 같은 MCP 서버, 같은 작업 데이터(`%LOCALAPPDATA%\svnwt`)를 쓰므로 한쪽에서 만든 작업이 다른 쪽에 그대로 보입니다. 서버는 VS Code의 런타임으로 실행하므로 VS Code가 설치돼 있어야 합니다 (켜져 있을 필요는 없음).
+
+등록
+
+1. Visual Studio가 설치돼 있고 scope가 있으면 VS Code가 한 번 묻습니다. *등록*을 누르면 사용자 폴더의 `.mcp.json`에 `svnwt` 서버를 추가합니다 (다른 서버 항목은 그대로). 나중에 하려면 명령 *SVN Worktree: Visual Studio Copilot Chat에 svnwt 등록*.
+2. Visual Studio를 다시 시작하고 Copilot Chat 에이전트 모드의 도구 목록에서 svnwt를 켭니다. Visual Studio는 새 MCP 서버의 도구를 꺼 둔 채로 추가합니다.
+
+확장을 업데이트하거나 git / svn 경로 설정을 바꾸면 등록 내용도 같이 갱신됩니다.
+
+쓰는 방법
+
+- **요청**: SVN working copy의 솔루션을 연 Visual Studio에서 Copilot Chat에 요청하면 작업(worktree)을 만들고 그 worktree의 솔루션을 새 Visual Studio 창으로 엽니다. Visual Studio의 에이전트는 열려 있는 솔루션 폴더의 파일만 고칠 수 있어서, 수정은 새 창의 Copilot Chat에서 이어서 요청합니다 (예: "작업 #12 진행해줘").
+- **변경 확인과 피드백**: "작업 #12 변경 보여줘" → 바뀐 파일을 Visual Studio 비교 창으로 엽니다 (왼쪽 SVN 기준, 오른쪽 작업 파일). 보고 나서 채팅에 고칠 점을 말하면 작업에 반영하고, 앞으로도 지킬 내용은 규칙으로 저장합니다.
+- **리뷰**: "작업 #12 리뷰해줘" → 결과가 채팅에 나오고 VS Code 리뷰 화면에도 기록됩니다.
+- VS Code에서 만든 작업을 Visual Studio에서 이어가려면 작업 목록에서 작업 우클릭 → *worktree를 Visual Studio에서 열기* (솔루션이 여러 개면 고름).
+
+VS Code에서 하는 것: 리뷰 화면, *로컬에 반영*, *커밋 준비*, 규칙 관리. 에이전트의 로컬 테스트 요청을 허용할지도 VS Code에서 묻습니다. `@svnwt` 에이전트와 백그라운드 에이전트는 Visual Studio에 없습니다. Visual Studio에서 만든 작업의 worktree는 VS Code 작업 영역에 자동으로 추가하지 않습니다.
+
+Visual Studio 전용 도구: `svnwt_task_open` (worktree를 Visual Studio로 열기), `svnwt_task_show_changes` (변경을 비교 창으로 보기). VS Code에는 보이지 않습니다.
+
+Visual Studio의 Copilot이 워크플로를 따르지 않으면 솔루션 폴더의 `.github\copilot-instructions.md`에 `%LOCALAPPDATA%\svnwt\server\copilot-instructions.md` 내용을 넣습니다. Visual Studio 쪽 동작은 Microsoft 문서를 근거로 만들었고, 실제 Visual Studio에서는 아직 검증하지 않았습니다.
+
 ## 동작 방식 / 주의
 
 - git 저장소와 worktree는 SVN working copy **밖**(`%LOCALAPPDATA%\svnwt\scopes\<scope>\`)에 만들어집니다. SVN 쪽에 `.git`이나 미버전 파일이 생기지 않습니다. worktree 는 scope 폴더 전체를 작업마다 체크아웃하므로 C: 용량이 부족하거나 빌드가 경로 길이 제한에 걸리면 설정 `svnwt.storageFolder` 로 다른 폴더(예: `D:\svnwt`)를 지정합니다. 이전 버전에서 working copy 옆 `<wc>.svnwt\` 에 만든 scope 는 옮길지 한 번 묻습니다 (명령 *SVN Worktree: scope 저장 위치 옮기기*).

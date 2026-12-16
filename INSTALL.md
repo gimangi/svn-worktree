@@ -58,7 +58,9 @@ SVN 체크아웃은 필요 없습니다 (`svn list` / `svn export` 로 URL 을 �
 | 위치 | 내용 |
 |---|---|
 | `%LOCALAPPDATA%\svnwt\scopes\<scope>\` (설정 `svnwt.storageFolder` 로 다른 폴더 지정 가능) | git 저장소(`repo.git`), 작업별 worktree(`wt\`), 작업 기록 |
-| `%LOCALAPPDATA%\svnwt\` | scope 목록, MCP 서버 사본 (명령줄용) |
+| `%LOCALAPPDATA%\svnwt\` | scope 목록, MCP 서버 사본(Visual Studio 연동용) |
+| `%USERPROFILE%\.mcp.json` 의 `servers.svnwt` | Visual Studio 의 Copilot Chat 이 읽는 MCP 서버 등록 (Visual Studio 가 있고 *등록* 을 눌렀을 때만). 파일의 다른 내용은 건드리지 않음 |
+| `%TEMP%\svnwt-diff\` | Visual Studio 비교 창에 보여 주는 SVN 기준 파일 사본 (이틀 뒤 정리) |
 | `%APPDATA%\Code\User\prompts\svnwt.instructions.md`, `svnwt-task.agent.md`, `svnwt-review.agent.md` | Copilot 지침과 커스텀 에이전트 (설정 `svnwt.installCopilotInstructions` 로 끌 수 있음) |
 
 SVN working copy 안에는 아무것도 만들지 않습니다 (`.git` 없음).
@@ -81,3 +83,10 @@ SVN working copy 안에는 아무것도 만들지 않습니다 (`.git` 없음).
 
 1. 확장 보기에서 *SVN Worktree (svnwt)* 제거
 2. 필요하면 위 표의 폴더/파일 삭제 (작업 worktree 와 기록이 지워집니다)
+
+## Visual Studio 2026 (선택)
+
+Visual Studio 에는 따로 설치하는 것이 없습니다. Visual Studio 가 있는 PC 에서 scope 를 등록해 두면 VS Code 가 한 번 묻고(*등록*), 사용자 폴더의 `.mcp.json` 에 `svnwt` 서버를 추가합니다. 명령 `SVN Worktree: Visual Studio Copilot Chat에 svnwt 등록` 으로 직접 할 수도 있습니다.
+등록한 뒤 Visual Studio 를 다시 시작하고 Copilot Chat 에이전트 모드의 도구 목록에서 svnwt 를 켭니다. 쓰는 방법은 README 의 *Visual Studio 2026* 을 보세요. 실제 Visual Studio 에서는 아직 검증하지 않았습니다.
+
+제거할 때는 `%USERPROFILE%\.mcp.json` 의 `servers.svnwt` 항목을 지웁니다.

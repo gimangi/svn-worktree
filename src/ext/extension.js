@@ -1342,7 +1342,7 @@ function registerCommands(ctx) {
     const pick = await vscode.window.showQuickPick([
       { label: inWs ? '$(go-to-file) 탐색기에서 보기' : '$(add) 현재 창의 작업 영역에 추가', description: 'Copilot이 편집하려면 작업 영역에 있어야 합니다', v: 'ws' },
       { label: '$(empty-window) 새 창에서 열기', v: 'win' },
-      ...(false && visualStudio.available() ? [{ label: '$(window) Visual Studio에서 열기', description: '솔루션을 새 Visual Studio 창으로 열고 그 창의 Copilot Chat에서 이어서 작업', v: 'vs' }] : []),
+      ...(visualStudio.available() ? [{ label: '$(window) Visual Studio에서 열기', description: '솔루션을 새 Visual Studio 창으로 열고 그 창의 Copilot Chat에서 이어서 작업', v: 'vs' }] : []),
       { label: '$(terminal) 터미널 열기', v: 'term' },
       { label: '$(folder) 파일 탐색기에서 열기', v: 'os' },
     ], { placeHolder: `#${t.no} ${t.title}: ${t.workPath}` });
@@ -2506,7 +2506,7 @@ function registerMcp(ctx) {
       setup.applyToolEnv();
       service._tools = null;
       changed.fire();
-      // if (visualStudio) visualStudio.refresh(); // Visual Studio 지원 뺌 (2026-12-16)
+      if (visualStudio) visualStudio.refresh(); // its entry carries the same paths
     }
     if (e.affectsConfiguration('svnwt.rulesInCopilotHome')) syncRules(ctx);
   }));
@@ -2969,8 +2969,7 @@ async function activate(ctx) {
     refreshAll();
   }, (e) => log(e.message));
   try { setup.deployServer(ctx); } catch (e) { log(`server deploy: ${e.message}`); }
-  // Visual Studio 지원은 일단 뺌 (2026-12-16): 등록 제안, .mcp.json 갱신, 'Visual Studio에서 열기' 없음
-  // if (!process.env.SVNWT_NO_VISUAL_STUDIO) visualStudio.start(ctx);
+  if (!process.env.SVNWT_NO_VISUAL_STUDIO) visualStudio.start(ctx);
   if (!process.env.SVNWT_NO_HOUSEKEEPING) offerScope(ctx);
   if (vscode.workspace.getConfiguration('svnwt').get('installCopilotInstructions')) {
     const r = setup.installInstructions(ctx);
