@@ -4249,6 +4249,7 @@ class Service {
     }
     const ms = Date.now() - t0;
     this._step(`[로컬 빌드] ${code === 0 ? '성공' : `실패 (exit ${code})`} ${(ms / 1000).toFixed(1)}s — 로그 ${logFile}`);
+    require('./localTest').noteBuild(scope, { ok: code === 0, code, ms }); // what changed on the working copy since: a test asks before it starts
     return { ok: code === 0, code, ms, command, logFile, tail: lines.slice(-40), iisOffline: used };
   }
 
@@ -4933,6 +4934,8 @@ class Service {
     }
     const d = await this._discardWorktree(scope, git, task, { keepBranch });
     warnings.push(...d.warnings);
+    // one-off test scripts and browser profiles of its tests on the local site (the runs themselves are kept)
+    try { fs.rmSync(require('./localTest').testDir(scope, task), { recursive: true, force: true }); } catch (_) { /* in use: a small folder stays */ }
     if (!d.gone) {
       const why = d.inUse.some((x) => x.code === 'LINK') ? '링크를 지우지 못해' : '다른 프로그램(터미널, 빌드, 편집기 등)이 쓰고 있어';
       warnings.push(`worktree 폴더를 ${why} 지금은 다 지우지 못했습니다: ${task.worktree}. 쓰는 프로그램이 끝나면 자동으로 지웁니다.`);
@@ -4994,10 +4997,14 @@ class Service {
   /**
    * Attach test screenshots/videos to a task so they show up in the review panel.
    * Files are copied (Playwright clears test-results on every run).
-   * @param {{paths?:string[], dir?:string, title?:string, status?:string, summary?:string}} opts
-   *   without paths/dir: auto-collect test-results/ and playwright-report/data in the worktree.
+   * @param {{paths?:string[], dir?:string, title?:string, status?:string, summary?:string, on?:string, url?:string}} opts
+   *   without paths/dir: auto-collect test-results/ and playwright-report/data in the worktree, and the images in the
+   *   task's test folder (src/core/localTest.js testDir; those are moved, not copied).
+   *   on: 'local' (tested on the local site that runs from the working copy) | 'worktree'; url: the page tested.
+   *   The run keeps what the test saw (localTest.snapshot): the task's content, and for a local test the address, the
+   *   other tasks on the working copy and the task's files that were not there.
    */
-  async attachArtifacts(ref, { paths = null, dir = null, title = '', status = null, summary = '' } = {}) {
+  async attachArtifacts(ref, { paths = null, dir = null, title = '', status = null, summary = '', on = null, url = null } = {}) {
     const { scope, task } = this.resolveTask(ref);
     const git = await this.git(scope);
     const MEDIA = /\.(png|jpe?g|gif|webp|webm|mp4)$/i;
@@ -5022,6 +5029,8 @@ class Service {
       }
     };
     let lastRun = null;
+    const localTest = require('./localTest');
+    const fromTestDir = [];
     const resolveIn = (p) => (path.isAbsolute(p) ? p : path.join(task.workPath, p));
     if (paths && paths.length) {
       for (const p of paths) {
@@ -5037,10 +5046,12 @@ class Service {
         if (fs.existsSync(lr)) { try { lastRun = JSON.parse(fs.readFileSync(lr, 'utf8')); } catch (_) { /* ignore */ } }
       }
       if (!files.length) for (const d of dirs.filter((x) => path.basename(x) === 'playwright-report')) walkMedia(d, d);
+      if (!dir) { for (const p of localTest.testMedia(scope, task)) { add(p, localTest.testDir(scope, task)); if (seen.has(key(p))) fromTestDir.push(p); } }
     }
     if (!files.length) {
-      throw new Error('첨부할 이미지/동영상을 찾지 못했습니다. Playwright 를 worktree 에서 실행했는지 확인하세요 ' +
-        '(스크린샷이 남도록 config 의 use.screenshot = "on" 또는 테스트에서 page.screenshot 사용). paths 로 파일을 직접 지정할 수도 있습니다.');
+      throw new Error('No image / video to attach. Pass the screenshot files in `paths` (absolute paths; screenshots of browser tools are where the tool saved them), ' +
+        `or save them in the task's test folder (${localTest.testDir(scope, task)}) and call again. Playwright run inside the worktree: its test-results/ is taken ` +
+        '(config use.screenshot = "on", or page.screenshot in the test).');
     }
     const list = store.readJson(this._artifactsFile(scope, task.id), []);
     const runId = (list.length ? Math.max(...list.map((r) => r.id)) : 0) + 1;
@@ -5061,10 +5072,18 @@ class Service {
       failedTests: lastRun && Array.isArray(lastRun.failedTests) ? lastRun.failedTests : [],
       summary, items,
     };
+    const snap = await localTest.snapshot(this, task.id, { on: on || (lastRun && !fromTestDir.length ? 'worktree' : null), url, sources: files.map((f) => f.abs) });
+    Object.assign(run, snap.meta);
     list.push(run);
     store.writeJson(this._artifactsFile(scope, task.id), list);
+    // the test folder's images are in the run now: the next run starts with none
+    for (const p of fromTestDir) { try { fs.unlinkSync(p); } catch (_) { /* in use: attached again next time */ } }
     store.touchEvents({ scope: scope.id, task: task.id, artifacts: runId });
-    return { task: task.id, run: runId, status: run.status, count: items.length, files: items.map((x) => x.caption) };
+    return {
+      task: task.id, run: runId, status: run.status, count: items.length, files: items.map((x) => x.caption),
+      ...(run.on ? { testedOn: run.on } : {}), ...(run.url ? { url: run.url } : {}), ...(run.with ? { withTasks: run.with.map((x) => `#${x.no}`) } : {}), ...(run.missing ? { notOnWorkingCopy: run.missing } : {}),
+      ...(snap.leaked.length ? { inWorktree: snap.leaked } : {}),
+    };
   }
 
   listArtifacts(ref) {

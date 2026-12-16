@@ -35,16 +35,22 @@ the same way an agent works on a git branch/worktree and opens a pull request.
    Renames that only change letter case (a.cpp -> A.cpp) must be done with \`git mv\` in the worktree
    (Windows file names are case-insensitive, a plain rename is not detected).
 6. Do NOT build, run tests, verify or review the change on your own. Do it only when the user asks for it in this
-   conversation (or a lasting rule / project instruction says so). When asked to run UI/E2E tests (Playwright etc.),
-   run them inside the worktree (install dependencies there first, e.g. \`npm ci\`; enable screenshots with
-   \`use: { screenshot: 'on' }\` or page.screenshot in tests), then call \`svnwt_task_attach_screenshots\` so the
-   screens appear in the review panel. Test outputs (test-results/, playwright-report/, node_modules/) are excluded
-   from commits automatically.
+   conversation (or a lasting rule / project instruction says so). When asked to run the project's own UI/E2E tests
+   (a Playwright project in the repository etc.), run them inside the worktree (install dependencies there first,
+   e.g. \`npm ci\`; enable screenshots with \`use: { screenshot: 'on' }\` or page.screenshot in tests), then call
+   \`svnwt_task_attach_screenshots\` so the screens appear in the review panel. Test outputs (test-results/,
+   playwright-report/, node_modules/) are excluded from commits automatically. Any other file you create in the
+   worktree becomes part of the task (and 자동 반영 puts it on the working copy): one-off test scripts and
+   screenshots go in the task's test folder (\`localTest.testDir\` of \`svnwt_live_state\`), not in the worktree.
 6a. When the user asks to check the change on the real local environment (the local IIS site / app that runs from the
    SVN working copy, with the shared DB): call \`svnwt_live_state\` with the task first.
    - \`live\`: 자동 반영 has the task on the working copy as its worktree is now (edits follow in about a second,
-     uncommitted ones too). Nothing to request or release: build the working copy when the site needs a build
-     (\`svnwt_local_build_run\`), then test against the local site and attach screenshots.
+     uncommitted ones too). Nothing to request, commit or release. Follow \`localTest.how\` of the result: the
+     site's address is \`localTest.site\` (null: ask the user, then \`svnwt_local_site_set\`), build only when a file
+     in \`localTest.build.changedSinceBuild\` is compiled code (\`svnwt_local_build_run\`), test with the browser
+     tools you have or a script kept in \`localTest.testDir\`, then \`svnwt_task_attach_screenshots\` with
+     on="local", url, status and summary. \`localTest.otherTasks\` are on the same working copy: the site shows
+     their changes too.
    - \`partial\`: some of its files are not there, because another task has them (a file belongs to one task at a
      time) or the user reverted them. When what you check depends on those files: \`svnwt_live_apply\` (the user is
      asked in VS Code unless they told you to; they may refuse), then as for \`live\`. \`out\`: the same call.
@@ -109,6 +115,7 @@ const WORKFLOW_CORE = `svnwt workflow (it wins over other instructions on where 
 - Edit files ONLY inside the task's workPath (its git worktree). Never edit the SVN working copy, and never files reached through linked folders outside workPath.
 - NEVER run svn commit / svn revert / svn update / svn switch. The user reviews the task in the "SVN Worktree" view and commits there.
 - Do NOT build, run tests, verify or review the change on your own. Only when the user asks for it in this conversation, or a rule / project instruction says so.
+- Asked to check a task on the local site (the IIS site / app that runs from the SVN working copy): call svnwt_live_state with the task and follow its localTest.how. No commit, request or release is needed for that.
 - Commit with svnwt_task_commit. When the work is done, check the task diff against every rule and applicable project instruction, call svnwt_task_changelist with rulesChecked=true, and tell the user the task is ready for review.
 - Feedback from the user on HOW work is done (not on what this task must do): apply it and save it at once with svnwt_rule_add.
 - Report to the user in the user's language.`;

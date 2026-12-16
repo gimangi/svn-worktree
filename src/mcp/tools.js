@@ -6,6 +6,7 @@ const vsTools = require('./vsTools');
 const examples = require('../core/examples');
 const viewed = require('../core/viewed');
 const { createLive } = require('../core/live');
+const localTest = require('../core/localTest');
 
 /**
  * What the user marked while reading the diff in the review panel (src/core/viewed.js): files set aside for another
@@ -68,12 +69,18 @@ function liveOf(svc) {
   return svc._liveApi;
 }
 
-/** svnwt_live_state: per scope which tasks are on the working copy and how much of each, task numbers instead of ids. */
-function liveState(svc, a) {
+/**
+ * svnwt_live_state: per scope which tasks are on the working copy and how much of each, task numbers instead of ids.
+ * Asked about one task (an agent about to test it on the local site): the working copy is brought up to that task's
+ * worktree first, as the window does a second after an edit (no window open, or the edit was made just now: the test
+ * would see the old file), and `localTest` says what the test needs (src/core/localTest.js).
+ */
+async function liveState(svc, a) {
   const live = liveOf(svc);
   const one = a.task ? svc.resolveTask(a.task) : null;
   const ids = one ? [one.scope.id] : a.scope ? [svc.resolveScope(a.scope).id] : svc.listScopes().map((s) => s.id);
   const enabled = live.enabled();
+  if (one && enabled && one.task.status === 'active') { try { await live.sync(one.scope.id, { tasks: [one.task.id] }); } catch (_) { /* the state says what is there */ } }
   const scopes = ids.map((id) => {
     const st = live.state(id);
     const solo = st.solo ? st.live.find((t) => t.id === st.solo) : null;
@@ -100,7 +107,7 @@ function liveState(svc, a) {
     const local = waiting.filter((w) => w.heldBy === 'local').length;
     res.next = {
       off: '자동 반영 is off: the task is not on the working copy. To test it there: svnwt_test_request.',
-      live: 'The task is on the working copy as its worktree is now (edits follow in about a second). Test it there; nothing to request or release. Not built: svnwt_local_build_run when the local site needs a build and the user asked you to check the change.',
+      live: 'The task is on the working copy as its worktree is now (edits follow in about a second): nothing to request or release. To check it on the local site follow `localTest.how` (address, build, where test files go, how to attach the result).',
       partial: [
         'The task is on the working copy except the files under notOnWorkingCopy' + (me && me.revertedByUser ? ` and ${me.revertedByUser} file(s) the user reverted there (svn revert)` : '') + ': the working copy has another version of those, so a test there does not see this task\'s change of them.',
         waiting.length > local || (me && me.revertedByUser) ? 'svnwt_live_apply moves the files other tasks have to this task and puts reverted files back (the user is asked unless they told you to).' : '',
@@ -110,8 +117,25 @@ function liveState(svc, a) {
         : 'The user took this task out of the working copy. svnwt_live_apply puts it back (the user is asked unless they told you to).',
       none: sc.paused ? 'A 로컬 반영 / 커밋 준비 holds the working copy; 자동 반영 goes on when it ends.' : 'Not on the working copy yet: it changes nothing so far, or the edit was made a moment ago (call again in a few seconds).',
     }[res.task.state];
+    if (res.task.state === 'live' || res.task.state === 'partial') res.localTest = await localTest.before(svc, one.task.id);
   }
   return res;
+}
+
+/**
+ * svnwt_test_request for a task 자동 반영 has whole on the working copy: there is nothing to reserve, so no request is
+ * made and the answer is what svnwt_live_state gives. An agent asked to "check it on the local site" picks this tool
+ * (a real Copilot session did, 2026-12: commit, request, then waiting for an answer nobody was asked for).
+ * null: 자동 반영 does not have it whole (off, files held by local changes or other tasks, taken out): the queue.
+ */
+async function liveInsteadOfRequest(svc, ref) {
+  let st;
+  try { st = await liveState(svc, { task: ref }); } catch (_) { return null; }
+  if (!st.task || st.task.state !== 'live') return null;
+  return {
+    status: 'live', task: st.task.task, no: st.task.no, requested: false, localTest: st.localTest,
+    next: 'No request was made and none is needed: 자동 반영 has the task on the working copy as its worktree is now (uncommitted edits too). Do NOT call svnwt_test_wait or svnwt_test_release. Check it on the local site now: follow `localTest.how`.',
+  };
 }
 
 const str = (description) => ({ type: 'string', description });
@@ -177,7 +201,7 @@ const REVIEW_CHECKLIST = [
   'Callers and other modules: search the worktree for the users of every changed function, class, setting, SQL object or resource. Does anything break?',
   'Missing related changes: project files (.csproj / .vcxproj / .sln), headers, resources, config, SQL, other layers.',
   'Encoding and line endings kept (CP949 / UTF-8, CRLF), no unrelated reformatting, no debug code, secrets or generated files.',
-  'UI changes: if testRuns exist for the current commit, open the screenshots; otherwise read the UI code paths.',
+  'UI changes: if testRuns has a run with stale=false (the task was not changed since), open the screenshots; otherwise read the UI code paths.',
 ];
 
 /**
@@ -423,6 +447,10 @@ const TOOLS = [
       const d = await svc.diffTask(a.task, { maxChars: a.maxChars || 80000 });
       const unc = summarizeDirty(info.worktree.dirty);
       const reviews = svc.listReviews(a.task);
+      // a run is about the task as it is now while its content is the same (the commit does not tell: a test on the
+      // local site sees uncommitted edits)
+      let state = null;
+      try { state = info.task.status === 'archived' ? null : await localTest.stateOf(svc, svc.resolveScope(info.task.scopeId), info.task); } catch (_) { /* by commit */ }
       return {
         task: { id: info.task.id, title: info.task.title, description: info.task.description, workPath: info.task.workPath, status: info.task.status },
         ...outsideFiles(svc, info.task.scopeId),
@@ -431,7 +459,7 @@ const TOOLS = [
         // the last 3 in full: every review round adds one, and each result stays in the chat
         previousReviews: reviews.slice(-3), ...(reviews.length > 3 ? { olderReviews: reviews.length - 3 } : {}),
         // the last 3 runs, 10 screenshots each (all of them grew with every test round)
-        testRuns: svc.listArtifacts(a.task).slice(-3).map((r) => ({ id: r.id, at: r.at, title: r.title, status: r.status, failedTests: r.failedTests, staleCommit: r.commit !== info.tip, files: r.items.slice(0, 10).map((x) => ({ caption: x.caption, path: x.file })), ...(r.items.length > 10 ? { moreFiles: r.items.length - 10 } : {}) })),
+        testRuns: svc.listArtifacts(a.task).slice(-3).map((r) => ({ id: r.id, at: r.at, title: r.title, status: r.status, failedTests: r.failedTests, stale: localTest.isStale(r, { tip: info.tip, state }), ...(r.on ? { testedOn: r.on } : {}), ...(r.url ? { url: r.url } : {}), ...(r.with ? { withTasks: r.with.map((x) => `#${x.no}`) } : {}), ...(r.missing ? { notOnWorkingCopy: r.missing } : {}), ...(r.summary ? { summary: r.summary } : {}), files: r.items.slice(0, 10).map((x) => ({ caption: x.caption, path: x.file })), ...(r.items.length > 10 ? { moreFiles: r.items.length - 10 } : {}) })),
         diff: d.diff, truncated: d.truncated,
         // the instruction texts (mustCheck I… names their files); text null = open the file
         projectInstructions: instructions,
@@ -487,22 +515,36 @@ const TOOLS = [
   },
   {
     name: 'svnwt_task_attach_screenshots',
-    description: 'After running UI/E2E tests (e.g. Playwright `npx playwright test` in the task worktree), attach the screenshots/videos to the task so the human sees them in the review panel. Without paths it collects test-results/ (and playwright-report/) in the worktree and reads the pass/fail status. Call it after every meaningful test run.',
+    description: 'After testing a task (on the local site with browser tools or a script, or with Playwright etc. inside the worktree), attach the screenshots / videos so the human sees the run on the task\'s review. Local site: pass on="local", url, status, summary, and the screenshot files in `paths` (absolute paths; without paths the images in the task\'s test folder are taken: `localTest.testDir` of svnwt_live_state). Worktree: without paths it collects test-results/ (and playwright-report/) there and reads the pass / fail status. The run keeps what was tested (the task\'s content, the other tasks on the working copy), so the review can tell when the task changed afterwards. Do not save screenshots inside the worktree: a new file there goes into the task. Call it after every meaningful test run.',
     inputSchema: {
       type: 'object', required: ['task'], properties: {
         task: TASK,
         paths: { type: 'array', items: { type: 'string' }, description: 'Optional image/video files or folders (absolute or relative to workPath).' },
         dir: str('Optional output folder to scan instead of auto-detection (e.g. "web/test-results").'),
-        title: str('Short label for this run, e.g. "Playwright: login flow".'),
-        status: { type: 'string', enum: ['passed', 'failed'], description: 'Override the detected status.' },
+        title: str('Short label for this run, e.g. "로그인 화면" or "Playwright: login flow".'),
+        status: { type: 'string', enum: ['passed', 'failed'], description: 'The result. Detected only for a Playwright run in the worktree: pass it for a test on the local site.' },
         summary: str('What was tested / result notes (markdown).'),
+        on: { type: 'string', enum: ['local', 'worktree'], description: 'Where it was tested: "local" = the local site / app that runs from the SVN working copy, "worktree" = run inside the task worktree.' },
+        url: str('on="local": the address of the page tested.'),
       },
     },
-    handler: (svc, a) => svc.attachArtifacts(a.task, { paths: a.paths, dir: a.dir, title: a.title, status: a.status, summary: a.summary }),
+    async handler(svc, a) {
+      const r = await svc.attachArtifacts(a.task, { paths: a.paths, dir: a.dir, title: a.title, status: a.status, summary: a.summary, on: a.on, url: a.url });
+      const notes = [];
+      if (r.inWorktree) notes.push(`These files are inside the worktree, so 자동 반영 put them on the working copy as new files of the task: ${r.inWorktree.join(', ')}. Delete them from the worktree unless they belong to the change (they are attached already).`);
+      if (r.notOnWorkingCopy) notes.push('Files of the task under notOnWorkingCopy were not on the working copy during the test (svnwt_live_state): the run says so on the review.');
+      return notes.length ? { ...r, next: notes.join(' ') } : r;
+    },
+  },
+  {
+    name: 'svnwt_local_site_set',
+    description: 'Save the address of the local site / app that runs from the SVN working copy of a scope (e.g. "http://localhost/Shop"), once the user told you or you confirmed which one it is. svnwt_live_state returns it as `localTest.site` from then on, so later tests do not ask again. Empty string = forget it. Do not save a guess.',
+    inputSchema: { type: 'object', required: ['scope', 'url'], properties: { scope: str('Scope id or any path inside the scope.'), url: str('http:// or https:// address of the site.') } },
+    handler: (svc, a) => localTest.setSite(svc, a.scope, a.url),
   },
   {
     name: 'svnwt_live_state',
-    description: 'Which tasks are on the SVN working copy now through 자동 반영 (live apply): what changes in a task worktree is copied onto the working copy about a second later, uncommitted edits too, for every active task at once, so the local site that runs from the working copy shows it. Call it before checking a change on the local environment. enabled=false: the user turned 자동 반영 off. A file belongs to one task at a time: when two tasks change the same file, the one that had it first keeps it and the other task goes in without that file. live = tasks on the working copy (files = how many of its files are there, waiting = files of it that another task or the user\'s own local change has, revertedByUser = files the user reverted there). With `task`: state "live" (all of it is there), "partial" (notOnWorkingCopy lists the files and who has them: a task number, or "local" = the user\'s own local change), "out" (by "user" = the user took it out, by "solo" = the user has another task alone there: onlyTask). paused = a 로컬 반영 / 커밋 준비 holds the working copy for now. Changes nothing.',
+    description: 'CALL THIS FIRST when asked to check / test a task on the local site or the real local environment (the IIS site / app that runs from the SVN working copy), with `task`. Which tasks are on the SVN working copy now through 자동 반영 (live apply): what changes in a task worktree is copied onto the working copy about a second later, uncommitted edits too, for every active task at once, so the local site shows it and nothing has to be requested, committed or released for a test. With `task` the working copy is first brought up to that task\'s worktree, and `localTest` gives what the test needs: the site\'s address, what changed since the last build, the other tasks on the working copy, the folder for test scripts / screenshots, and how to attach the result. enabled=false: the user turned 자동 반영 off. A file belongs to one task at a time: when two tasks change the same file, the one that had it first keeps it and the other task goes in without that file. live = tasks on the working copy (files = how many of its files are there, waiting = files of it that another task or the user\'s own local change has, revertedByUser = files the user reverted there). With `task`: state "live" (all of it is there), "partial" (notOnWorkingCopy lists the files and who has them: a task number, or "local" = the user\'s own local change), "out" (by "user" = the user took it out, by "solo" = the user has another task alone there: onlyTask). paused = a 로컬 반영 / 커밋 준비 holds the working copy for now. Without `task` it changes nothing.',
     inputSchema: { type: 'object', properties: { scope: str('Optional scope id or path.'), task: { ...TASK, description: `Optional: only the scope of this task, with the task's own place as \`task\`. ${TASK.description}` } } },
     handler: (svc, a) => liveState(svc, a),
   },
@@ -561,7 +603,7 @@ const TOOLS = [
   },
   {
     name: 'svnwt_test_request',
-    description: 'Ask to test a task on the real local environment (the SVN working copy the local IIS site / app runs from, shared DB) with every other local change set aside. Not needed while 자동 반영 has the task on the working copy already (svnwt_live_state: enabled and the task under live): test it there. Only one task can be there at a time this way, so requests wait in a queue and the user is asked before yours is applied. svnwt then puts ONLY this task (as of the given commit, default: the newest) on the working copy with every other local change set aside, and runs the scope\'s build command. Commit your work first (svnwt_task_commit). Then call svnwt_test_wait.',
+    description: 'Only for a task 자동 반영 does NOT have on the working copy (svnwt_live_state: off, or files held by the user\'s own local changes): ask to test it on the real local environment (the SVN working copy the local IIS site / app runs from, shared DB) with every other local change set aside. While 자동 반영 has the task there this makes no request and answers status "live" with `localTest`: test at once, no svnwt_test_wait / svnwt_test_release. Otherwise only one task can be there at a time this way, so requests wait in a queue and the user is asked before yours is applied. svnwt then puts ONLY this task (as of the given commit, default: the newest) on the working copy with every other local change set aside, and runs the scope\'s build command. Commit your work first (svnwt_task_commit). Then call svnwt_test_wait.',
     inputSchema: {
       type: 'object', required: ['task'], properties: {
         task: TASK,
@@ -571,6 +613,8 @@ const TOOLS = [
       },
     },
     async handler(svc, a) {
+      const there = await liveInsteadOfRequest(svc, a.task);
+      if (there) return there;
       const it = await svc.testRequest(a.task, { at: a.commit || null, note: a.note || '', writes: !!a.writes, by: 'agent' });
       return Object.assign({}, it, { next: `Call svnwt_test_wait with id "${it.id}". The user may say no.` });
     },

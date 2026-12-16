@@ -5,6 +5,7 @@ const viewed = require('../core/viewed');
 const viewedUi = require('./viewed');
 const { liveState, liveCount, liveCommit } = require('./taskRow');
 const { liveRecord, editedOf } = require('../core/live');
+const localTest = require('../core/localTest');
 
 const esc = (s) => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const VERDICT = { approve: ['승인', 'ok'], request_changes: ['변경 요청', 'bad'], comment: ['코멘트', 'info'] };
@@ -242,6 +243,13 @@ class ReviewPanel {
       } catch (_) { /* none */ }
       const reviews = this.ctx.service.listReviews(this.taskId);
       const runs = this.ctx.service.listArtifacts(this.taskId);
+      // a run made before the last commit is still about the task as it is when the content is what was tested (a test
+      // on the local site sees uncommitted edits, and they are committed afterwards): asked only when such a run exists
+      info.runState = null;
+      if (info.task.status !== 'archived' && runs.some((r) => r.state && r.commit && r.commit !== info.tip)) {
+        try { info.runState = await localTest.stateOf(this.ctx.service, this.ctx.service.resolveScope(info.task.scopeId), info.task, { maxAgeMs: UI_WT_MAX_AGE_MS }); } catch (_) { /* by commit */ }
+        if (gen !== this.gen) return;
+      }
       let activity = null;
       try { if (info.task.agent) activity = this.ctx.service.agentActivity(this.taskId); } catch (_) { /* no session */ }
       this.panel.title = `#${info.task.no} ${info.task.title}`;
@@ -297,7 +305,7 @@ class ReviewPanel {
   /** Small link next to the file list: the keys as its tooltip, the keyboard shortcuts editor on click. */
   keysLink() { return ` <a href="#" data-cmd="shortcuts" class="keys" title="${esc(KEYS_TIP)}">단축키</a>`; }
 
-  renderRuns(runs, tip) {
+  renderRuns(runs, tip, state = null) {
     if (!runs.length) return '';
     const wv = this.panel.webview;
     const pretty = (caption) => {
@@ -308,7 +316,7 @@ class ReviewPanel {
     };
     return runs.slice().reverse().map((r, idx) => {
       const st = r.status === 'passed' ? '<span class="badge ok">통과</span>' : r.status === 'failed' ? '<span class="badge bad">실패</span>' : '';
-      const stale = r.commit && r.commit !== tip ? '<span class="muted">(이전 커밋 기준)</span>' : '';
+      const stale = r.commit && r.commit !== tip && localTest.isStale(r, { tip, state }) !== false ? '<span class="muted">(이전 커밋 기준)</span>' : '';
       const failed = (r.failedTests || []).length ? `<div class="muted">실패한 테스트: ${esc(r.failedTests.join(', '))}</div>` : '';
       const items = r.items.map((it) => {
         const src = wv.asWebviewUri(vscode.Uri.file(it.file));
@@ -627,7 +635,7 @@ class ReviewPanel {
       // sections with nothing in them are left out: the status box already says what is missing
       ['files', files.length ? `<section><h2>변경된 파일 <span class="muted">(${files.length})</span>${viewHead}${this.keysLink()}</h2>${this.viewBar(vs)}<table class="files">${fileRows}</table></section>` : ''],
       ['commits', commitRows ? `<section><h2>커밋 <span class="muted">(${info.commits.length})</span></h2><ol class="commits" reversed>${commitRows}</ol></section>` : ''],
-      ['runs', runs.length ? `<section><h2>테스트 화면 <span class="muted">(${runs.length}회)</span></h2>${this.renderRuns(runs, info.tip)}</section>` : ''],
+      ['runs', runs.length ? `<section><h2>테스트 화면 <span class="muted">(${runs.length}회)</span></h2>${this.renderRuns(runs, info.tip, info.runState)}</section>` : ''],
       ['reviews', reviews.length ? `<section><h2>리뷰</h2>${reviewHtml}</section>` : ''],
     ].filter(([, html]) => html);
   }
