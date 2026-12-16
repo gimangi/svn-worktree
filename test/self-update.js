@@ -19,7 +19,7 @@ const env = require('../src/core/env');
 const { run, decode } = require('../src/core/proc');
 const core = require('../src/core/selfUpdate');
 const { createSelfUpdate } = require('../src/ext/selfUpdate');
-const { build } = require('../scripts/build-vsix');
+const { build, outFile, vsixName } = require('../scripts/build-vsix');
 
 let step = 0;
 const ok = (msg) => console.log(`  ok ${++step} - ${msg}`);
@@ -206,15 +206,20 @@ async function main() {
   const outA = path.join(ROOT, 'buildA');
   const a = build({ configFile: cfgFile, outDir: outA });
   assert.strictEqual(a.config, url);
+  assert.strictEqual(path.basename(a.out), `svnwt-${require('../package.json').version}.vsix`, 'named after the update folder (.../tools/svnwt)');
+  assert.strictEqual(a.out, outFile({ configFile: cfgFile, outDir: outA }));
   assert.ok(fs.readFileSync(a.out).includes('extension/svnwt.config.json'));
   const b = build({ configFile: cfgFile, outDir: path.join(ROOT, 'buildB'), publicBuild: true });
   assert.strictEqual(b.config, null);
+  assert.strictEqual(path.basename(b.out), `svn-worktree-${require('../package.json').version}.vsix`, 'public build: package name');
+  assert.strictEqual(vsixName('0.5.33', 'https://svn.example/extensions/team.svnwt/'), 'team.svnwt-0.5.33.vsix');
+  assert.strictEqual(vsixName('0.5.33', 'https://svn.example/svn/%ED%8C%80%20%EB%B0%B0%ED%8F%AC'), 'svn-worktree-0.5.33.vsix', 'not a plain file name: package name');
   assert.ok(!fs.readFileSync(b.out).includes('svnwt.config.json'));
   const c = build({ configFile: path.join(ROOT, 'none.json'), outDir: path.join(ROOT, 'buildC') });
   assert.strictEqual(c.config, null);
   fs.writeFileSync(cfgFile, '{ "other": 1 }');
   assert.throws(() => build({ configFile: cfgFile, outDir: path.join(ROOT, 'buildD') }), /updateUrl/);
-  ok('build: config packed, left out with --public or when absent, a config without updateUrl fails the build');
+  ok('build: config packed, left out with --public or when absent, a config without updateUrl fails the build; VSIX named after the update folder');
 
   console.log(`# ${step} passed`);
 }

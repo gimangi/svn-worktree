@@ -251,8 +251,10 @@ async function setup() {
 
   // extension into an isolated profile
   // the vsix of the version being tested (sorting names puts 0.4.10 before 0.4.9)
-  const vsix = `svn-worktree-${require(path.join(REPO, 'package.json')).version}.vsix`;
-  if (!fs.existsSync(path.join(REPO, 'dist', vsix))) throw new Error('not built: dist/' + vsix);
+  // team build (svnwt.config.json packed) or public build, whichever was built
+  const { outFile } = require(path.join(REPO, 'scripts', 'build-vsix'));
+  const vsix = [outFile(), outFile({ publicBuild: true })].map((f) => path.basename(f)).find((f) => fs.existsSync(path.join(REPO, 'dist', f)));
+  if (!vsix) throw new Error('not built: dist/' + path.basename(outFile()));
   const cli = path.join(path.dirname(CODE), 'bin', 'code.cmd');
   execFileSync('cmd.exe', ['/d', '/c', cli, '--extensions-dir', path.join(ROOT, 'ext'), '--install-extension', path.join(REPO, 'dist', vsix), '--force'], { stdio: 'ignore' });
   const user = path.join(ROOT, 'ud', 'User');

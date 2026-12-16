@@ -1,7 +1,9 @@
 'use strict';
 /**
- * Build dist/svn-worktree-<version>.vsix without npm/vsce (a VSIX is an OPC zip).
+ * Build dist/<name>-<version>.vsix without npm/vsce (a VSIX is an OPC zip).
  *   scripts\build-vsix.cmd
+ * <name> is the last folder of the update URL when svnwt.config.json is packed (`.../extensions/team.svnwt` →
+ * `team.svnwt-0.5.33.vsix`, the name the update folder takes), otherwise the package name (`svn-worktree`).
  */
 const fs = require('fs');
 const path = require('path');
@@ -82,6 +84,27 @@ function contentTypesFor(names) {
 
 const { zip } = require('./zip');
 
+/** Update URL from a config file's text; throws when it has none (a broken file fails the build, not the update later). */
+function updateUrlOf(data) {
+  const j = JSON.parse(data.toString('utf8').replace(/^\uFEFF/, ''));
+  if (!j || typeof j.updateUrl !== 'string' || !j.updateUrl.trim()) throw new Error(`${CONFIG}: "updateUrl" 이 없습니다.`);
+  return j.updateUrl.trim();
+}
+
+/** VSIX file name: `<last folder of updateUrl>-<version>.vsix`, or `<package name>-<version>.vsix` without one. */
+function vsixName(version, updateUrl) {
+  let folder = updateUrl ? updateUrl.replace(/\/+$/, '').split('/').pop() : '';
+  try { folder = decodeURIComponent(folder); } catch (_) { /* keep as is */ }
+  return `${/^[\w.-]+$/.test(folder) ? folder : pkg.name}-${version}.vsix`;
+}
+
+/** Where a build with these options puts the VSIX (same options as build). */
+function outFile(opts = {}) {
+  const configFile = opts.configFile || path.join(root, CONFIG);
+  const url = !opts.publicBuild && fs.existsSync(configFile) ? updateUrlOf(fs.readFileSync(configFile)) : null;
+  return path.join(opts.outDir || path.join(root, 'dist'), vsixName(opts.version || pkg.version, url));
+}
+
 /**
  * @param {{publicBuild?:boolean, configFile?:string, outDir?:string, version?:string, publisher?:string}} [opts] version, publisher: tests only
  * @returns {{out:string, files:number, config:string|null}} config: the update URL packed, or null
@@ -101,9 +124,7 @@ function build(opts = {}) {
   const configFile = opts.configFile || path.join(root, CONFIG);
   if (!opts.publicBuild && fs.existsSync(configFile)) {
     const data = fs.readFileSync(configFile);
-    const j = JSON.parse(data.toString('utf8').replace(/^﻿/, '')); // a broken file fails the build, not the update later
-    if (!j || typeof j.updateUrl !== 'string' || !j.updateUrl.trim()) throw new Error(`${CONFIG}: "updateUrl" 이 없습니다.`);
-    config = j.updateUrl.trim();
+    config = updateUrlOf(data);
     entries.push({ name: 'extension/' + CONFIG, data });
   }
   const partNames = ['extension.vsixmanifest', ...entries.map((e) => e.name)];
@@ -114,7 +135,7 @@ function build(opts = {}) {
   ];
   const outDir = opts.outDir || path.join(root, 'dist');
   fs.mkdirSync(outDir, { recursive: true });
-  const out = path.join(outDir, `${pkg.name}-${version}.vsix`);
+  const out = path.join(outDir, vsixName(version, config));
   fs.writeFileSync(out, zip(all));
   return { out, files: entries.length, config };
 }
@@ -125,4 +146,4 @@ if (require.main === module) {
   console.log(r.config ? `  업데이트 위치 포함 (${CONFIG}): ${r.config}` : `  업데이트 위치 없음 (${CONFIG} ${process.argv.includes('--public') ? '제외' : '없음'}) — 자동 업데이트하지 않는 빌드`);
 }
 
-module.exports = { build, CONFIG };
+module.exports = { build, outFile, vsixName, CONFIG };

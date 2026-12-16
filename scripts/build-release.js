@@ -2,7 +2,7 @@
 /**
  * Release bundle for bringing into an internal network:
  *   dist/svnwt-<ver>-release.zip
- *     svnwt-<ver>/svn-worktree-<ver>.vsix, INSTALL.md, CHANGELOG.md, README.md,
+ *     svnwt-<ver>/<name>-<ver>.vsix (name: see build-vsix.js), INSTALL.md, CHANGELOG.md, README.md,
  *                 svnwt-<ver>-source.zip, test-report/, SHA256SUMS.txt
  *   scripts\build-release.cmd
  */
@@ -22,7 +22,7 @@ const name = `svnwt-${ver}`;
 const r = spawnSync(process.execPath, [path.join(__dirname, 'build-vsix.js'), ...process.argv.slice(2)], { env: process.env, encoding: 'utf8' });
 if (r.status !== 0) throw new Error(r.stderr || r.stdout);
 process.stdout.write(r.stdout);
-const vsix = path.join(root, 'dist', `${pkg.name}-${ver}.vsix`);
+const vsix = require('./build-vsix').outFile({ publicBuild: process.argv.includes('--public') });
 
 function walk(rel, out, skip = () => false) {
   const abs = path.join(root, rel);
@@ -38,7 +38,7 @@ const sourceZip = zip(srcFiles.map((f) => ({ name: `${name}-source/${f}`, data: 
 
 // 3) bundle
 const files = [
-  { name: `${pkg.name}-${ver}.vsix`, data: fs.readFileSync(vsix) },
+  { name: path.basename(vsix), data: fs.readFileSync(vsix) },
   { name: 'INSTALL.md', data: fs.readFileSync(path.join(root, 'INSTALL.md')) },
   { name: 'CHANGELOG.md', data: fs.readFileSync(path.join(root, 'CHANGELOG.md')) },
   { name: 'README.md', data: fs.readFileSync(path.join(root, 'README.md')) },
