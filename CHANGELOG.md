@@ -5,7 +5,8 @@
   - 팀 빌드 (`svnwt.config.json` 포함) 의 VSIX 이름도 `dist\team.svnwt-<버전>.vsix` 로 나옴. 이름을 바꾸지 않고 그대로 올리면 됨. `--public` 빌드는 전과 같이 `svn-worktree-<버전>.vsix`
 - **자동 반영된 작업을 에이전트가 로컬 사이트에서 바로 테스트**: 에이전트에게 작업을 로컬 사이트에서 확인하라고 하면 커밋·반영 요청·되돌리기 없이 테스트하고 화면을 작업에 첨부함. 전에는 에이전트가 커밋하고 `svnwt_test_request` 로 반영을 요청한 뒤 결과를 계속 기다렸음
   - `svnwt_live_state` 에 작업을 주면 사이트 주소, 마지막 빌드 뒤 변경된 파일, 같이 반영된 다른 작업, 반영되지 않은 파일, 테스트 파일을 둘 폴더를 알려 줌. 조회 전에 그 작업의 최신 변경을 먼저 반영함 (VS Code 창이 닫혀 있어도)
-  - 사이트 주소는 프로젝트 파일에서 찾음 (csproj 의 `<IISUrl>`, .sln 의 웹 사이트, `launchSettings.json`). 하나로 정해지지 않으면 에이전트가 사용자에게 물어 `svnwt_local_site_set` 으로 scope 에 저장함
+  - 사이트 주소는 IIS 설정 (`applicationHost.config`) 에서 실제 경로가 이 working copy 인 사이트를 찾아 바인딩과 애플리케이션 경로로 만듦 (호스트 이름이 있는 바인딩은 그 이름으로). 그런 사이트가 여럿이면 에이전트가 어느 것인지 물음
+    - IIS 설정은 보통 관리자 권한이 있어야 읽힘. 읽지 못했거나 그런 사이트가 없으면 프로젝트 파일에서 찾음 (csproj 의 `<IISUrl>`, .sln 의 웹 사이트, `launchSettings.json`). 그래도 하나로 정해지지 않으면 에이전트가 사용자에게 물어 `svnwt_local_site_set` 으로 scope 에 저장함. 저장한 주소가 있으면 그 주소를 씀
   - 테스트 스크립트와 스크린샷은 worktree 밖의 작업별 테스트 폴더에 둠. 전에는 worktree 에 만든 스크린샷·스크립트가 작업 변경으로 working copy 에 반영되고 작업 changelist 에 들어갔음. worktree 안에 있는 파일을 첨부하면 지우라고 알려 줌. 테스트 폴더는 작업을 보관할 때 지움
   - 자동 반영된 작업에 `svnwt_test_request` 를 부르면 요청을 만들지 않고 바로 테스트하라고 답함
   - 파일이 겹쳐 일부만 반영된 작업은 에이전트가 `svnwt_live_apply` 로 온전히 반영한 뒤 테스트함. 답에 테스트에 필요한 정보가 같이 옴. 그런 작업에 `svnwt_test_request` 를 부르면 요청을 만들지 않고 `svnwt_live_apply` 를 쓰라고 답함

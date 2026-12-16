@@ -49,6 +49,7 @@ async function until(what, fn, ms = 30000) {
 }
 
 async function main() {
+  process.env.SVNWT_IIS_CONFIG = path.join(ROOT, 'no-iis.config'); // this PC's own IIS is not part of the test
   const t = await env.detect(true);
   const SVN = t.svn.path;
   const svn = (...a) => cp.execFileSync(SVN, ['--non-interactive', ...a], { encoding: 'utf8', windowsHide: true });
@@ -163,6 +164,55 @@ async function main() {
   for (const x of ['Shop.csproj', 'Admin', 'Core']) fs.rmSync(f(x), { recursive: true, force: true });
   fs.rmSync(path.join(wc, 'All.sln'));
   ok('the site address: IISUrl of a project, launchSettings.json, a web site project of a .sln (IIS first, one IIS address is used, several are offered); svnwt_local_site_set saves the one the user gave');
+
+  // 2b) IIS's own configuration: the site whose folder is this working copy, and where it listens
+  const iisFile = path.join(ROOT, 'applicationHost.config');
+  const siteXml = (name, bindings, apps) => `<site name="${name}" id="1">${apps.map(([p, dir]) => `<application path="${p}" applicationPool="x"><virtualDirectory path="/" physicalPath="${dir}" /></application>`).join('')}<bindings>${bindings.map(([proto, info]) => `<binding protocol="${proto}" bindingInformation="${info}" />`).join('')}</bindings></site>`;
+  const iis = (...sites) => W(iisFile, `<?xml version="1.0" encoding="UTF-8"?>\r\n<configuration><system.applicationHost><sites>\r\n${sites.join('\r\n')}\r\n<!-- ${siteXml('gone', [['http', '*:1:']], [['/', trunk]])} -->\r\n<siteDefaults><logFile logFormat="W3C" /></siteDefaults></sites></system.applicationHost></configuration>\r\n`);
+  const siteNow = async () => { const x = (await callTool('svnwt_live_state', { task: T1.id })).localTest; return [x.site, x.siteFrom, x.siteCandidates && x.siteCandidates.map((c) => c.url), x.siteNote]; };
+  await callTool('svnwt_local_site_set', { scope: scope.id, url: '' });
+  assert.deepStrictEqual(await siteNow(), [null, undefined, undefined, undefined], 'no IIS on this PC, nothing saved: the agent asks');
+  // a site with an application whose folder is the scope's Web folder (written in another case, with a trailing
+  // separator), an application under that one, a virtual directory elsewhere, and another site
+  fs.mkdirSync(f('Api'), { recursive: true });
+  iis(siteXml('Default Web Site', [['https', '*:443:'], ['net.tcp', '808:*'], ['http', '*:8080:']], [['/', '%SystemDrive%\\inetpub\\wwwroot'], ['/Shop', web.toUpperCase() + '\\'], ['/Shop/Api', f('Api')]]),
+    siteXml('Other', [['http', '*:80:other.local']], [['/', 'C:\\other &amp; more']]));
+  process.env.SVNWT_IIS_CONFIG = iisFile;
+  r = await siteNow();
+  assert.deepStrictEqual([r[0], /^IIS site "Default Web Site" \/Shop \(/.test(r[1]), r[2], r[3]], ['http://localhost:8080/Shop', true, undefined, undefined], JSON.stringify(r));
+  // it wins over what a project file names; the saved address wins over it
+  W(f('Shop.csproj'), '<Project><IISUrl>http://localhost/Old</IISUrl></Project>');
+  localTest.setSite(s, scope.id, null);
+  assert.strictEqual((await siteNow())[0], 'http://localhost:8080/Shop');
+  await callTool('svnwt_local_site_set', { scope: scope.id, url });
+  assert.deepStrictEqual((await siteNow()).slice(0, 2), [url, 'saved (svnwt_local_site_set)']);
+  await callTool('svnwt_local_site_set', { scope: scope.id, url: '' });
+  // a host header; the site's folder above the scope folder (the working copy root); a specific address
+  iis(siteXml('Shop', [['http', '*:80:shop.local']], [['/', web]]));
+  assert.strictEqual((await siteNow())[0], 'http://shop.local');
+  iis(siteXml('Root', [['http', '127.0.0.1:81:']], [['/app', wc]]));
+  assert.strictEqual((await siteNow())[0], 'http://localhost:81/app/trunk');
+  iis(siteXml('Lan', [['https', '10.0.0.5:8443:']], [['/', trunk]]));
+  assert.strictEqual((await siteNow())[0], 'https://10.0.0.5:8443');
+  // two sites run from it: offered, not picked
+  iis(siteXml('A', [['http', '*:81:']], [['/', web]]), siteXml('B', [['http', '*:82:']], [['/', trunk]]));
+  r = await siteNow();
+  assert.deepStrictEqual([r[0], r[2]], [null, ['http://localhost:81', 'http://localhost:82']], JSON.stringify(r));
+  // no site there runs from this working copy: what the project file names, and without one the agent is told IIS was read
+  iis(siteXml('Other', [['http', '*:80:']], [['/', 'C:\\other']]));
+  assert.deepStrictEqual((await siteNow()).slice(0, 2), ['http://localhost/Old', path.join('Web', 'Shop.csproj')]);
+  fs.rmSync(f('Shop.csproj'));
+  localTest.setSite(s, scope.id, null);
+  r = await siteNow();
+  assert(r[0] === null && /No IIS site on this PC runs from this working copy/.test(r[3]), JSON.stringify(r));
+  // the file cannot be read (administrators only): asked, and told why
+  process.env.SVNWT_IIS_CONFIG = ROOT;
+  r = await siteNow();
+  assert(r[0] === null && /administrator rights/.test(r[3]), JSON.stringify(r));
+  process.env.SVNWT_IIS_CONFIG = path.join(ROOT, 'no-iis.config');
+  fs.rmSync(f('Api'), { recursive: true, force: true });
+  await callTool('svnwt_local_site_set', { scope: scope.id, url });
+  ok('IIS\'s configuration: the site whose folder is this working copy gives the address (binding, application path, host header); several are offered; saved address first; unreadable or no such site: the agent asks');
 
   // 3) svnwt_test_request is what an agent asked to "check it on the local site" reaches for: no request while live
   r = await callTool('svnwt_test_request', { task: String(T1.no), note: '제목 확인' });

@@ -11,6 +11,9 @@
  *   - `isStale`: a run is about the task as it is now while the content is the same. The commit does not tell with
  *     자동 반영: a test sees uncommitted edits, and committing what was tested changes nothing.
  *
+ * The address comes from IIS's own configuration when a site there runs from this working copy (iisSites), else from
+ * what the user told an agent (svnwt_local_site_set) or the project files name.
+ *
  * Scope data: scope.localSite (the address, saved by an agent once the user gave it: svnwt_local_site_set),
  * <scope home>/builds/last.json (the last build of the working copy), <scope home>/tasks/<id>.test (test files).
  */
@@ -39,6 +42,91 @@ function cleanUrl(u) {
 
 const SKIP = /^(\.svn|\.git|\.vs|\.idea|bin|obj|node_modules|packages|bower_components|TestResults|PrecompiledWeb)$/i;
 const found = new Map(); // scope id -> { at, list }
+
+// ---- IIS's own configuration: which site runs from which folder, and where it listens
+
+/** %windir%\System32\inetsrv\config\applicationHost.config (SVNWT_IIS_CONFIG: another file, for tests). */
+const iisConfigFile = () => process.env.SVNWT_IIS_CONFIG || path.join(process.env.windir || process.env.SystemRoot || 'C:\\Windows', 'System32', 'inetsrv', 'config', 'applicationHost.config');
+const xmlText = (s) => String(s).replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+const attrs = (s) => { const o = {}; const re = /([\w:.-]+)\s*=\s*"([^"]*)"/g; for (let m = re.exec(s); m; m = re.exec(s)) o[m[1]] = xmlText(m[2]); return o; };
+const expandEnv = (p) => String(p).replace(/%([^%]+)%/g, (all, n) => { const k = Object.keys(process.env).find((x) => lk(x) === lk(n)); return k ? process.env[k] : all; });
+/** A folder as one string to compare: links resolved when it exists, lower case, no trailing separator. */
+const realDir = (p) => { let r = path.resolve(p); try { r = fs.realpathSync.native(r); } catch (_) { /* not there: as written */ } return lk(r).replace(/[\\/]+$/, ''); };
+const below = (child, parent) => child === parent || child.startsWith(parent + path.sep);
+const joinUrl = (...parts) => '/' + parts.map((x) => String(x || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')).filter(Boolean).join('/');
+
+/** http://host[:port] of an IIS binding ("ip:port:host header"); null for another protocol (net.tcp …). */
+function bindingUrl(protocol, info) {
+  const proto = lk(protocol);
+  if (proto !== 'http' && proto !== 'https') return null;
+  const m = /^(.*):(\d+):([^:]*)$/.exec(String(info || ''));
+  if (!m) return null;
+  const ip = m[1].replace(/^\[|\]$/g, '');
+  // a host header: only requests with that name reach the site; else any name does, so this PC's own
+  const host = m[3] || (!ip || ip === '*' || ip === '0.0.0.0' || ip === '127.0.0.1' || ip === '::' || ip === '::1' ? 'localhost' : ip.includes(':') ? `[${ip}]` : ip);
+  const port = Number(m[2]);
+  return `${proto}://${host}${port === (proto === 'http' ? 80 : 443) ? '' : `:${port}`}`;
+}
+
+let iisRead = null; // { key, value }
+/**
+ * Every folder an IIS site serves: [{ site, path (application + virtual directory), dir, base (http://host[:port]) }].
+ * state: 'ok' | 'none' (no IIS on this PC) | 'unreadable' (the file is there but this process may not read it: it is
+ * readable by administrators only on a default installation). Read again only when the file changed.
+ */
+function iisSites() {
+  const file = iisConfigFile();
+  const key = `${file}|${statKey(file)}`;
+  if (iisRead && iisRead.key === key) return iisRead.value;
+  let text = null;
+  let state = 'ok';
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { state = e && e.code === 'ENOENT' ? 'none' : 'unreadable'; }
+  const list = [];
+  if (text !== null) {
+    const body = text.replace(/<!--[\s\S]*?-->/g, '');
+    const siteRe = /<site\b([^>]*)>([\s\S]*?)<\/site>/gi;
+    for (let sm = siteRe.exec(body); sm; sm = siteRe.exec(body)) {
+      const name = attrs(sm[1]).name || '';
+      const bases = [];
+      const bRe = /<binding\b([^>]*?)\/?>/gi;
+      for (let b = bRe.exec(sm[2]); b; b = bRe.exec(sm[2])) { const a = attrs(b[1]); const u = bindingUrl(a.protocol, a.bindingInformation); if (u) bases.push(u); }
+      const base = bases.find((u) => u.startsWith('http://')) || bases[0];
+      if (!base) continue;
+      const appRe = /<application\b([^>]*)>([\s\S]*?)<\/application>/gi;
+      for (let am = appRe.exec(sm[2]); am; am = appRe.exec(sm[2])) {
+        const app = attrs(am[1]).path || '/';
+        const vRe = /<virtualDirectory\b([^>]*?)\/?>/gi;
+        for (let v = vRe.exec(am[2]); v; v = vRe.exec(am[2])) {
+          const a = attrs(v[1]);
+          if (a.physicalPath) list.push({ site: name, path: joinUrl(app, a.path), dir: expandEnv(a.physicalPath), base });
+        }
+      }
+    }
+  }
+  iisRead = { key, value: { state, list } };
+  return iisRead.value;
+}
+
+/**
+ * The IIS sites that run from the scope's working copy: the folder a site (an application, a virtual directory of it)
+ * serves is the scope folder or one below it, or the scope folder is below it (then the address goes down to it).
+ * A folder inside another one of the same site is a part of it (an application under it) and is left out.
+ * @returns {{state: string, list: Array<{url:string, kind:'iisSite', from:string}>}}
+ */
+function iisFor(scope) {
+  const { state, list } = iisSites();
+  const wc = realDir(scope.svnPath);
+  const hits = [];
+  for (const x of list) {
+    const dir = realDir(x.dir);
+    if (below(dir, wc)) hits.push({ dir, url: x.base + (x.path === '/' ? '' : x.path), x });
+    else if (below(wc, dir)) hits.push({ dir: wc, url: x.base + joinUrl(x.path, path.relative(dir, wc)), x });
+  }
+  const top = hits.filter((h) => !hits.some((o) => o !== h && o.x.site === h.x.site && o.dir !== h.dir && below(h.dir, o.dir)));
+  const out = [];
+  for (const h of top) if (!out.some((o) => lk(o.url) === lk(h.url))) out.push({ url: h.url, kind: 'iisSite', from: `IIS site "${h.x.site}"${h.x.path === '/' ? '' : ` ${h.x.path}`} (${h.x.dir})` });
+  return { state, list: out };
+}
 
 /**
  * Addresses the project files name for the site, IIS first: a web application project's IISUrl (*.csproj / *.vbproj
@@ -107,12 +195,22 @@ async function detectSites(service, scopeRef) {
 }
 
 /**
- * The local site's address: the one saved for the scope, else the one the project files name when they name one IIS
- * address (or a single address of any kind). { url, source: 'saved' | <file> | null, candidates? }
+ * The local site's address: the one saved for the scope; else the IIS site that runs from this working copy, when
+ * IIS's configuration can be read and has one (several: offered, not picked); else the one the project files name
+ * when they name one IIS address (or a single address of any kind).
+ * { url, source: 'saved' | <IIS site> | <file> | null, candidates?, iis: 'ok' | 'none' | 'unreadable' }
  */
 async function site(service, scopeRef) {
   const scope = service.resolveScope(scopeRef);
   if (scope.localSite) return { url: scope.localSite, source: 'saved' };
+  const iisCfg = iisFor(scope);
+  if (iisCfg.list.length === 1) return { url: iisCfg.list[0].url, source: iisCfg.list[0].from, iis: iisCfg.state };
+  if (iisCfg.list.length) return { url: null, source: null, candidates: iisCfg.list.slice(0, 8), iis: iisCfg.state };
+  const r = await siteOfProject(service, scope);
+  return Object.assign(r, { iis: iisCfg.state });
+}
+
+async function siteOfProject(service, scope) {
   const list = await detectSites(service, scope.id);
   const iis = list.filter((x) => x.kind === 'iis');
   const one = iis.length === 1 ? iis[0] : list.length === 1 ? list[0] : null;
@@ -234,7 +332,7 @@ function changedSinceBuild(scope, last) {
 
 const HOW = [
   'How to check the task on the local site (it runs from the SVN working copy, where 자동 반영 keeps this task\'s files as its worktree has them, uncommitted edits too):',
-  '1. Address: `site`. When it is null do not guess: ask the user for the address, then save it with svnwt_local_site_set so later tests have it (`siteCandidates`, when given, are addresses the project files name: ask which one).',
+  '1. Address: `site` (`siteFrom` says where it is from: an IIS site whose folder is this working copy, the address saved for the scope, or a project file). When it is null do not guess: ask the user for the address, then save it with svnwt_local_site_set so later tests have it (`siteCandidates`, when given, are the IIS sites that run from this working copy or the addresses the project files name: ask which one).',
   '2. Build: only when a file in `build.changedSinceBuild` is compiled code (.cs, .vb, a project file …): svnwt_local_build_run, and stop when it fails. Pages, scripts and styles need none.',
   '3. Test with the browser tools you have (Playwright etc.) or a script; with no browser tool, headless Edge takes a screenshot: msedge --headless=new --user-data-dir=<testDir>\\edge --window-size=1280,900 --screenshot=<file.png> <url>. Put one-off scripts and screenshots in `testDir`, NOT in the worktree: a new file there goes onto the working copy and into the task\'s changelist. (A test that is part of the task itself belongs in the worktree.) On a shared DB use only test accounts / test data and clean up what you created.',
   '4. svnwt_task_attach_screenshots with on="local", url (the page you checked), status and summary; `paths` = the screenshot files (without paths the images in testDir are taken). The user sees the run on the task\'s review.',
@@ -254,6 +352,8 @@ async function before(service, ref) {
   const dir = store.ensureDir(testDir(scope, task));
   return {
     site: st.url, ...(st.url ? { siteFrom: st.source === 'saved' ? 'saved (svnwt_local_site_set)' : st.source } : {}), ...(st.candidates ? { siteCandidates: st.candidates } : {}),
+    ...(!st.url && st.iis === 'unreadable' ? { siteNote: 'IIS is installed, but its configuration could not be read (administrator rights are needed for that file), so svnwt could not look up which site runs from this working copy.' } : {}),
+    ...(!st.url && !st.candidates && st.iis === 'ok' ? { siteNote: 'No IIS site on this PC runs from this working copy folder (IIS\'s configuration was read).' } : {}),
     workingCopy: scope.svnPath,
     build: { last: last ? { at: last.at, ok: last.ok } : null, changedSinceBuild: changed.slice(0, 30), ...(changed.length > 30 ? { more: changed.length - 30 } : {}) },
     ...(wc.others.length ? { otherTasks: wc.others, otherTasksNote: 'These tasks are on the same working copy: the site shows their changes too. When what you check may depend on them, say so in the summary.' } : {}),
@@ -299,4 +399,4 @@ async function snapshot(service, ref, { on = null, url = null, sources = [] } = 
   return { meta, leaked };
 }
 
-module.exports = { detectSites, site, setSite, noteBuild, lastBuild, stateOf, isStale, testDir, testMedia, onWorkingCopy, changedSinceBuild, before, snapshot, cleanUrl, HOW };
+module.exports = { detectSites, iisSites, iisFor, site, setSite, noteBuild, lastBuild, stateOf, isStale, testDir, testMedia, onWorkingCopy, changedSinceBuild, before, snapshot, cleanUrl, HOW };
