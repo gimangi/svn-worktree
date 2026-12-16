@@ -521,7 +521,8 @@ function createLive(service) {
    * Bring the working copy in line with the worktrees: `tasks` (ids) are read again, null = every active task.
    * The tasks that wait for a file are read with every sync (the file may be free now).
    * `force`: the task the user asked for whole; every file another task has moves to it, and the files of it the user
-   * reverted in the working copy are put again. (Not the user's own local changes: those are picked file by file.)
+   * reverted in the working copy are put again. (Not the user's own local changes: those are picked file by file,
+   * or all of them with `takeLocal`, which the user was asked about: their versions go to the 보관본 list.)
    * `deep`: ask svn about the live files even when nothing seems to have changed (the user asked for the task).
    * A task whose files were all reverted is out like one the user took out (by 'user'), until it is put back.
    * `over` (a task id, 커밋 준비): its live files the user edited in the working copy are the task's again.
@@ -529,11 +530,12 @@ function createLive(service) {
    * so, and the SVN base is read again. A task marked 커밋 준비됨 that changed or is not whole any more loses the mark.
    * @returns {Promise<{paused?: boolean, live: Array, out: Array, notify: Array, took: Array, solo: string|null, changed: number, committed: Array, prepared: Array, unprepared: Array}>}
    *   took: tasks that gave files up to the task the user picked, [{ id, no, title, files }]
+   *   aside: the user's local changes a picked task replaced in this sync, [{ rel, stash }] (in the 보관본 list)
    *   committed: tasks found committed now, [{ id, no, title }]; prepared / unprepared: tasks that got / lost 커밋 준비됨, [{ id, no, title }]
    */
-  async function sync(scopeRef, { tasks = null, force = null, deep = false, over = null } = {}) {
+  async function sync(scopeRef, { tasks = null, force = null, deep = false, over = null, takeLocal = false } = {}) {
     const scope = s.resolveScope(scopeRef);
-    const paused = { paused: true, live: [], out: [], notify: [], took: [], solo: null, changed: 0, committed: [], prepared: [], unprepared: [] };
+    const paused = { paused: true, live: [], out: [], notify: [], took: [], aside: [], solo: null, changed: 0, committed: [], prepared: [], unprepared: [] };
     if (s._commitMarker(scope)) return paused;
     return s._scopeLock(scope, `${scope.id}: 자동 반영`, async () => {
       if (s._commitMarker(scope)) return paused;
@@ -594,6 +596,7 @@ function createLive(service) {
       });
       const runs = new Map();
       const notify = [];
+      const aside = []; // the user's local changes a picked task replaced now
       const committed = [];
       const prepared = [];
       const unprepared = [];
@@ -640,8 +643,8 @@ function createLive(service) {
           continue;
         }
         let c = await claim(scope, svn, rec, id, want);
-        if (force === id && Object.values(c.wait).some((o) => o !== 'local')) {
-          for (const [rel, o] of Object.entries(c.wait)) if (o !== 'local') rec.pick[lk(rel)] = id;
+        if (force === id && Object.values(c.wait).some((o) => takeLocal || o !== 'local')) {
+          for (const [rel, o] of Object.entries(c.wait)) if (takeLocal || o !== 'local') rec.pick[lk(rel)] = id;
           c = await claim(scope, svn, rec, id, want);
         }
         // files the user picked this task for: out of the task that has them (a hand edit of it goes to the 보관본 list)
@@ -655,7 +658,12 @@ function createLive(service) {
           went = true;
           changed++;
         }
-        for (const x of c.localTake) { rec.local[lk(x.rel)] = await setLocalAside(scope, svn, t, x.rel, x.item); changed++; }
+        for (const x of c.localTake) {
+          const l = await setLocalAside(scope, svn, t, x.rel, x.item);
+          rec.local[lk(x.rel)] = l;
+          aside.push({ rel: x.rel, stash: l.stash });
+          changed++;
+        }
         const r = await putIn(scope, svn, t, c.mine, prev, unsaved, { look: deep || force === id || (stamp === null && !tasks), reput: force === id, over: over === id, stamp });
         changed += r.changed;
         if (r.tidy) went = true;
@@ -718,7 +726,7 @@ function createLive(service) {
       if (changed) store.touchEvents({ scope: scope.id, live: changed });
       const title = (id) => (all.get(id) ? all.get(id).title : '');
       return {
-        live: liveList(scope, rec, all), out: outList(rec, all), notify, solo: rec.solo, changed, committed, prepared, unprepared,
+        live: liveList(scope, rec, all), out: outList(rec, all), notify, solo: rec.solo, changed, committed, prepared, unprepared, aside,
         took: [...took].map(([id, files]) => ({ id, no: all.get(id) ? all.get(id).no : null, title: title(id), files: files.sort() })),
       };
     });
@@ -833,16 +841,18 @@ function createLive(service) {
 
   /**
    * The task whole (an agent's request, a task put in again): every file another task has moves to it. With a local
-   * change of the user in the way it cannot be whole, so nothing is taken from the other tasks either (blockedBy).
+   * change of the user in the way it cannot be whole, so nothing is taken from the other tasks either (blockedBy),
+   * unless the user said yes to that too (`local`): their versions of those files go to the 보관본 list (r.aside)
+   * and come back when the task leaves the file.
    */
-  async function switchTo(ref) {
+  async function switchTo(ref, { local = false } = {}) {
     const { scope, task } = s.resolveTask(ref);
     const p = await plan(task.id);
-    if (p.state === 'local') {
+    if (p.state === 'local' && !local) {
       const st = state(scope.id);
-      return { live: st.live, out: st.out, notify: [], took: [], solo: st.solo, changed: 0, ok: false, blockedBy: { with: p.with.map((x) => (x.local ? 'local' : x.id)), files: p.files } };
+      return { live: st.live, out: st.out, notify: [], took: [], aside: [], solo: st.solo, changed: 0, ok: false, blockedBy: { with: p.with.map((x) => (x.local ? 'local' : x.id)), files: p.files } };
     }
-    const r = await sync(scope.id, { tasks: [task.id], force: task.id });
+    const r = await sync(scope.id, { tasks: [task.id], force: task.id, takeLocal: local });
     const me = r.live.find((x) => x.id === task.id);
     const ok = !r.paused && !!me && !me.wait && !me.held;
     const w = !ok && me ? taskState(task.id).waiting || {} : {};
@@ -1079,7 +1089,7 @@ function createLive(service) {
   }
 
   /** Something only a window can do: change the setting ('set'), or ask the user before a switch ('apply'). */
-  async function request({ kind, on = null, task = null, why = null, with: withList = [], files = [] }) {
+  async function request({ kind, on = null, task = null, why = null, with: withList = [], files = [], localFiles = [] }) {
     const t = task ? s.resolveTask(task).task : null;
     return editControl((c) => {
       const same = (x) => OPEN.includes(x.status) && x.kind === kind && (kind === 'set' ? true : x.task === t.id);
@@ -1089,7 +1099,7 @@ function createLive(service) {
       if (!it) {
         it = { id: `${Date.now().toString(36)}-${kind}${t ? `-${t.no}` : ''}`, kind, status: 'queued', at: now() };
         if (kind === 'set') it.on = !!on;
-        else Object.assign(it, { task: t.id, scope: t.scopeId, no: t.no, title: t.title, why, with: withList, files });
+        else Object.assign(it, { task: t.id, scope: t.scopeId, no: t.no, title: t.title, why, with: withList, files, ...(localFiles.length ? { localFiles } : {}) });
         c.items.push(it);
       }
       return Object.assign({}, it);
@@ -1144,7 +1154,8 @@ function createLive(service) {
    *   the way of some files: it cannot be whole) | excluded (the user took it out, or reverted files of it) |
    *   paused (로컬 반영 / 커밋 준비 holds the working copy) | unreadable (the worktree is in a rebase) |
    *   empty (the task changes nothing yet)
-   * with / files: who has which of its files. The rest of the task is on the working copy already.
+   * with / files: who has which of its files (localFiles: the ones the user's local change has). The rest of the
+   * task is on the working copy already.
    */
   async function plan(ref) {
     const { scope, task } = s.resolveTask(ref);
@@ -1160,7 +1171,7 @@ function createLive(service) {
     const c = await claim(scope, await s.svn(), rec, task.id, want);
     const owners = [...new Set(Object.values(c.wait))].sort();
     const files = Object.keys(c.wait).sort();
-    if (owners.includes('local')) return { state: 'local', with: owners.map(named), files };
+    if (owners.includes('local')) return { state: 'local', with: owners.map(named), files, localFiles: files.filter((rel) => c.wait[rel] === 'local') };
     if (owners.length) return { state: 'tasks', with: owners.map(named), files };
     if (rec.out[task.id]) return { state: 'excluded', with: [], files: [] };
     // files of it the user reverted in the working copy: putting them again is the user's to allow, like a task taken out
@@ -1172,24 +1183,26 @@ function createLive(service) {
   /**
    * An agent wants the task on the working copy. Nothing in the way, or the user told it to (`asked`): done here.
    * Else a switch that takes other tasks out (or puts back a task the user took out) is the user's to allow: a window
-   * asks, and this waits. state: live | off | paused | unreadable | empty | local | queued | asking | rejected | failed
+   * asks, and this waits. The user's own local changes in the way are replaced only after the user said yes in a
+   * window, whatever the agent was told (setAside: their copies in the 보관본 list).
+   * state: live | off | paused | unreadable | empty | local | queued | asking | rejected | failed
    */
   async function applyFor(ref, { asked = false, timeoutSec = 60 } = {}) {
     const { scope, task } = s.resolveTask(ref);
     if (!enabled()) return { ok: false, state: 'off' };
     const p = await plan(task.id);
-    if (['paused', 'unreadable', 'empty', 'local'].includes(p.state)) return Object.assign({ ok: false }, p);
-    if (asked || p.state === 'live' || p.state === 'free') {
+    if (['paused', 'unreadable', 'empty'].includes(p.state)) return Object.assign({ ok: false }, p);
+    if (p.state !== 'local' && (asked || p.state === 'live' || p.state === 'free')) {
       const r = await switchTo(task.id);
       if (r.paused) return { ok: false, state: 'paused' };
       if (!r.ok) return { ok: false, state: r.blockedBy && r.blockedBy.with.includes('local') ? 'local' : 'failed', with: r.blockedBy ? r.blockedBy.with : [], files: r.blockedBy ? r.blockedBy.files : [] };
       const me = r.live.find((x) => x.id === task.id);
-      return { ok: true, state: 'live', files: me.files, tookOut: r.took.map((x) => ({ id: x.id, no: x.no, title: x.title, files: x.files })) };
+      return { ok: true, state: 'live', files: me.files, tookOut: r.took.map((x) => ({ id: x.id, no: x.no, title: x.title, files: x.files })), setAside: [] };
     }
-    const it = await request({ kind: 'apply', task: task.id, why: p.state, with: p.with, files: p.files });
+    const it = await request({ kind: 'apply', task: task.id, why: p.state, with: p.with, files: p.files, localFiles: p.localFiles || [] });
     const done = await waitRequest(it.id, { timeoutSec });
-    if (done.status === 'done') return { ok: true, state: 'live', files: done.liveFiles, tookOut: done.tookOut || [], request: done.id };
-    return { ok: false, state: done.status, request: done.id, reason: done.reason || null, with: p.with, files: p.files };
+    if (done.status === 'done') return { ok: true, state: 'live', files: done.liveFiles, tookOut: done.tookOut || [], setAside: done.setAside || [], request: done.id };
+    return { ok: false, state: done.status, request: done.id, reason: done.reason || null, with: p.with, files: p.files, ...(p.localFiles ? { localFiles: p.localFiles } : {}) };
   }
 
   /** An agent turns 자동 반영 on or off: a window changes the setting (and takes every task out when off). */

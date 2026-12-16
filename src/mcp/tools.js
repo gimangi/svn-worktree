@@ -111,7 +111,8 @@ async function liveState(svc, a) {
       partial: [
         'The task is on the working copy except the files under notOnWorkingCopy' + (me && me.revertedByUser ? ` and ${me.revertedByUser} file(s) the user reverted there (svn revert)` : '') + ': the working copy has another version of those, so a test there does not see this task\'s change of them.',
         waiting.length > local || (me && me.revertedByUser) ? 'svnwt_live_apply moves the files other tasks have to this task and puts reverted files back (the user is asked unless they told you to).' : '',
-        local ? 'Files held by "local" are the user\'s own local changes: tell the user (they pick the task for such a file in the 로컬 반영 screen in VS Code); svnwt_test_request applies the task with those changes set aside.' : '',
+        local ? 'Files held by "local" are the user\'s own local changes: svnwt_live_apply takes those for the task too, but only after the user said yes in VS Code (asked every time; their version goes to the 보관본 list and comes back when the task leaves the file).' : '',
+        'To check the task on the local site when the check depends on those files: svnwt_live_apply first, then follow `localTest.how`.',
       ].filter(Boolean).join(' '),
       out: me && me.by === 'solo' ? `The user has ${sc.onlyTask || 'another task'} alone on the working copy for now, so this task is out. svnwt_live_apply puts every task back (the user is asked unless they told you to).`
         : 'The user took this task out of the working copy. svnwt_live_apply puts it back (the user is asked unless they told you to).',
@@ -126,11 +127,20 @@ async function liveState(svc, a) {
  * svnwt_test_request for a task 자동 반영 has whole on the working copy: there is nothing to reserve, so no request is
  * made and the answer is what svnwt_live_state gives. An agent asked to "check it on the local site" picks this tool
  * (a real Copilot session did, 2026-12: commit, request, then waiting for an answer nobody was asked for).
- * null: 자동 반영 does not have it whole (off, files held by local changes or other tasks, taken out): the queue.
+ * A task 자동 반영 has there without some files (another task or the user's local change has them), or one that is
+ * out: no request either, svnwt_live_apply is the way (it moves those files to the task, the user is asked).
+ * null: 자동 반영 is off, paused, or the task changes nothing yet: the queue.
  */
 async function liveInsteadOfRequest(svc, ref) {
   let st;
   try { st = await liveState(svc, { task: ref }); } catch (_) { return null; }
+  if (st.task && (st.task.state === 'partial' || st.task.state === 'out')) {
+    return {
+      status: st.task.state, task: st.task.task, no: st.task.no, requested: false,
+      ...(st.task.notOnWorkingCopy ? { notOnWorkingCopy: st.task.notOnWorkingCopy } : {}), ...(st.task.revertedByUser ? { revertedByUser: st.task.revertedByUser } : {}),
+      next: `No request was made: 자동 반영 is on, and the task is ${st.task.state === 'out' ? 'out of the working copy' : 'on the working copy without the files under notOnWorkingCopy (another task or the user\'s local change has them)'}. Call svnwt_live_apply with this task: it puts the task whole on the working copy (the user is asked in VS Code where needed) and answers with \`localTest\`. Do NOT call svnwt_test_wait or svnwt_test_release.`,
+    };
+  }
   if (!st.task || st.task.state !== 'live') return null;
   return {
     status: 'live', task: st.task.task, no: st.task.no, requested: false, localTest: st.localTest,
@@ -550,28 +560,34 @@ const TOOLS = [
   },
   {
     name: 'svnwt_live_apply',
-    description: 'Put a task whole on the SVN working copy: one that is there without some of its files (svnwt_live_state: partial) or one that is out. The files other tasks have there move to this task (those tasks keep their other files there and their worktrees are untouched; they get the files back when this task is committed, archived or taken out), files the user reverted are put again, a task taken out goes back in. userAsked=true ONLY when the user told you in this conversation to apply / switch to this task; otherwise the user is asked in VS Code (예 / 아니요 / 항상) and the call waits for the answer: state "asking" or "queued" = call it again to keep waiting, "rejected" = the user said no. state "local" = the user\'s own local changes are in the way of some files (`files`): nothing is changed (tell the user, or use svnwt_test_request). state "off" = 자동 반영 is off. A task with nothing in its way is put in at once. Does not build.',
+    description: 'Put a task whole on the SVN working copy although files collide: one that is there without some of its files (svnwt_live_state: partial) or one that is out. Use it before testing a task on the local site when the test depends on those files. The files other tasks have there move to this task (those tasks keep their other files there and their worktrees are untouched; they wait for the moved files and are not 커밋 준비됨 until this task is committed, archived or taken out), files the user reverted are put again, a task taken out goes back in. userAsked=true ONLY when the user told you in this conversation to apply / switch to this task; otherwise the user is asked in VS Code (예 / 아니요 / 항상) and the call waits for the answer: state "asking" or "queued" = call it again to keep waiting, "rejected" = the user said no. Files the user changed locally in the working copy are taken for the task too, but for those the user is ALWAYS asked in VS Code (userAsked makes no difference); on yes their version goes to the 보관본 list (`setAside`) and comes back by itself when the task leaves the file. state "off" = 자동 반영 is off. A task with nothing in its way is put in at once. The answer has `localTest` (site address, build state, test folder, how to attach the result). Does not build.',
     inputSchema: {
       type: 'object', required: ['task'], properties: {
         task: TASK,
-        userAsked: bool('true only if the user asked for this in the conversation. Default false: the user is asked in VS Code before files are taken from other tasks.'),
+        userAsked: bool('true only if the user asked for this in the conversation. Default false: the user is asked in VS Code before files are taken from other tasks. The user\'s own local changes are asked about either way.'),
         timeoutSec: { type: 'number', description: 'How long to wait for the user\'s answer (default 60, max 600).' },
       },
     },
     async handler(svc, a) {
       const r = await liveOf(svc).applyFor(a.task, { asked: !!a.userAsked, timeoutSec: a.timeoutSec || 60 });
       const names = (list) => (list || []).map((x) => `#${x.no}${x.files && x.files.length ? ` (${x.files.join(', ')})` : ''}`).join(', ');
+      if (r.state === 'live') { try { r.localTest = await localTest.before(svc, a.task); } catch (_) { /* svnwt_live_state gives it */ } }
       const hints = {
-        live: () => `On the working copy now${r.tookOut && r.tookOut.length ? ` (files moved over from: ${names(r.tookOut)})` : ''}; later edits in the worktree follow by themselves. Not built: when the local site needs a build and the user asked you to check the change there, svnwt_local_build_run.`,
+        live: () => [
+          `On the working copy now${r.tookOut && r.tookOut.length ? ` (files moved over from: ${names(r.tookOut)})` : ''}; later edits in the worktree follow by themselves.`,
+          r.tookOut && r.tookOut.length ? 'Tell the user: those tasks wait for the moved files now and are not 커밋 준비됨 until this task is committed, archived or taken out (or the user picks them for the file in the 로컬 반영 screen).' : '',
+          r.setAside && r.setAside.length ? `The user agreed in VS Code: their local change of ${r.setAside.join(', ')} was replaced by the task's version; a copy is in the 보관본 list and comes back by itself when the task leaves the file.` : '',
+          'To check the task on the local site follow `localTest.how` (not built here: build only when it says so, svnwt_local_build_run).',
+        ].filter(Boolean).join(' '),
         off: () => '자동 반영 is off. Only if the user wants it on: svnwt_live_set on=true. To test this task alone on the working copy: svnwt_test_request.',
         paused: () => 'A 로컬 반영 or 커밋 준비 holds the working copy. 자동 반영 goes on by itself when that ends: try again then.',
         unreadable: () => 'The worktree is in the middle of a rebase / merge. Finish it (svnwt_task_sync), then call again.',
         empty: () => 'The task changes nothing yet: there is nothing to put on the working copy.',
-        local: () => `Nothing changed: the user's own local changes in the working copy touch some of the task's files (${(r.files || []).join(', ')}); the rest of the task is there. Tell the user: they pick the task for such a file in the 로컬 반영 screen in VS Code; svnwt_test_request can apply the task with those changes set aside (the user is asked).`,
+        local: () => `Nothing changed: the user changed some of the task's files in the working copy just now (${(r.files || []).join(', ')}); the rest of the task is there. Call svnwt_live_apply again: the user is asked in VS Code about those files.`,
         queued: () => 'No VS Code window has taken the question yet (a window with svnwt must be open). Call svnwt_live_apply again to keep waiting.',
-        asking: () => 'The user is being asked in VS Code. Call svnwt_live_apply again to keep waiting.',
-        rejected: () => 'The user said no. Tell them which tasks have the files; do not ask again unless they want it.',
-        failed: () => 'Could not apply (reason). Check svnwt_live_state.',
+        asking: () => `The user is being asked in VS Code${r.localFiles && r.localFiles.length ? ` (their own local changes of ${r.localFiles.join(', ')} would go to the 보관본 list)` : ''}. Tell them a question is waiting there, and call svnwt_live_apply again to keep waiting.`,
+        rejected: () => 'The user said no: nothing changed. Tell them who has the files (other tasks, or their own local changes); do not ask again unless they want it. A test on the local site would not see this task\'s change of those files.',
+        failed: () => 'Could not apply (reason). Check svnwt_live_state, and call svnwt_live_apply again when the reason is gone (a local change made while the user was asked: they are asked again with the new list).',
       };
       const hint = hints[r.state] ? hints[r.state]() : null;
       return Object.assign({}, r, hint ? { next: hint } : {});
@@ -603,7 +619,7 @@ const TOOLS = [
   },
   {
     name: 'svnwt_test_request',
-    description: 'Only for a task 자동 반영 does NOT have on the working copy (svnwt_live_state: off, or files held by the user\'s own local changes): ask to test it on the real local environment (the SVN working copy the local IIS site / app runs from, shared DB) with every other local change set aside. While 자동 반영 has the task there this makes no request and answers status "live" with `localTest`: test at once, no svnwt_test_wait / svnwt_test_release. Otherwise only one task can be there at a time this way, so requests wait in a queue and the user is asked before yours is applied. svnwt then puts ONLY this task (as of the given commit, default: the newest) on the working copy with every other local change set aside, and runs the scope\'s build command. Commit your work first (svnwt_task_commit). Then call svnwt_test_wait.',
+    description: 'Only while 자동 반영 is off (svnwt_live_state: off): ask to test it on the real local environment (the SVN working copy the local IIS site / app runs from, shared DB) with every other local change set aside. While 자동 반영 has the task there this makes no request and answers status "live" with `localTest` (status "partial" / "out": files of it collide or it was taken out, call svnwt_live_apply): test at once, no svnwt_test_wait / svnwt_test_release. Otherwise only one task can be there at a time this way, so requests wait in a queue and the user is asked before yours is applied. svnwt then puts ONLY this task (as of the given commit, default: the newest) on the working copy with every other local change set aside, and runs the scope\'s build command. Commit your work first (svnwt_task_commit). Then call svnwt_test_wait.',
     inputSchema: {
       type: 'object', required: ['task'], properties: {
         task: TASK,

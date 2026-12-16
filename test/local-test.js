@@ -5,6 +5,7 @@ require('./hide-windows');
  * there: the path through the MCP tools with a window beside it (fake VS Code), a site served from the working copy,
  * and what the run on the task records (src/core/localTest.js).
  *   svnwt_live_state / svnwt_test_request -> test against the site -> svnwt_task_attach_screenshots -> svnwt_task_review_get
+ *   files in the way (another task has them, the user changed them locally): svnwt_live_apply -> the same test
  *   set ELECTRON_RUN_AS_NODE=1 & "<Code.exe>" test\local-test.js
  */
 const fs = require('fs');
@@ -61,6 +62,7 @@ async function main() {
   W(f('index.html'), '<html><body><h1>Shop</h1><script src="app.js"></script></body></html>\r\n');
   W(f('app.js'), 'document.title = "base";\r\n');
   W(f('Api.cs'), 'class Api { }\r\n');
+  W(f('site.css'), 'body { }\r\n');
   svn('add', trunk);
   svn('commit', '-m', 'init', wc);
   svn('update', wc);
@@ -71,6 +73,8 @@ async function main() {
 
   // the window (fake VS Code): 자동 반영 runs there
   const settings = { 'localApply.live': true };
+  const asked = []; // the questions about an agent's request: answered by the test, every other message is left unanswered
+  const bar = [];
   const vscode = {
     workspace: {
       getConfiguration: () => ({ get: (k) => settings[k], update: async (k, v) => { settings[k] = v; } }),
@@ -78,7 +82,8 @@ async function main() {
     },
     ConfigurationTarget: { Global: 1 }, StatusBarAlignment: { Left: 1 }, QuickPickItemKind: { Separator: -1 },
     window: {
-      showInformationMessage: async () => undefined, showWarningMessage: async () => undefined, setStatusBarMessage: () => {},
+      showInformationMessage: (message, ...rest) => (/^에이전트가 /.test(message) ? new Promise((resolve) => { asked.push({ message, buttons: rest.filter((x) => typeof x === 'string'), answer: resolve }); }) : Promise.resolve(undefined)),
+      showWarningMessage: async () => undefined, setStatusBarMessage: (m) => { bar.push(m); },
       createStatusBarItem: () => ({ text: '', show() {}, hide() {}, dispose() {} }), onDidChangeWindowState: () => ({ dispose() {} }), showQuickPick: async () => undefined,
     },
     commands: { registerCommand: () => ({ dispose() {} }), executeCommand: async () => {} },
@@ -88,6 +93,10 @@ async function main() {
     vscode, service: s, live, refreshAll: () => {}, log: () => {}, output: { appendLine() {}, show() {} },
     withCancel: (_t, fn) => fn({}), unlessStale: (q) => q, applyLegacy: async () => {},
   });
+  // the window looks at the agents' requests every few seconds: here on every poll
+  const question = async () => until('the question in the window', () => { ui.tick(); return asked.find((a) => !a.done); });
+  const answer = (q, a) => { q.done = true; q.answer(a); };
+  const get = (u) => new Promise((resolve, reject) => { http.get(u, { agent: false }, (res) => { let b = ''; res.on('data', (d) => { b += d; }); res.on('end', () => resolve(b)); }).on('error', reject); });
   const T1 = await s.createTask(scope.id, { title: 'title' });
   const T2 = await s.createTask(scope.id, { title: 'script' });
   ui.start({ subscriptions: subs });
@@ -221,19 +230,82 @@ async function main() {
   W(tw(T3, 'new.js'), '// new\r\n');
   r = await callTool('svnwt_live_state', { task: T3.id });
   assert.deepStrictEqual([r.task.state, r.localTest.notOnWorkingCopy], ['partial', ['Web/index.html']], JSON.stringify(r.task));
-  r = await callTool('svnwt_test_request', { task: T3.id });
-  assert(r.id && r.status === 'queued', 'not whole on the working copy: the request is made as before');
-  await callTool('svnwt_test_release', { id: r.id, result: 'cancelled' });
+  assert(/svnwt_live_apply/.test(r.next) && /localTest\.how/.test(r.next), r.next);
   r = await callTool('svnwt_task_attach_screenshots', { task: T3.id, paths: [png], on: 'local', url });
   assert.deepStrictEqual([r.notOnWorkingCopy, r.withTasks], [['Web/index.html'], [`#${T1.no}`, `#${T2.no}`]], JSON.stringify(r));
   assert(/notOnWorkingCopy/.test(r.next));
   assert.deepStrictEqual(s.listArtifacts(T3.id)[0].missing, ['Web/index.html']);
+  ok('a task without a file another task has: localTest and the run name the file');
+
+  // 8a) files in the way, another task's: no test request, svnwt_live_apply moves them (the user is asked in the window)
+  const prepared = (T) => !!s.resolveTask(T.id).task.prepared;
+  assert.strictEqual(prepared(T1), true, 'T1 is whole on the working copy: 커밋 준비됨');
+  r = await callTool('svnwt_test_request', { task: T3.id });
+  assert.deepStrictEqual([r.status, r.requested, r.id, r.notOnWorkingCopy], ['partial', false, undefined, [{ file: 'Web/index.html', heldBy: `#${T1.no}` }]], JSON.stringify(r));
+  assert(/svnwt_live_apply/.test(r.next) && /Do NOT call svnwt_test_wait/.test(r.next), r.next);
+  assert.deepStrictEqual((await callTool('svnwt_test_queue', { scope: scope.id })).requests.filter((x) => ['queued', 'asking', 'applied'].includes(x.status)), [], 'no request was made');
+  let p = callTool('svnwt_live_apply', { task: T3.id });
+  let q = await question();
+  assert.strictEqual(q.message, `에이전트가 #${T3.no} "third" 작업을 로컬에 반영하려고 합니다. #${T1.no} 작업과 겹치는 파일 1개를 이 작업으로 반영합니다 (index.html). 반영할까요?`);
+  assert(/Shop v4/.test(R(f('index.html'))), 'nothing moved before the answer');
+  answer(q, '예');
+  r = await p;
+  assert.deepStrictEqual([r.ok, r.state, r.tookOut.map((x) => [x.no, x.files]), r.setAside], [true, 'live', [[T1.no, ['Web/index.html']]], []], JSON.stringify(r));
+  assert(/not 커밋 준비됨/.test(r.next) && /localTest\.how/.test(r.next), r.next);
+  assert.deepStrictEqual([/^http:/.test(r.localTest.site), r.localTest.notOnWorkingCopy, r.localTest.testDir], [true, undefined, localTest.testDir(s.resolveScope(scope.id), T3)], JSON.stringify(r.localTest));
+  assert(/Shop three/.test(await get(url)), 'the site shows this task now');
+  // the task that gave the file up: it waits for it, and is not 커밋 준비됨 any more
+  r = await callTool('svnwt_live_state', { task: T1.id });
+  assert.deepStrictEqual([r.task.state, r.task.notOnWorkingCopy, prepared(T1), prepared(T3)], ['partial', [{ file: 'Web/index.html', heldBy: `#${T3.no}` }], false, true], JSON.stringify(r.task));
+  r = await callTool('svnwt_task_attach_screenshots', { task: T3.id, paths: [png], on: 'local', url, status: 'passed' });
+  assert.deepStrictEqual([r.testedOn, r.notOnWorkingCopy], ['local', undefined], JSON.stringify(r));
+  ok('files another task has: svnwt_test_request makes no request, svnwt_live_apply asks in the window and moves them; the site shows the task, the other task waits and is not 커밋 준비됨');
+
+  // 8b) files in the way, the user's own local change: asked every time (also when the agent says the user asked, also
+  // with 항상), the user's version goes to the 보관본 list
+  W(f('site.css'), 'body { color: red }\r\n');
+  W(tw(T3, 'site.css'), 'body { color: blue }\r\n');
+  await until('the task waits for the file the user changed', () => { const x = live.taskState(T3.id); return x && x.waiting['Web/site.css'] === 'local'; });
+  r = await callTool('svnwt_live_state', { task: T3.id });
+  assert.deepStrictEqual([r.task.state, r.task.notOnWorkingCopy], ['partial', [{ file: 'Web/site.css', heldBy: 'local' }]], JSON.stringify(r.task));
+  assert(/svnwt_live_apply/.test(r.next) && /보관본/.test(r.next) && !/svnwt_test_request/.test(r.next), r.next);
+  settings['localApply.agentRequests'] = 'always';
+  p = callTool('svnwt_live_apply', { task: T3.id, userAsked: true });
+  q = await question();
+  assert.strictEqual(q.message, `에이전트가 #${T3.no} "third" 작업을 로컬에 반영하려고 합니다. 내 로컬 변경과 겹치는 파일 1개를 이 작업으로 반영합니다 (site.css). 내 변경은 보관본에 둡니다. 반영할까요?`);
+  assert.deepStrictEqual(q.buttons, ['예', '아니요']);
+  assert.strictEqual(R(f('site.css')), 'body { color: red }\r\n', 'the user\'s change is there until the answer');
+  answer(q, '아니요');
+  r = await p;
+  assert.deepStrictEqual([r.ok, r.state, r.localFiles], [false, 'rejected', ['Web/site.css']], JSON.stringify(r));
+  assert.strictEqual(R(f('site.css')), 'body { color: red }\r\n');
+  const savedBefore = s.listSaved(scope.id).length;
+  p = callTool('svnwt_live_apply', { task: T3.id });
+  q = await question();
+  answer(q, '예');
+  r = await p;
+  settings['localApply.agentRequests'] = 'ask';
+  assert.deepStrictEqual([r.ok, r.state, r.setAside, r.tookOut], [true, 'live', ['Web/site.css'], []], JSON.stringify(r));
+  assert(/보관본/.test(r.next), r.next);
+  assert.strictEqual(R(f('site.css')), 'body { color: blue }\r\n');
+  assert(/color: blue/.test(await get(url + 'site.css')));
+  assert.strictEqual(s.listSaved(scope.id).length, savedBefore + 1, 'the user\'s version is in the 보관본 list');
+  assert(bar.some((m) => /내 변경은 보관본에 있습니다/.test(m)), JSON.stringify(bar));
+  assert.strictEqual((await callTool('svnwt_live_state', { task: T3.id })).task.state, 'live');
+  ok('files the user changed locally: svnwt_live_apply asks in the window every time; on yes the task is whole there and the user\'s version is in the 보관본 list');
+
+  // 8c) the task leaves (archived): the other task has its file again and is 커밋 준비됨, the user's change is back
   const d3 = localTest.testDir(s.resolveScope(scope.id), T3);
   W(path.join(d3, 'edge', 'Local State'), '{}');
   await s.removeTask(T3.id, { force: true });
-  assert(!fs.existsSync(d3) && s.listArtifacts(T3.id).length === 1, 'archived: the test folder goes, the run stays');
-  await callTool('svnwt_live_state', { task: T1.id });
-  ok('a task without a file another task has: localTest and the run name the file');
+  assert(!fs.existsSync(d3) && s.listArtifacts(T3.id).length === 2, 'archived: the test folder goes, the runs stay');
+  r = await callTool('svnwt_live_state', { task: T1.id });
+  assert.deepStrictEqual([r.task.state, prepared(T1)], ['live', true], JSON.stringify(r.task));
+  assert(/Shop v4/.test(R(f('index.html'))));
+  assert.strictEqual(R(f('site.css')), 'body { color: red }\r\n', 'the user\'s local change came back');
+  assert.strictEqual(s.listSaved(scope.id).length, savedBefore, 'and its copy left the 보관본 list');
+  svn('revert', f('site.css'));
+  ok('when that task is archived the other task gets its file back (커밋 준비됨 again) and the user\'s local change returns');
 
   // 9) the build: what changed on the working copy since svnwt last built it
   await callTool('svnwt_local_build_set', { scope: scope.id, command: 'echo built' });
@@ -319,7 +391,9 @@ async function main() {
   }
   ok('review screen: a run is marked as of an earlier commit only when the task was changed since the test');
 
+  for (const x of subs) x.dispose(); // the window's timers (ui.tick started them)
   srv.close();
+  if (srv.closeAllConnections) srv.closeAllConnections();
   console.log(`# all ${n} passed`);
   try { cp.execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Remove-Item -LiteralPath $env:T -Recurse -Force'], { env: { ...process.env, T: ROOT }, stdio: 'ignore' }); } catch (_) { /* ignore */ }
 }

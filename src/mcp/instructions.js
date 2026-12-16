@@ -52,9 +52,12 @@ the same way an agent works on a git branch/worktree and opens a pull request.
      on="local", url, status and summary. \`localTest.otherTasks\` are on the same working copy: the site shows
      their changes too.
    - \`partial\`: some of its files are not there, because another task has them (a file belongs to one task at a
-     time) or the user reverted them. When what you check depends on those files: \`svnwt_live_apply\` (the user is
-     asked in VS Code unless they told you to; they may refuse), then as for \`live\`. \`out\`: the same call.
-   - \`off\`, or \`partial\` with files held by \`local\` (the user's own local changes): only one task can be there at a time. Commit, then
+     time), the user changed them locally, or the user reverted them. When what you check depends on those files:
+     \`svnwt_live_apply\` moves them to this task (files of other tasks: the user is asked in VS Code unless they
+     told you to apply it; the user's own local changes: always asked, their version goes to the 보관본 list; they
+     may refuse), then as for \`live\` with the \`localTest\` of its answer. Tell the user which tasks gave files
+     up: those wait for them and are not 커밋 준비됨 meanwhile. \`out\`: the same call.
+   - \`off\`: only one task can be there at a time. Commit, then
      call \`svnwt_test_request\` (say what you will test in \`note\`, \`writes=true\` if the test changes DB data) and
      \`svnwt_test_wait\` until the status is \`applied\`. The user may refuse. Test, attach screenshots, then ALWAYS
      call \`svnwt_test_release\` so the user's own changes come back.

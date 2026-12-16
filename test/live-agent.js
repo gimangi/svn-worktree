@@ -110,7 +110,7 @@ async function main() {
   assert(/nothing to request or release/.test(r.next), r.next);
   r = await callTool('svnwt_live_state', { task: String(T3.no) });
   assert.deepStrictEqual([r.task.state, r.task.notOnWorkingCopy], ['partial', [{ file: 'Web/A.cs', heldBy: `#${T1.no}` }]], JSON.stringify(r));
-  assert(/svnwt_live_apply/.test(r.next) && !/local/.test(r.next), r.next);
+  assert(/svnwt_live_apply moves/.test(r.next) && !/held by "local"/.test(r.next), r.next);
   ok('svnwt_live_state: the tasks on the working copy, and which files of a task another task has');
 
   // 2) a switch the agent thinks of itself: the user is asked, and may say no
@@ -168,18 +168,54 @@ async function main() {
   settings['localApply.agentRequests'] = 'ask';
   ok('with svnwt.localApply.agentRequests = always the switch is made without asking');
 
-  // 6) the user's own local change in the way: not this way, also when the user asked
+  // 6) the user's own local change in the way: replaced only after a yes in the window, also when the agent says the
+  // user asked and with 항상; the user's version goes to the 보관본 list and comes back when the task leaves the file
   W(f('C.cs'), 'C mine\r\n');
   W(tw(T2, 'C.cs'), 'C two\r\n');
   await until('T2 waits for the file the user changed', () => { const x = live.taskState(T2.id); return x && x.state === 'live' && x.waiting['Web/C.cs'] === 'local'; });
   r = await callTool('svnwt_live_state', { task: T2.id });
   assert.deepStrictEqual([r.task.state, r.task.notOnWorkingCopy], ['partial', [{ file: 'Web/C.cs', heldBy: 'local' }]], JSON.stringify(r));
-  assert(/svnwt_test_request/.test(r.next) && !/svnwt_live_apply moves/.test(r.next), r.next);
-  r = await callTool('svnwt_live_apply', { task: T2.id, userAsked: true });
-  assert.deepStrictEqual([r.ok, r.state, r.files], [false, 'local', ['Web/C.cs']], JSON.stringify(r));
-  assert(/svnwt_test_request/.test(r.next));
+  assert(/svnwt_live_apply takes those/.test(r.next) && !/svnwt_live_apply moves/.test(r.next) && !/svnwt_test_request/.test(r.next), r.next);
+  settings['localApply.agentRequests'] = 'always';
+  p = callTool('svnwt_live_apply', { task: T2.id, userAsked: true });
+  q = await windowSees('the question about the local change', () => question(/^에이전트가 /));
+  assert.strictEqual(q.message, `에이전트가 #${T2.no} "two" 작업을 로컬에 반영하려고 합니다. 내 로컬 변경과 겹치는 파일 1개를 이 작업으로 반영합니다 (C.cs). 내 변경은 보관본에 둡니다. 반영할까요?`);
+  assert.deepStrictEqual(q.buttons, ['예', '아니요']);
+  assert.strictEqual(R(f('C.cs')), 'C mine\r\n', 'not replaced before the answer');
+  answer(q, '아니요');
+  r = await p;
+  assert.deepStrictEqual([r.ok, r.state, r.localFiles], [false, 'rejected', ['Web/C.cs']], JSON.stringify(r));
   assert.strictEqual(R(f('C.cs')), 'C mine\r\n');
-  ok('a task in the way of a local change is not applied and the agent is told why');
+  settings['localApply.agentRequests'] = 'never';
+  r = await (p = callTool('svnwt_live_apply', { task: T2.id }), windowSees('refused by the setting', async () => (live.requestItem((JSON.parse(R(path.join(process.env.SVNWT_HOME, 'live-control.json'))).items.slice(-1)[0] || {}).id).status === 'rejected')), p);
+  assert.deepStrictEqual([r.state, R(f('C.cs'))], ['rejected', 'C mine\r\n'], JSON.stringify(r));
+  settings['localApply.agentRequests'] = 'ask';
+  // a local change made while the question is open is not covered by the yes: nothing is replaced, the agent asks again
+  p = callTool('svnwt_live_apply', { task: T2.id });
+  q = await windowSees('the question again', () => question(/^에이전트가 /));
+  W(f('D.cs'), 'D mine\r\n');
+  W(tw(T2, 'D.cs'), 'D two\r\n');
+  await until('T2 waits for that file too', () => (live.taskState(T2.id).waiting || {})['Web/D.cs'] === 'local');
+  answer(q, '예');
+  r = await p;
+  assert.deepStrictEqual([r.ok, r.state, r.reason, R(f('C.cs')), R(f('D.cs'))], [false, 'failed', '그 사이 다른 파일에도 로컬 변경이 생겼습니다.', 'C mine\r\n', 'D mine\r\n'], JSON.stringify(r));
+  fs.unlinkSync(tw(T2, 'D.cs'));
+  fs.unlinkSync(f('D.cs'));
+  p = callTool('svnwt_live_apply', { task: T2.id });
+  q = await windowSees('the question once more', () => question(/^에이전트가 /));
+  assert(/파일 1개를 이 작업으로 반영합니다 \(C\.cs\)/.test(q.message), q.message);
+  answer(q, '예');
+  r = await p;
+  assert.deepStrictEqual([r.ok, r.state, r.setAside], [true, 'live', ['Web/C.cs']], JSON.stringify(r));
+  assert(/보관본/.test(r.next) && r.localTest && /svnwt_task_attach_screenshots/.test(r.localTest.how), r.next);
+  assert.strictEqual(R(f('C.cs')), 'C two\r\n');
+  assert(bar.some((m) => /내 변경은 보관본에 있습니다/.test(m)), JSON.stringify(bar));
+  assert.strictEqual(s.listSaved(scope.id).length, 1);
+  // the task leaves the file: the user's version is back
+  fs.copyFileSync(path.join(T1.workPath, 'Web', 'C.cs'), tw(T2, 'C.cs'));
+  await until('the user\'s change is back', () => R(f('C.cs')) === 'C mine\r\n');
+  assert.strictEqual(s.listSaved(scope.id).length, 0);
+  ok('a local change in the way: the user is asked in the window every time (예 / 아니요); yes = the task takes the file and the user\'s version waits in the 보관본 list');
 
   // 7) off: the window changes the setting and takes every task out
   p = callTool('svnwt_live_set', { on: false });

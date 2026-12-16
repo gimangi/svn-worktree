@@ -355,7 +355,8 @@ function createLiveUi({ vscode, service, live: core, refreshAll, log, output, wi
   /**
    * What agents ask for through the MCP server (src/core/live.js, live-control.json): this window keeps its setting
    * there for the server to read, turns 자동 반영 on / off for it, and asks the user before a switch the user did not
-   * tell the agent to make (예 / 아니요 / 항상, the setting of the agents' 로컬 반영 requests).
+   * tell the agent to make (예 / 아니요 / 항상, the setting of the agents' 로컬 반영 requests). A switch that replaces
+   * the user's own local changes is asked about every time (예 / 아니요), whatever that setting or the agent says.
    */
   async function pump() {
     if (pumping) return;
@@ -392,14 +393,18 @@ function createLiveUi({ vscode, service, live: core, refreshAll, log, output, wi
   async function applyByAgent(it) {
     const t = service.resolveTask(it.task).task;
     const mode = cfg().get('localApply.agentRequests') || 'ask';
-    let a = mode === 'always' ? '예' : mode === 'never' ? '아니요' : null;
+    const mine = it.localFiles || []; // files the user changed locally: never replaced without a yes
+    let a = mode === 'never' ? '아니요' : mode === 'always' && !mine.length ? '예' : null;
     if (!a) {
       const others = (it.with || []).filter((x) => !x.local).map((x) => `#${x.no}`);
       const what = `에이전트가 #${t.no} "${t.title}" 작업을 로컬에 반영하려고 합니다.`;
-      a = await vscode.window.showInformationMessage(it.solo ? `${what} 지금은 ${others.join(', ')} 작업만 반영 중입니다. 모든 작업을 다시 반영할까요?`
-        : others.length ? `${what} ${others.join(', ')} 작업과 겹치는 파일 ${(it.files || []).length}개를 이 작업으로 반영합니다 (${fileList(it.files || [])}). 반영할까요?`
-          : it.why === 'excluded' && (it.files || []).length ? `${what} SVN에서 되돌린 파일 ${it.files.length}개를 다시 반영합니다. 반영할까요?`
-            : `에이전트가 로컬에서 뺀 #${t.no} "${t.title}" 작업을 다시 반영하려고 합니다. 반영할까요?`, '예', '아니요', '항상');
+      const theirs = (it.files || []).filter((f) => !mine.includes(f));
+      const parts = [...(theirs.length ? [`${others.join(', ')} 작업과 겹치는 파일 ${theirs.length}개`] : []), `내 로컬 변경과 겹치는 파일 ${mine.length}개`];
+      a = mine.length ? await vscode.window.showInformationMessage(`${what} ${parts.join(', ')}를 이 작업으로 반영합니다 (${fileList(it.files || [])}). 내 변경은 보관본에 둡니다. 반영할까요?`, '예', '아니요')
+        : await vscode.window.showInformationMessage(it.solo ? `${what} 지금은 ${others.join(', ')} 작업만 반영 중입니다. 모든 작업을 다시 반영할까요?`
+          : others.length ? `${what} ${others.join(', ')} 작업과 겹치는 파일 ${(it.files || []).length}개를 이 작업으로 반영합니다 (${fileList(it.files || [])}). 반영할까요?`
+            : it.why === 'excluded' && (it.files || []).length ? `${what} SVN에서 되돌린 파일 ${it.files.length}개를 다시 반영합니다. 반영할까요?`
+              : `에이전트가 로컬에서 뺀 #${t.no} "${t.title}" 작업을 다시 반영하려고 합니다. 반영할까요?`, '예', '아니요', '항상');
       // answered late (from the notification center): the request was dropped or taken up again meanwhile
       let cur = null;
       try { cur = live.requestItem(it.id); } catch (_) { /* gone */ }
@@ -410,7 +415,12 @@ function createLiveUi({ vscode, service, live: core, refreshAll, log, output, wi
       vscode.window.setStatusBarMessage('앞으로 에이전트의 로컬 반영 요청은 묻지 않고 반영합니다 (svnwt.localApply.agentRequests 설정)', 8000);
     }
     if (a !== '예' && a !== '항상') { await live.finishRequest(it.id, { status: 'rejected', reason: a === '아니요' ? '사용자가 거절했습니다.' : '사용자가 답하지 않고 닫았습니다.' }); return; }
-    const r = await live.switchTo(t.id);
+    if (mine.length) {
+      // the yes was for the files named in the question: a local change made since is not replaced with them
+      const now = (await live.plan(t.id)).localFiles || [];
+      if (now.some((f) => !mine.includes(f))) { await live.finishRequest(it.id, { status: 'failed', reason: '그 사이 다른 파일에도 로컬 변경이 생겼습니다.' }); return; }
+    }
+    const r = await live.switchTo(t.id, { local: mine.length > 0 });
     refreshAll();
     update();
     if (!r.ok) {
@@ -418,8 +428,9 @@ function createLiveUi({ vscode, service, live: core, refreshAll, log, output, wi
       await live.finishRequest(it.id, { status: 'failed', reason });
       return;
     }
-    vscode.window.setStatusBarMessage(`#${t.no} 로컬에 반영했습니다${r.took.length ? ` (${r.took.map((x) => `#${x.no} 파일 ${x.files.length}개`).join(', ')} 대신)` : ''}`, 8000);
-    await live.finishRequest(it.id, { status: 'done', liveFiles: (r.live.find((x) => x.id === t.id) || {}).files || 0, tookOut: r.took.map((x) => ({ id: x.id, no: x.no, title: x.title, files: x.files })) });
+    const aside = r.aside || [];
+    vscode.window.setStatusBarMessage(`#${t.no} 로컬에 반영했습니다${r.took.length ? ` (${r.took.map((x) => `#${x.no} 파일 ${x.files.length}개`).join(', ')} 대신)` : ''}${aside.length ? '. 내 변경은 보관본에 있습니다' : ''}`, 8000);
+    await live.finishRequest(it.id, { status: 'done', liveFiles: (r.live.find((x) => x.id === t.id) || {}).files || 0, tookOut: r.took.map((x) => ({ id: x.id, no: x.no, title: x.title, files: x.files })), setAside: aside.map((x) => x.rel) });
   }
 
   function tick() {
