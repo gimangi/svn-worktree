@@ -20,10 +20,11 @@ const SUPPORTED = ['2025-06-18', '2025-03-26', '2024-11-05'];
  */
 function clientOf(info) {
   const env = String(process.env.SVNWT_CLIENT || '').trim().toLowerCase();
-  if (env) return env;
+  // Visual Studio 지원은 일단 뺌 (2026-12-16): 이미 등록된 Visual Studio 도 일반 MCP 클라이언트로 봄 (VS 전용 도구·워크플로 없음)
+  if (env && env !== 'visualstudio') return env;
   const n = String((info && info.name) || '').trim().toLowerCase();
   if (!n) return null;
-  if (/visual\s*studio(?!\s*code)/.test(n) || n === 'visualstudio') return 'visualstudio';
+  // if (/visual\s*studio(?!\s*code)/.test(n) || n === 'visualstudio') return 'visualstudio';
   if (/vs\s*code|vscode|visual\s*studio\s*code/.test(n)) return 'vscode';
   return n.replace(/[^a-z0-9._-]+/g, '-').slice(0, 40);
 }

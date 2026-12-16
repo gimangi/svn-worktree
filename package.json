@@ -713,7 +713,7 @@
         },
         {
           "command": "svnwt.exportVisualStudio",
-          "when": "view == svnwt.tasks",
+          "when": "false",
           "group": "z@3"
         },
         {
@@ -1117,7 +1117,11 @@
         },
         {
           "command": "svnwt.openInVisualStudio",
-          "when": "svnwt.visualStudio"
+          "when": "false"
+        },
+        {
+          "command": "svnwt.exportVisualStudio",
+          "when": "false"
         },
         {
           "command": "svnwt.copyCommitCommand",
