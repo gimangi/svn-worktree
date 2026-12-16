@@ -1576,8 +1576,22 @@ function registerCommands(ctx) {
   reg('svnwt.refreshPrepare', async (arg) => refreshPrepare(await pickTask(arg, (x) => service.pendingCommits().some((m) => m.task === x.id))));
   reg('svnwt.cancelCommit', async (arg) => {
     const pending = service.pendingCommits();
-    if (!pending.length) { vscode.window.showInformationMessage('준비된 커밋이 없습니다.'); return; }
     const ofSession = sessionTask(); // Agents window: the session's task when it is a prepared one
+    // marked while 자동 반영 has it on the working copy: only the mark goes
+    const marked = service.listTasks().filter((x) => x.status === 'active' && x.prepared);
+    const asked = taskIdOf(arg) || (ofSession && marked.some((x) => x.id === ofSession.id) ? ofSession.id : null);
+    let m = asked ? marked.find((x) => x.id === asked) : null;
+    if (!asked && !pending.length && marked.length) {
+      m = marked.length === 1 ? marked[0] : ((await vscode.window.showQuickPick(marked.map((x) => ({ label: `#${x.no} ${x.title}`, t: x })), { placeHolder: '커밋 준비 취소' })) || {}).t;
+      if (!m) return;
+    }
+    if (m) {
+      await liveUi.live.unprepare(m.id);
+      refreshAll();
+      vscode.window.setStatusBarMessage(`#${m.no} 커밋 준비를 취소했습니다.`, 5000);
+      return;
+    }
+    if (!pending.length) { vscode.window.showInformationMessage('준비된 커밋이 없습니다.'); return; }
     const id = taskIdOf(arg) || (ofSession && pending.some((m) => m.task === ofSession.id) ? ofSession.id : pending[0].task);
     const t = service.resolveTask(id).task;
     // asked for a task that is not the prepared one (an old notification, a stale tree row): nothing to undo
@@ -1592,6 +1606,17 @@ function registerCommands(ctx) {
   reg('svnwt.preparedMenu', async (arg) => {
     const id = taskIdOf(arg);
     const m = service.pendingCommits().find((x) => x.kind !== 'test' && (!id || x.task === id));
+    const lp = m ? null : service.listTasks().find((x) => x.status === 'active' && x.prepared && (!id || x.id === id));
+    if (lp) { // 자동 반영 has it on the working copy in its changelist
+      const p = await vscode.window.showQuickPick([
+        { label: '$(git-pull-request) 리뷰 열기', v: 'svnwt.openReview' },
+        { label: '$(clippy) 커밋 메시지 복사', v: 'svnwt.copyCommitMessage' },
+        { label: '$(list-tree) 로컬 반영 보기', v: 'svnwt.liveBoard' },
+        { label: '$(discard) 커밋 준비 취소', description: '작업 파일은 working copy에 그대로 둠', v: 'svnwt.cancelCommit' },
+      ], { title: `#${lp.no} ${lp.title}: 커밋 준비됨`, placeHolder: `changelist ${lp.changelist}` });
+      if (p) await vscode.commands.executeCommand(p.v, lp.id);
+      return;
+    }
     if (!m) { vscode.window.showInformationMessage('준비된 커밋이 없습니다.'); return; }
     const t = service.resolveTask(m.task).task;
     const p = await vscode.window.showQuickPick([
@@ -1625,6 +1650,12 @@ function registerCommands(ctx) {
     else vscode.window.showInformationMessage(`#${t.no} 남은 변경 ${r.files.length}개를 버렸습니다.`);
   });
 
+  reg('svnwt.copyCommitMessage', async (arg) => {
+    const t = await pickTask(arg, (x) => x.status === 'active' || x.status === 'landed');
+    if (!t) return;
+    await vscode.env.clipboard.writeText((await service.getCommitMessage(t.id)).trim());
+    vscode.window.setStatusBarMessage(`#${t.no} 커밋 메시지를 복사했습니다.`, 4000);
+  });
   reg('svnwt.copyCommitCommand', async (arg) => {
     const t = await pickTask(arg, (x) => x.status === 'landed');
     const { scope, task } = service.resolveTask(t.id);
@@ -2202,8 +2233,54 @@ async function confirmUnansweredReview(t) {
   return a === '커밋 준비';
 }
 
+/** Names of the first files of a list, for one line of a message. */
+const someFiles = (files, max = 3) => (files.length <= max ? files : [...files.slice(0, max), `외 ${files.length - max}개`]).map((f) => String(f).split('/').pop()).join(', ');
+
+/**
+ * 커밋 준비 while 자동 반영 has the task on the working copy (src/core/live.js `prepare`): its files are there in its
+ * changelist, so nothing is set aside and other tasks stay where they are (several can be 커밋 준비됨 at once).
+ * Files of it that another task has, the user changed locally, reverted or edited in the working copy are asked
+ * about once: they become the task's, the user's version goes to the 보관본 list.
+ */
+async function prepareLive(t, { take = false } = {}) {
+  const r = await withProgress(`#${t.no} 커밋 준비 중…`, () => liveUi.live.prepare(t.id, { take })).finally(refreshAll);
+  if (r.done) return undefined; // found committed meanwhile: told like any commit
+  if (!r.ok && r.reason === 'behind') {
+    const a = await vscode.window.showWarningMessage(`#${t.no}: 작업을 시작한 뒤 SVN에서 변경된 파일 ${r.files.length}개가 있습니다 (${someFiles(r.files)}).`,
+      { modal: true, detail: '최신 SVN 기준으로 rebase한 뒤 커밋 준비합니다.' }, 'rebase 후 커밋 준비');
+    return a ? vscode.commands.executeCommand('svnwt.rebaseAndLand', t.id) : undefined;
+  }
+  if (!r.ok) {
+    const lines = [];
+    const byTask = new Map();
+    for (const w of r.wait.filter((x) => !x.with.local)) { const k = `#${w.with.no}`; byTask.set(k, [...(byTask.get(k) || []), w.rel]); }
+    for (const [k, files] of byTask) lines.push(`${k} 작업이 반영 중: ${someFiles(files, 5)}`);
+    const mine = r.wait.filter((x) => x.with.local).map((x) => x.rel);
+    if (mine.length) lines.push(`내 로컬 변경: ${someFiles(mine, 5)}`);
+    if (r.edited.length) lines.push(`working copy에서 수정됨: ${someFiles(r.edited, 5)}`);
+    if (r.held.length) lines.push(`${r.out ? '로컬에서 뺌' : '되돌림'}: ${someFiles(r.held, 5)}`);
+    const n = r.wait.length + r.edited.length + r.held.length;
+    if (take || !n) { vscode.window.showWarningMessage(`#${t.no}: 작업 파일을 working copy에 모두 반영하지 못했습니다.`, '로컬 반영 보기').then((a) => { if (a) liveUi.showBoard({ task: t.id }); }); return undefined; }
+    const keep = mine.length || r.edited.length ? '\n내 변경은 보관본에 둡니다.' : '';
+    const a = await vscode.window.showWarningMessage(`#${t.no}: working copy에 이 작업 내용이 아닌 파일 ${n}개가 있습니다.`,
+      { modal: true, detail: `${lines.join('\n')}${keep}` }, '이 작업 파일로 반영', '로컬 반영 보기');
+    if (a === '로컬 반영 보기') liveUi.showBoard({ task: t.id });
+    return a === '이 작업 파일로 반영' ? prepareLive(t, { take: true }) : undefined;
+  }
+  try { await vscode.env.clipboard.writeText(r.message.trim()); } catch (_) { /* the message is in the review */ }
+  unlessStale(vscode.window.showInformationMessage(
+    `#${t.no} 커밋 준비됨: changelist ${r.changelist}, 파일 ${r.files.length}개. 커밋 메시지는 클립보드에 있습니다.`,
+    '커밋 준비 취소'), () => taskState.prepared(t)).then((a) => { if (a) vscode.commands.executeCommand('svnwt.cancelCommit', t.id); });
+  return undefined;
+}
+
+/** A scope whose working copy a 로컬 반영 / 커밋 준비 that sets changes aside holds. */
+const scopeHeld = (scopeId) => service.pendingCommits().some((m) => { try { return service.resolveTask(m.task).task.scopeId === scopeId; } catch (_) { return false; } });
+
 async function prepareCommit(t, opts = {}) {
   if (!t) return undefined;
+  // 자동 반영 has the tasks on the working copy: nothing to set aside
+  if (t.status === 'active' && liveUi && liveUi.enabled() && !scopeHeld(t.scopeId)) return prepareLive(t);
   const local = localApply && localApply.stateOf(t);
   if (local && local.task === t.id && !local.ready) { vscode.window.showInformationMessage(`#${t.no} ${local.building ? '빌드 중' : '로컬에 반영하는 중'}입니다. 끝난 뒤 커밋 준비하세요.`); return undefined; }
   if (local && local.task === t.id) {
@@ -2867,7 +2944,7 @@ async function activate(ctx) {
   localApply = createLocalApply({ vscode, service, refreshAll, log, output, withCancel, withSteps, afterCommit, startCommitWatch: watchExternalCommit, explainBlocked, attachToChat, saveUnsavedFor, unlessStale, taskState, liveFirst: (t) => (liveUi ? liveUi.applyFirst(t) : false) });
   localApply.start(ctx);
   liveUi = createLiveUi({
-    vscode, service, live: createLive(service), refreshAll, log, output, withCancel, unlessStale,
+    vscode, service, live: createLive(service), refreshAll, log, output, withCancel, unlessStale, onCommitted,
     // a cell of the 로컬 반영 screen: the task's diff of that file (false: the task has not committed it yet)
     openTaskFile: async (taskId, rel) => { const f = (await diffRange(taskId)).files.find((x) => x.path === rel); if (f) await openFileDiff(taskId, f); return !!f; },
     sessionTask, // the Agents window: 로컬 반영 보기 of the session's task opens that task's scope

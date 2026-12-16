@@ -55,9 +55,10 @@ async function main() {
     await s.commitTask(T.id, 'one');
     await live.sync(scope.id);
     const before = await st();
-    assert.deepStrictEqual(before, ['added Q1.cs', 'added QD', 'added QD/Q2.cs', 'modified C.cs']);
     const cl = s.resolveTask(T.id).task.changelist;
+    // (자동 반영 has its files in the task's changelist too, since 0.5.32)
     const prepared = [`added Q1.cs [${cl}]`, 'added QD', `added QD/Q2.cs [${cl}]`, `modified C.cs [${cl}]`];
+    assert.deepStrictEqual(before, prepared);
     assert((await s.stashCommit(T.id)).ok);
     assert.deepStrictEqual(await st(), prepared);
     // the agent goes on: another file changes
@@ -136,7 +137,7 @@ async function main() {
     ok('커밋 준비 of a task that adds logo@2x.png (was: svn add failed for every new file of the task)');
 
     await live.sync(scope.id);
-    const liveSt = ['added P.cs', 'added img', 'added img/logo@2x.png', 'modified A.cs'];
+    const liveSt = prepared; // in the task's changelist as well, since 0.5.32
     assert.deepStrictEqual(await st(), liveSt, '자동 반영 adds them (was: left unversioned, no word)');
     r = await s.stashCommit(T.id);
     assert(r.ok, JSON.stringify(r));

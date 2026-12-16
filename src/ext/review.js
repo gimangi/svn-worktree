@@ -141,6 +141,7 @@ class ReviewPanel {
         case 'keep': return undefined;
         case 'commitChoose': return vscode.commands.executeCommand('svnwt.commitSvnChoose', this.taskId);
         case 'cancelCommit': return vscode.commands.executeCommand('svnwt.cancelCommit', this.taskId);
+        case 'copyMessage': return vscode.commands.executeCommand('svnwt.copyCommitMessage', this.taskId);
         case 'refreshPrepare': return vscode.commands.executeCommand('svnwt.refreshPrepare', this.taskId);
         case 'openChanges': return vscode.commands.executeCommand('svnwt.openChanges', this.taskId);
         case 'openDiff': return vscode.commands.executeCommand('svnwt.openFileDiff', this.taskId, m.file, { beside: true, width: m.width });
@@ -329,10 +330,12 @@ class ReviewPanel {
     const agentBusy = ag === 'running' || ag === 'waiting';
     if (info.worktree && (info.worktree.rebasing || info.worktree.merging)) notes.push(['warn', 'rebase가 충돌로 멈춰 있습니다. 에이전트에게 맡기거나 worktree에서 충돌을 해결하세요.']);
     // while the agent works these are its edits in progress: it commits them itself
-    if (dirty.length && t.status !== 'committed' && !agentBusy) notes.push(['warn', `worktree에 git 커밋하지 않은 변경 ${dirty.length}개가 있습니다. 커밋한 내용만 SVN에 반영합니다.`]);
+    if (dirty.length && t.status !== 'committed' && !agentBusy) notes.push(['warn', `worktree에 git 커밋하지 않은 변경 ${dirty.length}개가 있습니다. ${info.live && info.live.state ? '커밋 준비할 때 git 커밋합니다.' : '커밋한 내용만 SVN에 반영합니다.'}`]);
     const local = info.testInProgress;
     const mineLocal = local && local.mine ? local : null;
-    const prepared = !!(info.commitInProgress && info.commitInProgress.mine);
+    // marked while 자동 반영 has it on the working copy (nothing set aside), or alone there for its commit
+    const livePrepared = t.status === 'active' && !!t.prepared && !info.commitInProgress && !local;
+    const prepared = livePrepared || !!(info.commitInProgress && info.commitInProgress.mine);
     let title = stateLabel(t, { local: mineLocal, prepared });
     let text = '';
     let buttons = [];
@@ -349,6 +352,9 @@ class ReviewPanel {
         notes.push(['warn', `반영한 뒤 새 git 커밋이 생겼습니다. working copy에는 ${local.sha.slice(0, 8)}까지만 있습니다.`]);
         buttons.splice(1, 0, ['applyLocal', '새 커밋으로 다시 반영']);
       }
+    } else if (livePrepared) {
+      text = `TortoiseSVN 커밋 창에서 changelist ${t.changelist} 파일 ${t.prepared.files}개를 커밋하세요.`;
+      buttons = [['copyMessage', '커밋 메시지 복사', 'primary'], ['liveBoard', '로컬 반영 보기'], ['openChanges', '모든 변경 사항 보기'], ['cancelCommit', '커밋 준비 취소']];
     } else if (t.status === 'active') {
       if (!files.length) {
         text = agentBusy ? '에이전트가 작업하고 있습니다. git 커밋한 변경이 아직 없습니다.'
@@ -592,7 +598,7 @@ class ReviewPanel {
     if (t.status === 'archived') return this.renderArchived(info, { files, add, del, fileRows, commitRows, reviewHtml, runs, descHtml });
 
     const local = info.testInProgress && info.testInProgress.mine ? info.testInProgress : null;
-    const prepared = !!(info.commitInProgress && info.commitInProgress.mine);
+    const prepared = !!(info.commitInProgress && info.commitInProgress.mine) || (t.status === 'active' && !!t.prepared && !info.commitInProgress && !info.testInProgress);
     return [
       ['header', `<header>
         <h1>#${t.no} ${esc(t.title)} <a href="#" data-cmd="rename" class="rename" title="이름 변경">✎</a> <span class="badge ${local || prepared ? 'warn' : STATUS_CLASS[t.status]}" title="${esc(local || prepared ? '' : (STATUS_TEXT[t.status] || ''))}">${esc(stateLabel(t, { local, prepared }))}</span>

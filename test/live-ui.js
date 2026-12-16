@@ -96,9 +96,11 @@ async function main() {
   const subs = [];
   const live = createLive(s);
   const ui = createLiveUi({
-    vscode, service: s, live, refreshAll: () => {}, log: () => {}, output: { appendLine() {}, show() {} },
+    vscode, service: s, live, refreshAll: () => {}, log: (m) => { if (process.env.SVNWT_TEST_LOG) console.log('   log:', m); }, output: { appendLine() {}, show() {} },
     withCancel: (_t, fn) => fn({}), unlessStale: (q, gone) => Promise.resolve(q).then((a) => (a && !gone(a) ? a : undefined)), openTaskFile: async (id, rel) => { ran.push(['diff', id, rel]); return true; },
+    onCommitted: (c) => committedSeen.push(c),
   });
+  const committedSeen = [];
 
   const T1 = await s.createTask(scope.id, { title: 'one' });
   const T2 = await s.createTask(scope.id, { title: 'two' });
@@ -109,7 +111,8 @@ async function main() {
   await until('T1 on the working copy', () => fs.existsSync(f('A.cs')) && R(f('A.cs')) === 'A one\r\n');
   W(tw(T2, 'B.cs'), 'B two\r\n');
   await until('T2 too', () => R(f('B.cs')) === 'B two\r\n');
-  ui.tick();
+  // (the file is there before the record says so: the sync puts it into the task's changelist in between)
+  await until('both in the status bar', () => { ui.tick(); return bars[0] && /#\d+ #\d+/.test(bars[0].text); });
   const bar = bars[0];
   assert(bar && bar.shown && /#1 #2|#\d+ #\d+/.test(bar.text), bar && bar.text);
   const tasks = s.listTasks({ scope: scope.id });
@@ -277,7 +280,7 @@ async function main() {
     assert.deepStrictEqual([shown().view, panel.title, shown().boards.map((b) => b.name)], [null, '로컬 반영', [scope.id]]);
     const U1 = await s.createTask(erp.id, { title: 'erp one' });
     W(path.join(U1.workPath, 'Web', 'X.cs'), 'X one\r\n');
-    await until('the task of the second scope is in', () => R(path.join(wc, 'rel', 'Web', 'X.cs')) === 'X one\r\n');
+    await until('the task of the second scope is in', () => R(path.join(wc, 'rel', 'Web', 'X.cs')) === 'X one\r\n' && live.state(erp.id).live.length === 1);
     all();
     assert.deepStrictEqual(shown().boards.map((b) => b.name).sort(), ['erp', scope.id].sort());
     const html = draw(shown());
@@ -300,6 +303,27 @@ async function main() {
     open(T1.id);
   }
   ok('the screen is one scope\'s, under the scope\'s name; every scope is its own command');
+
+  // 커밋 준비 with 자동 반영: the row says 커밋 준비됨 (커밋 준비 취소 instead of 커밋 준비, the live menus stay), and a
+  // changelist committed in an SVN client is found by the window without anything asked of it
+  {
+    const T9 = await s.createTask(scope.id, { title: 'nine' });
+    W(tw(T9, 'N9.cs'), 'nine\r\n');
+    await until('T9 on the working copy', () => fs.existsSync(f('N9.cs')));
+    const p = await ui.live.prepare(T9.id);
+    assert(p.ok && p.changelist === T9.changelist, JSON.stringify(p));
+    const r9 = taskRow(s, s.resolveScope(scope.id), s.resolveTask(T9.id).task, s.listTasks({ scope: scope.id }), scopeWcState(s, scope.id));
+    assert.strictEqual(r9.state, 'prepared');
+    assert(/^커밋 준비됨/.test(r9.description), r9.description);
+    assert(/^task\.prepared.*\.live$/.test(r9.contextValue), r9.contextValue);
+    ui.tick(); // the working copy as the window last saw it
+    svn('commit', '--changelist', T9.changelist, '-m', 'nine', path.join(wc, 'trunk'));
+    ui.tick();
+    await until('the commit is seen', () => committedSeen.some((c) => c.id === T9.id));
+    assert.strictEqual(s.resolveTask(T9.id).task.status, 'committed');
+    assert.deepStrictEqual(committedSeen.map((c) => c.no), [T9.no]);
+  }
+  ok('a prepared task shows 커밋 준비됨; its changelist committed in an SVN client is seen in the background');
 
   // 5) turned off: every task out, the local change stays
   await vscode.workspace.getConfiguration().update('localApply.live', false);

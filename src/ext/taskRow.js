@@ -81,7 +81,8 @@ function liveLabel(state, n) {
 function taskRow(service, scope, t, tasks, { local, commit, live = null }) {
   const onWc = (local && local.task) || (commit && commit.task) || null;
   const mineLocal = local && local.task === t.id ? local : null;
-  const prepared = !mineLocal && !!commit && commit.task === t.id;
+  // its commit is prepared: alone on the working copy (the commit marker), or marked while 자동 반영 has it there
+  const prepared = !mineLocal && ((!!commit && commit.task === t.id) || (t.status === 'active' && !!t.prepared && !onWc));
   const open = t.status === 'active' || t.status === 'landed';
   const state = mineLocal ? 'local' : prepared ? 'prepared' : t.status;
   const label = stateLabel(t, { local: mineLocal, prepared });

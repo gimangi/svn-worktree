@@ -35,6 +35,7 @@ function createTaskStates(service) {
       const cur = task(t.id);
       if (!cur) return `${name(t)} 작업이 없습니다.`;
       if (service.pendingCommits().some((m) => m.task === t.id && m.kind !== 'test')) return null;
+      if (cur.status === 'active' && cur.prepared) return null; // marked while 자동 반영 has it on the working copy
       return cur.status === 'committed' || cur.status === 'archived' ? `${name(t)}: 이미 SVN에 커밋한 작업입니다.` : `${name(t)}: 커밋 준비 상태가 아닙니다.`;
     },
     /** 로컬 반영됨 */

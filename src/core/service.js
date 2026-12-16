@@ -2498,6 +2498,7 @@ class Service {
     task.status = 'landed';
     delete task.waitFor;
     delete task.readyAt;
+    delete task.prepared;
     task.landed = {
       at: now(), commit: tip, base, revision: this.resolveScope(scope.id).revision, files: members, shared,
       dirs: [...new Set([...dirs, ...prevDirs.filter((d) => members.some((m) => m.startsWith(d + '/')))])].sort(),
@@ -2701,8 +2702,11 @@ class Service {
     const tasks = this._listTaskFiles(scope);
     const byCl = new Map(tasks.filter((o) => o.changelist).map((o) => [o.changelist, o]));
     const groups = new Map();
+    // an active task's changelist holds the files 자동 반영 has on the working copy (src/core/live.js): not left over
+    const liveNow = (store.readJson(path.join(scope.home, 'live.json'), null) || {}).tasks || {};
+    const liveCl = new Set(tasks.filter((o) => o.status === 'active' && liveNow[o.id]).map((o) => o.changelist));
     for (const e of st) {
-      if (!e.changelist || e.changelist === task.changelist || !e.changelist.startsWith('svnwt-')) continue;
+      if (!e.changelist || e.changelist === task.changelist || !e.changelist.startsWith('svnwt-') || liveCl.has(e.changelist)) continue;
       if (!groups.has(e.changelist)) groups.set(e.changelist, []);
       groups.get(e.changelist).push(relPosix(scope.svnPath, e.path));
     }
@@ -2867,6 +2871,40 @@ class Service {
       this._saveTask(scope, fresh);
       return { task: task.id, files: results };
     }, { op: `작업 ${task.id} 남은 변경 버리기` });
+  }
+
+  // ------------------------------------------------------------ commit while 자동 반영 is on (src/core/live.js)
+  /** Set or take off (null) the 커밋 준비됨 mark of a task that is on the working copy with 자동 반영. Returns the task. */
+  _setPrepared(scope, id, prepared) {
+    const task = this.resolveTask(id).task;
+    if (prepared) task.prepared = prepared; else delete task.prepared;
+    this._saveTask(scope, task);
+    return task;
+  }
+
+  /**
+   * A task that 자동 반영 has on the working copy was committed with an SVN client (`files`: its live files, all of
+   * them in SVN BASE now). Worktree changes not in git yet were on the working copy and went in with it: they are
+   * committed to git first, so that the task's commits are what SVN has. The caller holds the scope lock.
+   */
+  async _liveCommitted(scope, task, files) {
+    try {
+      const wt = await this._worktreeState(scope, task);
+      if (wt.exists && !wt.rebasing && !wt.merging && wt.dirty.length) await this.commitTask(task.id, `${task.title} (SVN 커밋 전 자동 커밋)`);
+    } catch (e) { this._step(`[자동 반영 #${task.no}] 커밋 전 git 커밋 실패: ${e.message}`); }
+    const fresh = this.resolveTask(task.id).task;
+    const { tip, base } = await this._range(scope, fresh);
+    fresh.status = 'committed';
+    fresh.committedAt = now();
+    fresh.commitVerified = true;
+    fresh.leftovers = [];
+    delete fresh.prepared;
+    delete fresh.waitFor;
+    delete fresh.readyAt;
+    fresh.landed = { at: now(), commit: tip, base, revision: this.resolveScope(scope.id).revision, files: [...files].sort(), shared: {}, dirs: [], revs: {}, live: true };
+    this._saveTask(scope, fresh);
+    store.touchEvents({ scope: scope.id, task: task.id, commit: 'done' });
+    return fresh;
   }
 
   // ------------------------------------------------------------ commit: stash -> this task only -> restore

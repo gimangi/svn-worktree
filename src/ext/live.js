@@ -17,8 +17,12 @@ const { createLiveBoard } = require('./livePanel');
 
 const SKIP_DIRS = new Set(['.git', '.vs', 'bin', 'obj', 'node_modules', 'packages', 'testresults']);
 
-function createLiveUi({ vscode, service, live, refreshAll, log, output, withCancel, unlessStale, openTaskFile = null, sessionTask = null }) {
+function createLiveUi({ vscode, service, live: core, refreshAll, log, output, withCancel, unlessStale, openTaskFile = null, sessionTask = null, onCommitted = null }) {
   const cfg = () => vscode.workspace.getConfiguration('svnwt');
+  // whatever syncs may find a task committed (its changelist committed in TortoiseSVN): told once, by the window that saw it
+  const told = (r) => { for (const c of core.takeCommitted()) { log(`자동 반영: #${c.no} SVN 커밋 확인`); if (onCommitted) onCommitted(c); } return r; };
+  const live = Object.assign({}, core);
+  for (const k of ['sync', 'pick', 'pickLocal', 'win', 'setSolo', 'putBack', 'takeBack', 'switchTo', 'prepare', 'clear']) live[k] = async (...a) => told(await core[k](...a));
   const enabled = () => cfg().get('localApply.live') !== false;
   const watchers = new Map(); // task id -> { dir, w }
   const dirty = new Map(); // scope id -> Set(task id) | null (every task)
@@ -86,7 +90,8 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
         let r;
         syncing++;
         try { r = await live.sync(scopeId, { tasks: ids ? [...ids] : null }); } catch (e) { log(`자동 반영 (${scopeId}): ${e.message}`); continue; } finally { syncing--; }
-        if (r.changed) { log(`자동 반영 (${scopeId}): ${r.live.map((x) => `#${x.no}${x.wait ? ` (대기 ${x.wait})` : ''}`).join(' ') || '없음'}${r.out.length ? `, 뺌 ${r.out.map((x) => `#${x.no}`).join(' ')}` : ''}`); refreshAll(); }
+        if (r.changed || r.unprepared.length) { log(`자동 반영 (${scopeId}): ${r.live.map((x) => `#${x.no}${x.wait ? ` (대기 ${x.wait})` : ''}`).join(' ') || '없음'}${r.out.length ? `, 뺌 ${r.out.map((x) => `#${x.no}`).join(' ')}` : ''}`); refreshAll(); }
+        sawWc(scopeId);
         notice(r.notify);
       }
       update();
@@ -263,7 +268,25 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
   }
 
   async function syncNow(scopeId, ids = null, { deep = false } = {}) {
-    try { const r = await live.sync(scopeId, { tasks: ids, deep }); if (r.changed) { refreshAll(); update(); } } catch (e) { log(`자동 반영 (${scopeId}): ${e.message}`); }
+    try { const r = await live.sync(scopeId, { tasks: ids, deep }); if (r.changed || r.unprepared.length) { refreshAll(); update(); } } catch (e) { log(`자동 반영 (${scopeId}): ${e.message}`); }
+  }
+
+  /**
+   * svn wrote to a working copy that has live tasks (a commit or an update in TortoiseSVN): the scope is synced whole,
+   * which is where a committed task is found. One stat of wc.db per scope; what a sync itself wrote is not news.
+   */
+  const wcSeen = new Map(); // scope id -> wc.db stamp
+  const stampOf = (scopeId) => { try { return core.wcStamp(service.resolveScope(scopeId)); } catch (_) { return null; } };
+  function sawWc(scopeId) { wcSeen.set(scopeId, stampOf(scopeId)); }
+  function checkSvn() {
+    told(); // also what another window's or the agent's sync found
+    if (!enabled() || running) return;
+    for (const st of states()) {
+      const now = stampOf(st.scope);
+      const was = wcSeen.get(st.scope);
+      wcSeen.set(st.scope, now);
+      if (was !== undefined && was !== now && st.live.length) mark(st.scope, null);
+    }
   }
 
   /**
@@ -305,6 +328,7 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     item.text = `${solo ? '$(target)' : '$(sync)'} ${(nos.length > 5 ? [...nos.slice(0, 4), `외 ${nos.length - 4}`] : nos).join(' ') || '없음'}${wait ? ` · $(warning) ${wait}` : ''}`;
     item.tooltip = [
       on.length ? `로컬 반영됨: ${on.map((x) => `#${x.no} ${x.title}`).join(', ')}` : '',
+      on.some((x) => x.prepared) ? `커밋 준비됨: ${on.filter((x) => x.prepared).map((x) => `#${x.no}`).join(', ')}` : '',
       solo ? '한 작업만 반영 중' : '',
       wait ? `반영하지 않은 파일 ${wait}개` : '',
       out.length ? `로컬에서 뺌: ${out.map((x) => `#${x.no}`).join(', ')}` : '',
@@ -398,7 +422,7 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
   }
 
   function tick() {
-    try { follow(); update(); if (!vscode.window.state || vscode.window.state.focused !== false) checkWc(); } catch (e) { log(`자동 반영: ${e.message}`); }
+    try { follow(); update(); checkSvn(); if (!vscode.window.state || vscode.window.state.focused !== false) checkWc(); } catch (e) { log(`자동 반영: ${e.message}`); }
     pump().catch((e) => log(`자동 반영 요청: ${e.message}`));
   }
 
@@ -426,7 +450,7 @@ function createLiveUi({ vscode, service, live, refreshAll, log, output, withCanc
     tick();
   }
 
-  return { start, tick, applyFirst, takeBack, build, showBoard, enabled, _act: act, _board: board, _targetOf: targetOf };
+  return { start, tick, applyFirst, takeBack, build, showBoard, enabled, live, _act: act, _board: board, _targetOf: targetOf };
 }
 
 module.exports = { createLiveUi };

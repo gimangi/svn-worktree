@@ -231,6 +231,11 @@
         "icon": "$(discard)"
       },
       {
+        "command": "svnwt.copyCommitMessage",
+        "title": "커밋 메시지 복사",
+        "category": "SVN Worktree"
+      },
+      {
         "command": "svnwt.copyCommitCommand",
         "title": "svn commit 명령 복사",
         "category": "SVN Worktree"
@@ -870,7 +875,7 @@
         },
         {
           "command": "svnwt.liveBoard",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.active.*\\.live/",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|prepared).*\\.live/",
           "group": "inline@0"
         },
         {
@@ -945,23 +950,28 @@
         },
         {
           "command": "svnwt.liveBoard",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.active.*\\.live/",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|prepared).*\\.live/",
           "group": "2@1"
         },
         {
           "command": "svnwt.liveBuild",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.active.*\\.live(?!off)/",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|prepared).*\\.live(?!off)/",
           "group": "2@2"
         },
         {
           "command": "svnwt.liveTakeBack",
-          "when": "view == svnwt.tasks && viewItem =~ /^task\\.active.*\\.live(?!off)/",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.(active|prepared).*\\.live(?!off)/",
           "group": "2@3"
         },
         {
           "command": "svnwt.cancelCommit",
           "when": "view == svnwt.tasks && viewItem =~ /^task\\.prepared/",
           "group": "2@4"
+        },
+        {
+          "command": "svnwt.copyCommitMessage",
+          "when": "view == svnwt.tasks && viewItem =~ /^task\\.prepared/",
+          "group": "2@5"
         },
         {
           "command": "svnwt.discardLeftovers",
@@ -1032,17 +1042,17 @@
         },
         {
           "command": "svnwt.liveBoard",
-          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.active.*\\.live/",
+          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.(active|prepared).*\\.live/",
           "group": "navigation@1"
         },
         {
           "command": "svnwt.liveBuild",
-          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.active.*\\.live(?!off)/",
+          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.(active|prepared).*\\.live(?!off)/",
           "group": "navigation@3"
         },
         {
           "command": "svnwt.liveTakeBack",
-          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.active.*\\.live(?!off)/",
+          "when": "isSessionsWindow && svnwt.sessionTask =~ /^task\\.(active|prepared).*\\.live(?!off)/",
           "group": "navigation@4"
         },
         {
@@ -1121,6 +1131,10 @@
         },
         {
           "command": "svnwt.copyCommitCommand",
+          "when": "false"
+        },
+        {
+          "command": "svnwt.copyCommitMessage",
           "when": "false"
         },
         {

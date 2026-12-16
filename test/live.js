@@ -50,7 +50,7 @@ async function main() {
   const s = new Service();
   const scope = (await s.initScope(path.join(wc, 'trunk'))).scope;
   const live = createLive(s);
-  const st = () => svn('status', path.join(wc, 'trunk')).split(/\r?\n/).filter(Boolean).map((l) => `${l[0]} ${path.relative(web, l.slice(8)).replace(/\\/g, '/')}`).sort();
+  const st = () => svn('status', path.join(wc, 'trunk')).split(/\r?\n/).filter((l) => l && !l.startsWith('---')).map((l) => `${l[0]} ${path.relative(web, l.slice(8)).replace(/\\/g, '/')}`).sort();
   const tw = (T, rel) => path.join(T.workPath, 'Web', rel);
 
   const T1 = await s.createTask(scope.id, { title: 'one' });
@@ -269,7 +269,7 @@ async function main() {
   // what the sync writes with svn itself (svn add of a new file) is no news for the other tasks
   W(tw(T1, 'Sub/New3.cs'), 'new three\r\n');
   c = await countSvn(() => live.sync(scope.id, { tasks: [T1.id] }));
-  assert.deepStrictEqual(c.svn, ['status', 'status', 'add'], JSON.stringify(c.svn)); // in the way of a local change? versioned? then the add
+  assert.deepStrictEqual(c.svn, ['status', 'status', 'add', 'changelist'], JSON.stringify(c.svn)); // in the way of a local change? versioned? then the add, and into the task's changelist
   c = await countSvn(() => live.sync(scope.id));
   assert.deepStrictEqual(c.svn, [], 'the sync\'s own svn add does not make svn be asked about every task again');
   fs.unlinkSync(tw(T1, 'Sub/New3.cs'));

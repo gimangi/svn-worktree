@@ -48,7 +48,7 @@ async function main() {
   const s = new Service();
   const scope = (await s.initScope(path.join(wc, 'trunk'))).scope;
   const live = createLive(s);
-  const st = () => svn('status', path.join(wc, 'trunk')).split(/\r?\n/).filter(Boolean).map((l) => `${l[0]} ${path.relative(web, l.slice(8)).replace(/\\/g, '/')}`).sort();
+  const st = () => svn('status', path.join(wc, 'trunk')).split(/\r?\n/).filter((l) => l && !l.startsWith('---')).map((l) => `${l[0]} ${path.relative(web, l.slice(8)).replace(/\\/g, '/')}`).sort();
   const tw = (T, rel) => path.join(T.workPath, 'Web', rel);
   const rec = () => live._read(s.resolveScope(scope.id));
   const two = async () => {

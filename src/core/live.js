@@ -15,6 +15,8 @@
  *          chk: { wc, off } the last look at svn for reverted files: wc.db then (wcStamp) and the live files that were
  *               not what was written; while both are the same, svn is not asked again
  *          held: files the user reverted in the working copy (svn revert): not put again until the user picks them
+ *          cl: the SVN changelist its live files are in (svnwt-<no>): one group per task in a commit dialog
+ *          svn: live files that are in SVN BASE as the task has them (committed with any client)
  *          wait: files it changes that are not its own on the working copy, and who has them (a task, or the user's
  *                local change)
  *   out:   { <id>: { no, files: [<rel>], by: 'user'|'solo', at } }   taken out whole: by the user, or while another task is alone
@@ -25,7 +27,13 @@
  *   dirs, adds: [<rel>]   such folders of tasks that went while a file of another task was still in them (tidy)
  *   notified: { <signature>: at }   one notice per collision, whichever window syncs first
  *
- * 로컬 반영 / 커밋 준비 (the commit marker) pause it: they set the live files aside and put them back as they were.
+ * 로컬 반영 / 커밋 준비 of a scope without 자동 반영 (the commit marker) pause it: they set the live files aside and
+ * put them back as they were.
+ *
+ * Commit: every task's live files are in its own changelist, so several tasks can wait for their commit at once and
+ * nothing is set aside. 커밋 준비 (`prepare`) only makes sure the task is whole on the working copy (the files another
+ * task or a local change of the user has are picked for it, when the user says so) and on the newest SVN base, and
+ * marks it (task.prepared). A task whose live files are all in SVN BASE is committed, whoever committed them.
  */
 const fs = require('fs');
 const path = require('path');
@@ -64,6 +72,27 @@ const wanted = (e) => (e ? [...Object.keys(e.files || {}), ...Object.keys(e.wait
 
 function createLive(service) {
   const s = service;
+  /**
+   * A task some sync found committed (this window's, another window's, the MCP server's): one small file each, taken
+   * by the first window that looks (a rename: one window tells the user, once).
+   */
+  const toldDir = (scope) => path.join(scope.home, 'live-committed');
+  function noteCommitted(scope, c) {
+    try { fs.mkdirSync(toldDir(scope), { recursive: true }); fs.writeFileSync(path.join(toldDir(scope), `${c.id}.json`), JSON.stringify(c)); } catch (_) { /* the task row says it */ }
+  }
+  function takeCommitted() {
+    const out = [];
+    for (const sc of s.listScopes()) {
+      let names = [];
+      try { names = fs.readdirSync(toldDir(sc)).filter((n) => n.endsWith('.json')); } catch (_) { continue; }
+      for (const n of names) {
+        const from = path.join(toldDir(sc), n);
+        const mine = `${from}.${process.pid}`;
+        try { fs.renameSync(from, mine); out.push(JSON.parse(fs.readFileSync(mine, 'utf8'))); } catch (_) { continue; } finally { try { fs.unlinkSync(mine); } catch (_) { /* taken by another window */ } }
+      }
+    }
+    return out;
+  }
   const { relPosix, fromPosix, BASE_REF } = require('./service');
   const file = (scope) => path.join(scope.home, 'live.json');
   const read = (scope) => normalize(store.readJson(file(scope), null) || {});
@@ -152,6 +181,9 @@ function createLive(service) {
     };
   }
 
+  /** The changelist of a task's live files: one group per task in TortoiseSVN's commit dialog. */
+  const clOf = (task) => task.changelist || `svnwt-${task.no}`;
+
   /**
    * Take a task's live files back out of the working copy: each goes back to its SVN BASE, unless it is not what was
    * put there any more (the user edited it, or svn update merged into it): then a copy goes to the 보관본 list first.
@@ -164,6 +196,7 @@ function createLive(service) {
     const saved = savedSet(scope, task);
     const revert = [];
     const unlink = [];
+    const unlist = []; // svn revert leaves a file in its changelist (an added one is not versioned any more: out by itself)
     for (const [rel, f] of files) {
       const abs = fromPosix(root, rel);
       const e = st.get(key(abs));
@@ -171,7 +204,10 @@ function createLive(service) {
       const cur = readOrNull(abs);
       if (hash(cur) !== f.hash && cur !== null) saved.add(rel, abs);
       if (item === 'added') { revert.push(abs); unlink.push(abs); } else if (item === 'unversioned') { if (f.op === 'A') unlink.push(abs); } else if (CHANGED.includes(item)) revert.push(abs);
+      // listed without being changed: in a changelist (reverted by hand)
+      if (e && !['added', 'unversioned', 'none'].includes(item)) unlist.push(abs);
     }
+    if (unlist.length) await svn.withTargets(['changelist', '--remove'], unlist, { okCodes: [1] });
     if (revert.length) await svn.withTargets(['revert', '--depth', 'empty'], revert, { okCodes: [1] });
     for (const p of unlink) { try { fs.unlinkSync(p); } catch (_) { /* gone */ } }
     return saved.done();
@@ -230,9 +266,14 @@ function createLive(service) {
    * as it is and not put again, until `reput` (로컬에 반영 of the task). svn is asked about the live files only when
    * it wrote to the working copy since the last look (`stamp`: wcStamp when the sync began) or other files differ
    * from what was written than then (prev.chk), or with `look` (asked for by the user).
+   * `over` (커밋 준비, the user said so): a live file edited in the working copy is the task's again (a copy of the
+   * edit goes to the 보관본 list).
+   * Its files go into the task's changelist as they are put (all of them once for a record made before 0.5.32).
+   * ent.svn: the files that are in SVN BASE as the task has them (svn says unchanged, and they are what was written).
    */
-  async function putIn(scope, svn, task, want, prev, skip, { look = false, reput = false, stamp = null } = {}) {
+  async function putIn(scope, svn, task, want, prev, skip, { look = false, reput = false, over = false, stamp = null } = {}) {
     const root = scope.svnPath;
+    const cl = clOf(task);
     const ent = { no: task.no, since: (prev && prev.since) || now(), files: {}, dirs: [...((prev && prev.dirs) || [])], adds: [...((prev && prev.adds) || [])] };
     const had = (prev && prev.files) || {};
     const held = new Set(reput ? [] : ((prev && prev.held) || []).filter((rel) => want.has(rel)));
@@ -255,7 +296,8 @@ function createLive(service) {
     const chk = prev && prev.chk;
     const known = !look && !reput && (stamp === null ? !off.length : !!chk && chk.wc === stamp && chk.off === off.sort().join('|'));
     const check = new Set();
-    if (!known) for (const [rel, f] of kept) if (f.op === 'A' || offRel.has(rel)) check.add(rel);
+    // every live file: one that svn says is unchanged was reverted (not what was written) or committed (what was written)
+    if (!known) for (const [rel] of kept) check.add(rel);
     // the folders of its new files that are there: one that is not versioned (the user's) is versioned along by svn add
     const there = [...new Set(fresh.filter((rel) => want.get(rel).op === 'A').flatMap(parents))].filter((d) => isDir(fromPosix(root, d)));
     const st = await statusOf(svn, [...fresh, ...check, ...there].map((rel) => fromPosix(root, rel)), { verbose: true });
@@ -269,6 +311,9 @@ function createLive(service) {
     };
     const add = [];
     const del = [];
+    const touched = new Set(); // written, added or deleted now: a local change, whatever svn said before
+    const again = new Set(); // reverted or edited by the user, put again now
+    const unlist = [];
     let wrote = 0;
     let heldNow = 0;
     for (const [rel, w] of want) {
@@ -276,8 +321,11 @@ function createLive(service) {
       let f = had[rel] && !drop[rel] ? had[rel] : null;
       const cur = readOrNull(abs);
       if (held.has(rel)) continue; // reverted in the working copy: stays out
+      // not what was written, but what the task wants now (svn update merged the same change in, a rebase): in step again
+      if (f && w.op !== 'D' && f.op !== 'D' && hash(cur) !== f.hash && bufEq(cur, w.buf)) f = Object.assign({}, f, { hash: hash(cur) });
       if (skip.has(key(abs))) { if (f) { ent.files[rel] = f; if (offRel.has(rel)) offNow.push(`${rel}:unsaved`); } continue; } // unsaved in an editor: next time (svn is asked again then)
       if (f && reverted(rel, f, cur)) {
+        if (f.op !== 'A') unlist.push(abs); // svn revert left it in the changelist
         if (!reput) {
           held.add(rel);
           heldNow++;
@@ -286,9 +334,16 @@ function createLive(service) {
           continue;
         }
         f = null; // put again like a new file
+        again.add(rel);
       }
-      if (f && hash(cur) !== f.hash) { ent.files[rel] = f; offNow.push(`${rel}:${hash(cur)}`); continue; } // edited in the working copy: the user's now
+      if (f && hash(cur) !== f.hash) {
+        if (!over) { ent.files[rel] = f; offNow.push(`${rel}:${hash(cur)}`); continue; } // edited in the working copy: the user's now
+        if (cur !== null) saved.add(rel, abs);
+        f = null;
+        again.add(rel);
+      }
       if (w.op === 'D') {
+        if (cur !== null) touched.add(rel);
         if (cur !== null || !f) del.push(abs);
         ent.files[rel] = { op: 'D', hash: null, at: (f && cur === null && f.at) || now() };
         continue;
@@ -304,12 +359,14 @@ function createLive(service) {
           fs.mkdirSync(path.dirname(abs), { recursive: true });
         }
         fs.writeFileSync(abs, w.buf);
+        touched.add(rel);
         wrote++;
       }
       if (w.op === 'A' && !f) {
         const e = st.get(key(abs));
         if (!e || e.item === 'unversioned' || e.item === 'none') {
           add.push(abs);
+          touched.add(rel);
           for (const d of parents(rel)) if (users.has(d) && !ent.adds.includes(d)) ent.adds.push(d);
         }
       }
@@ -317,6 +374,25 @@ function createLive(service) {
     }
     if (add.length) await svn.withTargets(['add', '--force', '--parents', '--depth', 'empty'], add, { okCodes: [1] });
     if (del.length) await svn.withTargets(['delete', '--force'], del.filter((p) => fs.existsSync(p)), { okCodes: [1] });
+    // in SVN BASE as the task has it: kept from the last look while nothing changed, else from what svn said now
+    const inSvn = new Set(known ? ((prev && prev.svn) || []).filter((rel) => ent.files[rel]) : []);
+    for (const [rel, f] of Object.entries(ent.files)) {
+      const isNew = !had[rel] || !!drop[rel];
+      if (known && !isNew) continue;
+      inSvn.delete(rel);
+      if (touched.has(rel) || skip.has(key(fromPosix(root, rel)))) continue;
+      const e = st.get(key(fromPosix(root, rel)));
+      const cur = readOrNull(fromPosix(root, rel));
+      if (f.op === 'D' ? cur === null && (!e || NOT_VERSIONED.includes(e.item)) : !!e && e.item === 'normal' && hash(cur) === f.hash) inSvn.add(rel);
+    }
+    if (inSvn.size) ent.svn = [...inSvn].sort();
+    // its changelist: the files put now; every file when the record has none yet (made before 0.5.32) or another name
+    const all = !(prev && prev.cl === cl);
+    const tag = Object.keys(ent.files).filter((rel) => (all || !had[rel] || drop[rel] || again.has(rel)) && !inSvn.has(rel)).map((rel) => fromPosix(root, rel));
+    const untag = unlist.filter((p) => !tag.some((t) => key(t) === key(p)));
+    if (untag.length) await svn.withTargets(['changelist', '--remove'], untag, { okCodes: [1] });
+    if (tag.length) await svn.withTargets(['changelist', cl], tag, { okCodes: [1] });
+    ent.cl = cl;
     if (!ent.adds.length) delete ent.adds;
     if (held.size) ent.held = [...held].sort();
     if (known) ent.chk = chk || { wc: stamp, off: '' }; else if (stamp !== null) ent.chk = { wc: stamp, off: offNow.sort().join('|') };
@@ -437,12 +513,16 @@ function createLive(service) {
    * reverted in the working copy are put again. (Not the user's own local changes: those are picked file by file.)
    * `deep`: ask svn about the live files even when nothing seems to have changed (the user asked for the task).
    * A task whose files were all reverted is out like one the user took out (by 'user'), until it is put back.
-   * @returns {Promise<{paused?: boolean, live: Array, out: Array, notify: Array, took: Array, solo: string|null, changed: number}>}
+   * `over` (a task id, 커밋 준비): its live files the user edited in the working copy are the task's again.
+   * A task whose live files are all in SVN BASE as it has them was committed (TortoiseSVN, any client): it is marked
+   * so, and the SVN base is read again. A task marked 커밋 준비됨 that changed or is not whole any more loses the mark.
+   * @returns {Promise<{paused?: boolean, live: Array, out: Array, notify: Array, took: Array, solo: string|null, changed: number, committed: Array, unprepared: Array}>}
    *   took: tasks that gave files up to the task the user picked, [{ id, no, title, files }]
+   *   committed: tasks found committed now, [{ id, no, title }]; unprepared: tasks that lost the mark, [{ id, no, title }]
    */
-  async function sync(scopeRef, { tasks = null, force = null, deep = false } = {}) {
+  async function sync(scopeRef, { tasks = null, force = null, deep = false, over = null } = {}) {
     const scope = s.resolveScope(scopeRef);
-    const paused = { paused: true, live: [], out: [], notify: [], took: [], solo: null, changed: 0 };
+    const paused = { paused: true, live: [], out: [], notify: [], took: [], solo: null, changed: 0, committed: [], unprepared: [] };
     if (s._commitMarker(scope)) return paused;
     return s._scopeLock(scope, `${scope.id}: 자동 반영`, async () => {
       if (s._commitMarker(scope)) return paused;
@@ -503,6 +583,14 @@ function createLive(service) {
       });
       const runs = new Map();
       const notify = [];
+      const committed = [];
+      const unprepared = [];
+      const unprepare = (id) => {
+        const t = all.get(id);
+        if (!t || !t.prepared) return;
+        all.set(id, s._setPrepared(scope, id, null));
+        unprepared.push({ id, no: t.no, title: t.title });
+      };
       const took = new Map(); // task -> files it gave up to the task the user picked
       const unsaved = new Set(store.unsavedFiles().map(key));
       // a file went back to SVN BASE: whoever waits for it is read (again)
@@ -541,14 +629,30 @@ function createLive(service) {
           oe.wait = Object.assign(oe.wait || {}, { [x.rel]: id });
           if (!took.has(x.from)) took.set(x.from, []);
           took.get(x.from).push(x.rel);
+          unprepare(x.from);
           went = true;
           changed++;
         }
         for (const x of c.localTake) { rec.local[lk(x.rel)] = await setLocalAside(scope, svn, t, x.rel, x.item); changed++; }
-        const r = await putIn(scope, svn, t, c.mine, prev, unsaved, { look: deep || force === id || (stamp === null && !tasks), reput: force === id, stamp });
+        const r = await putIn(scope, svn, t, c.mine, prev, unsaved, { look: deep || force === id || (stamp === null && !tasks), reput: force === id, over: over === id, stamp });
         changed += r.changed;
         if (r.tidy) went = true;
         const ent = r.ent;
+        if (r.changed) unprepare(id); // what would be committed is not what was looked at
+        const mine = Object.keys(ent.files);
+        if (mine.length && !Object.keys(c.wait).length && !ent.held && ent.svn && mine.every((rel) => ent.svn.includes(rel))) {
+          // every file of it is in SVN BASE as the task has it: committed. Its record goes like that of any committed task
+          all.set(id, await s._liveCommitted(scope, t, mine));
+          for (const rel of mine) delete rec.local[lk(rel)];
+          delete rec.tasks[id];
+          keep(rec, ent);
+          went = true;
+          changed++;
+          committed.push({ id, no: t.no, title: t.title });
+          noteCommitted(scope, { id, no: t.no, title: t.title });
+          for (const rel of mine) free(rel, id);
+          continue;
+        }
         if (Object.keys(c.wait).length) ent.wait = c.wait;
         if (!Object.keys(ent.files).length && !ent.wait) {
           delete rec.tasks[id];
@@ -580,20 +684,27 @@ function createLive(service) {
       for (const [k, pid] of Object.entries(rec.pick)) {
         if (rec.out[pid] ? !active(all.get(pid)) : !wanted(rec.tasks[pid]).some((r) => lk(r) === k)) delete rec.pick[k];
       }
+      // 커밋 준비됨 holds only while the task is whole on the working copy
+      for (const [id, t] of all) {
+        const e = rec.tasks[id];
+        if (t.prepared && t.status === 'active' && (!e || e.wait || e.held)) unprepare(id);
+      }
       if (went) await tidy(scope, svn, rec);
       sameWc(scope, rec, stamp);
       write(scope, rec);
+      // the SVN base moved with the commit: read it again (the other tasks are behind it now, svnWatch asks about a rebase)
+      if (committed.length) { try { await s._snapshot(s.resolveScope(scope.id), {}); } catch (_) { /* read again by the next SVN check */ } }
       if (changed) store.touchEvents({ scope: scope.id, live: changed });
       const title = (id) => (all.get(id) ? all.get(id).title : '');
       return {
-        live: liveList(scope, rec, all), out: outList(rec, all), notify, solo: rec.solo, changed,
+        live: liveList(scope, rec, all), out: outList(rec, all), notify, solo: rec.solo, changed, committed, unprepared,
         took: [...took].map(([id, files]) => ({ id, no: all.get(id) ? all.get(id).no : null, title: title(id), files: files.sort() })),
       };
     });
   }
 
   function liveList(scope, rec, all) {
-    return Object.entries(rec.tasks).map(([id, e]) => ({ id, no: e.no, title: all.get(id) ? all.get(id).title : '', files: Object.keys(e.files || {}).length, held: (e.held || []).length, wait: Object.keys(e.wait || {}).length, since: e.since }))
+    return Object.entries(rec.tasks).map(([id, e]) => ({ id, no: e.no, title: all.get(id) ? all.get(id).title : '', files: Object.keys(e.files || {}).length, held: (e.held || []).length, wait: Object.keys(e.wait || {}).length, since: e.since, prepared: !!(all.get(id) && all.get(id).prepared) }))
       .sort((a, b) => a.no - b.no);
   }
   function outList(rec, all) {
@@ -636,7 +747,7 @@ function createLive(service) {
       return rows.get(lk(rel));
     };
     const tasks = [];
-    const info = (id, no) => ({ id, no, title: all.get(id) ? all.get(id).title : '', agent: all.get(id) && all.get(id).agent ? all.get(id).agent.state || null : null });
+    const info = (id, no) => ({ id, no, title: all.get(id) ? all.get(id).title : '', agent: all.get(id) && all.get(id).agent ? all.get(id).agent.state || null : null, prepared: !!(all.get(id) && all.get(id).prepared) });
     for (const [id, e] of Object.entries(rec.tasks)) {
       let n = 0;
       for (const [rel, f] of Object.entries(e.files || {})) {
@@ -796,6 +907,7 @@ function createLive(service) {
       }
       rec.out[task.id] = { no: task.no, files, by: 'user', at: now() };
       if (rec.solo === task.id) rec.solo = null;
+      if (task.prepared) s._setPrepared(scope, task.id, null);
       sameWc(scope, rec, stamp);
       write(scope, rec);
       store.touchEvents({ scope: scope.id, task: task.id, live: 'out' });
@@ -840,6 +952,87 @@ function createLive(service) {
     return sync(scope.id, { deep: true });
   }
 
+  /**
+   * 커밋 준비 while 자동 반영 is on. The task's files are on the working copy already, in its changelist, so nothing is
+   * set aside and other tasks can be prepared at the same time. This makes sure that what would be committed is the
+   * task, whole and on the newest SVN base:
+   *   - uncommitted worktree changes are committed to git (the working copy has them already)
+   *   - behind the SVN base, and a file of it changed in SVN since: { ok: false, reason: 'behind', behind, files }
+   *     (rebase first; a task behind whose files nobody else changed is committed as it is)
+   *   - files of it that are not its own on the working copy (another task has them, the user changed them locally,
+   *     reverted them, or edited the live file there): { ok: false, reason: 'overlap', wait, held, edited }.
+   *     With `take` (the user said so) they become the task's: the other task waits for them, the user's version
+   *     goes to the 보관본 list (a local change comes back by itself when the task leaves the file).
+   * ok: the task is marked (task.prepared: { at, tip, files }) and its commit message is written to messageFile.
+   * The mark goes when the task changes on the working copy, is not whole any more, or is committed.
+   */
+  async function prepare(ref, { take = false } = {}) {
+    const { scope, task } = s.resolveTask(ref);
+    if (task.status !== 'active') throw new Error('진행 중인 작업만 커밋할 수 있습니다.');
+    if (s._commitMarker(scope)) throw busyError();
+    s._assertNoUnsavedWcOfTask(task.id, '커밋 준비를 하지');
+    const wt = await s._worktreeState(scope, task);
+    if (wt.rebasing || wt.merging) throw new Error('worktree에서 rebase가 진행 중입니다. 끝낸 뒤 다시 하세요.');
+    if (wt.dirty.length) await s.commitTask(task.id, `${task.title} (SVN 커밋 전 자동 커밋)`); else await s._dropBuildOutputs(task.id, () => {});
+    // the working copy was updated since svnwt read it (svn update in TortoiseSVN): read the SVN base again first
+    if ((await s.wcRevision(scope.id)).changed) await s.refreshScope(scope.id);
+    // behind the SVN base: the working copy has the task's files as the worktree has them, so a file that changed in
+    // SVN since would go back to its old content with the commit. Other files can be committed as they are.
+    const git = await s.git(scope);
+    const range = await s._range(scope, task);
+    const behind = Number(decode(await git.buf(['rev-list', '--count', `${range.tip}..${BASE_REF}`])).trim()) || 0;
+    if (behind) {
+      const want = await desired(scope, task);
+      const moved = decode(await git.buf(['diff', '--name-only', '--no-renames', '-z', range.base, BASE_REF, '--'])).split('\0').filter(Boolean);
+      const files = moved.filter((rel) => want && [...want.keys()].some((w) => lk(w) === lk(rel))).sort();
+      if (!want || files.length) return { ok: false, reason: 'behind', behind, files };
+    }
+    if (take) {
+      await s._scopeLock(scope, `${scope.id}: 자동 반영 선택`, async () => {
+        const rec = read(scope);
+        const e = rec.tasks[task.id];
+        if (!e) return;
+        for (const rel of Object.keys(e.wait || {})) rec.pick[lk(rel)] = task.id;
+        write(scope, rec);
+      });
+    }
+    const r = await sync(scope.id, { tasks: [task.id], deep: true, force: take ? task.id : null, over: take ? task.id : null });
+    if (r.paused) throw busyError();
+    // committed: every task the sync found committed (the window tells them); done: this one is among them
+    if (r.committed.some((x) => x.id === task.id)) return { ok: true, done: true, task: task.id, committed: r.committed };
+    const rec = read(scope);
+    const e = rec.tasks[task.id];
+    const all = new Map(s._listTaskFiles(scope).map((t) => [t.id, t]));
+    const named = (x) => (x === 'local' ? { local: true } : { id: x, no: all.get(x) ? all.get(x).no : null, title: all.get(x) ? all.get(x).title : '' });
+    if (!e) {
+      const o = rec.out[task.id];
+      if (!o) throw new Error('커밋할 변경이 없습니다.');
+      return { ok: false, reason: 'overlap', wait: [], held: o.files || [], edited: [], out: o.by, solo: o.by === 'solo' && rec.solo ? named(rec.solo) : null, committed: r.committed };
+    }
+    const wait = Object.entries(e.wait || {}).map(([rel, o]) => ({ rel, with: named(o) })).sort((a, b) => a.rel.localeCompare(b.rel));
+    const edited = Object.entries(e.files || {}).filter(([rel, f]) => { const h = hash(readOrNull(fromPosix(scope.svnPath, rel))); return f.op === 'D' ? h !== null : h !== f.hash; }).map(([rel]) => rel).sort();
+    if (wait.length || (e.held || []).length || edited.length) return { ok: false, reason: 'overlap', wait, held: e.held || [], edited, committed: r.committed };
+    return s._scopeLock(scope, `작업 #${task.no} 커밋 준비`, async () => {
+      const { tip } = await s._range(scope, s.resolveTask(task.id).task);
+      const files = Object.keys(e.files).sort();
+      const fresh = s._setPrepared(scope, task.id, { at: now(), tip, files: files.length });
+      const message = await s.getCommitMessage(task.id);
+      const messageFile = s._msgFile(scope, fresh);
+      try { if (readOrNull(messageFile) === null || fs.readFileSync(messageFile, 'utf8') !== message) fs.writeFileSync(messageFile, message, 'utf8'); } catch (_) { /* the message is in the result */ }
+      store.touchEvents({ scope: scope.id, task: task.id, commit: 'prepared' });
+      return { ok: true, task: task.id, changelist: e.cl || clOf(fresh), files, message, messageFile, took: r.took, local: files.filter((rel) => rec.local[lk(rel)]), committed: r.committed };
+    });
+  }
+
+  /** 커밋 준비 취소 of such a task: only the mark goes, the working copy stays as it is. */
+  async function unprepare(ref) {
+    const { scope, task } = s.resolveTask(ref);
+    if (!task.prepared) return { task: task.id, changed: false };
+    await s._scopeLock(scope, `작업 #${task.no} 커밋 준비 취소`, async () => { s._setPrepared(scope, task.id, null); });
+    store.touchEvents({ scope: scope.id, task: task.id, commit: 'cancelled' });
+    return { task: task.id, changed: true };
+  }
+
   /** Take every live task out (the feature turned off); the user's local changes that tasks had replaced come back. */
   async function clear(scopeRef) {
     const scope = s.resolveScope(scopeRef);
@@ -851,6 +1044,7 @@ function createLive(service) {
       const cleared = Object.keys(rec.tasks).length;
       for (const [id, ent] of Object.entries(rec.tasks)) { await takeOut(scope, svn, all.get(id) || { id, no: ent.no, title: '' }, ent); keep(rec, ent); }
       rec.tasks = {};
+      for (const t of all.values()) if (t.prepared) s._setPrepared(scope, t.id, null);
       await tidy(scope, svn, rec);
       for (const l of Object.values(rec.local)) await restoreLocal(scope, svn, l);
       fs.rmSync(file(scope), { force: true });
@@ -1015,7 +1209,8 @@ function createLive(service) {
   }
 
   return {
-    sync, state, taskState, board, switchTo, pick, pickLocal, win, takeBack, putBack, setSolo, clear, desired, offInWc, _read: read, BASE_REF,
+    sync, state, taskState, board, switchTo, pick, pickLocal, win, takeBack, putBack, setSolo, clear, desired, offInWc, prepare, unprepare, wcStamp, _read: read, BASE_REF,
+    takeCommitted,
     enabled, setEnabled, request, requestItem, claimRequest, finishRequest, waitRequest, plan, applyFor, setFor,
   };
 }
