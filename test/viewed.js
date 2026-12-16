@@ -60,7 +60,7 @@ async function main() {
 
   // ---------------------------------------------------------------- no marks yet (also: a task of an older version)
   let sum = viewed.summary(info.files, viewed.read(s, T.id));
-  assert.deepStrictEqual(sum.n, { total: 3, ok: 0, hold: 0, changed: 0, todo: 3, low: 0, left: 3 });
+  assert.deepStrictEqual(sum.n, { total: 3, ok: 0, hold: 0, changed: 0, todo: 3, low: 0, left: 3, pct: 0 });
   assert(!viewed.used(viewed.read(s, T.id)));
   assert.strictEqual(sum.last, null);
   ok('no file of marks: every file todo');
@@ -70,7 +70,7 @@ async function main() {
   viewed.mark(s, T.id, [by('new.txt')], 'hold', info.tip, '이름 바꾼 이유 확인');
   assert(viewed.setLast(s, T.id, 'b.js') && !viewed.setLast(s, T.id, 'b.js'), 'setLast reports a change only once');
   sum = viewed.summary(info.files, viewed.read(s, T.id));
-  assert.deepStrictEqual(sum.n, { total: 3, ok: 2, hold: 1, changed: 0, todo: 0, low: 0, left: 1 });
+  assert.deepStrictEqual(sum.n, { total: 3, ok: 2, hold: 1, changed: 0, todo: 0, low: 0, left: 1, pct: 66 }, 'a.cs and b.js one line each, the renamed file counts as one');
   assert.strictEqual(sum.by['new.txt'].note, '이름 바꾼 이유 확인');
   assert(viewed.used(viewed.read(s, T.id)));
   assert.strictEqual(sum.last, 'b.js');
@@ -80,11 +80,19 @@ async function main() {
 
   // ---------------------------------------------------------------- counts for the task tree
   assert(viewed.remember(s, T.id, sum.n) && !viewed.remember(s, T.id, sum.n), 'written once while the counts stay');
-  assert.deepStrictEqual(viewed.readOf(s.resolveScope(scope.id), T.id).sum, { ok: 2, hold: 1, changed: 0, total: 3 });
+  assert.deepStrictEqual(viewed.readOf(s.resolveScope(scope.id), T.id).sum, { ok: 2, hold: 1, changed: 0, total: 3, pct: 66 });
   const { taskRow, scopeWcState } = require('../src/ext/taskRow');
-  const row = taskRow(s, s.resolveScope(scope.id), s.resolveTask(T.id).task, s.listTasks({ scope: scope.id }), scopeWcState(s, scope.id));
-  assert(row.description.includes('확인 2/3 · 보류 1'), row.description);
-  ok('counts kept for the task tree: ' + row.description);
+  const rowOf = () => taskRow(s, s.resolveScope(scope.id), s.resolveTask(T.id).task, s.listTasks({ scope: scope.id }), scopeWcState(s, scope.id));
+  const row = rowOf();
+  assert(row.description.includes('확인 66% · 보류 1') && !/\d\/\d/.test(row.description), row.description);
+  // counts kept by 0.5.31 and older have no share: the share of the files, until the review counts again
+  const vf0 = path.join(scope.home, 'tasks', T.id + '.viewed.json');
+  const raw0 = JSON.parse(R(vf0));
+  raw0.sum = { ok: 1, hold: 1, changed: 0, total: 3 };
+  W(vf0, JSON.stringify(raw0));
+  assert(rowOf().description.includes('확인 33% · 보류 1'), rowOf().description);
+  assert(viewed.remember(s, T.id, sum.n), 'counted again: written with the share');
+  ok('the share read kept for the task tree: ' + row.description);
 
   // ---------------------------------------------------------------- a new commit changes one file
   const tip1 = info.tip;
@@ -149,9 +157,16 @@ async function main() {
   let fm = by('m.cs');
   let all = hunks.map((h) => h.id);
   assert.strictEqual(viewed.seeBlocks(s, T.id, fm, [h2], all), 1);
-  assert.strictEqual(viewed.seeBlocks(s, T.id, fm, [h2, 'not-in-the-diff'], all), 1, 'only blocks the diff has');
+  sum = viewed.summary(info.files, viewed.read(s, T.id));
+  assert.deepStrictEqual(sum.by['m.cs'].lines, { read: 2, total: 4 }, 'ids only (no line counts): the share of the blocks (1 of 2), of the file\'s 4 changed lines');
+  assert.strictEqual(viewed.seeBlocks(s, T.id, fm, [h2, 'not-in-the-diff'], hunks), 1, 'only blocks the diff has');
   sum = viewed.summary(info.files, viewed.read(s, T.id));
   assert.deepStrictEqual(sum.by['m.cs'].blocks, { seen: 1, total: 2 });
+  // the share read: by lines. m.cs 2 of its 4 lines (a block = its removed + added lines), b.js 확인됨 (1 line),
+  // a.cs 변경됨 and new.txt not read (1 line each)
+  assert.deepStrictEqual(sum.by['m.cs'].lines, { read: 2, total: 4 });
+  assert.deepStrictEqual([sum.by['b.js'].lines, sum.by['a.cs'].lines, sum.by['new.txt'].lines], [{ read: 1, total: 1 }, { read: 0, total: 1 }, { read: 0, total: 1 }]);
+  assert.strictEqual(sum.n.pct, 42, '3 of 7 lines');
   assert.strictEqual(sum.by['m.cs'].state, 'todo', 'reading a block does not mark the file');
   assert(viewed.autoMark(viewed.read(s, T.id), fm), 'a file not marked: reading every block may mark it');
   ok('change blocks: an id per block from its content, read blocks counted');
@@ -166,16 +181,40 @@ async function main() {
   assert.strictEqual(hunks.length, 3, JSON.stringify(hunks));
   assert(all.includes(h2) && !all.includes(h8), 'same content, same id; changed content, another id');
   assert.deepStrictEqual(viewed.seenBlocks(viewed.read(s, T.id), fm, all), [h2], 'the block read before stays read');
-  assert.strictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['m.cs'].blocks, null, 'counts of another version of the file are not shown');
-  assert.strictEqual(viewed.seeBlocks(s, T.id, fm, all, all), 3);
-  assert.deepStrictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['m.cs'].blocks, { seen: 3, total: 3 });
-  ok('a block read stays read when lines above move; a block whose lines changed is not read');
+  sum = viewed.summary(info.files, viewed.read(s, T.id));
+  assert.strictEqual(sum.by['m.cs'].blocks, null, 'counts of another version of the file are not shown');
+  assert.strictEqual(sum.by['m.cs'].lines.read, 0);
+  // counted again for the file as it is now, without its diff: the block that stayed is read, the changed one is not
+  assert.strictEqual(await viewed.recount(s, T.id, info.files), true);
+  sum = viewed.summary(info.files, viewed.read(s, T.id));
+  assert.deepStrictEqual([sum.by['m.cs'].blocks, sum.by['m.cs'].lines], [{ seen: 1, total: 3 }, { read: 2, total: 5 }], JSON.stringify(sum.by['m.cs']));
+  assert.strictEqual(sum.n.pct, 37, '3 of 8 lines');
+  assert.strictEqual(await viewed.recount(s, T.id, info.files), false, 'once per change');
+  // a block weighs its lines: a block of 9 lines read, one of 1 line not
+  viewed.seeBlocks(s, T.id, fm, ['big'], [{ id: 'big', oldLen: 3, newLen: 6 }, { id: 'small', oldLen: 0, newLen: 1 }]);
+  assert.deepStrictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['m.cs'].lines, { read: 9, total: 10 });
+  assert.strictEqual(viewed.seeBlocks(s, T.id, fm, all, hunks), 3);
+  sum = viewed.summary(info.files, viewed.read(s, T.id));
+  assert.deepStrictEqual(sum.by['m.cs'].blocks, { seen: 3, total: 3 });
+  assert.deepStrictEqual(sum.by['m.cs'].lines, { read: 5, total: 5 });
+  assert.strictEqual(sum.n.pct, 75, 'every block read, the file not marked yet: its lines count (6 of 8)');
+  // blocks kept by 0.5.31 and older (no line counts) in a file that is the same: counted again too
+  const vf1 = path.join(scope.home, 'tasks', T.id + '.viewed.json');
+  const raw1 = JSON.parse(R(vf1));
+  raw1.files['m.cs'].h = { k: fm.blobs, s: [h2], t: 3 };
+  W(vf1, JSON.stringify(raw1));
+  assert.deepStrictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['m.cs'].lines, { read: 2, total: 5 }, 'until then: by the share of the blocks (1 of 3, of 5 lines)');
+  assert.strictEqual(await viewed.recount(s, T.id, info.files), true);
+  assert.deepStrictEqual(viewed.read(s, T.id).files['m.cs'].h.l, [2, 5]);
+  viewed.seeBlocks(s, T.id, fm, all, hunks);
+  ok('a block read stays read when lines above move; a block whose lines changed is not read; the share read is by lines');
 
   // the mark set by reading every block, and when it is not set
   viewed.mark(s, T.id, [fm], 'ok', info.tip);
   assert(!viewed.autoMark(viewed.read(s, T.id), fm), 'marked already');
   viewed.mark(s, T.id, [fm], null);
   assert.deepStrictEqual(viewed.seenBlocks(viewed.read(s, T.id), fm, all), [], 'taking the 확인 off: its blocks are unread again');
+  assert.deepStrictEqual(viewed.summary(info.files, viewed.read(s, T.id)).by['m.cs'].lines, { read: 0, total: 5 }, 'and none of its lines is read');
   assert(viewed.autoMark(viewed.read(s, T.id), fm), 'and reading them again marks the file');
   viewed.seeBlocks(s, T.id, fm, all, all);
   viewed.mark(s, T.id, [fm], 'hold', info.tip);
@@ -316,6 +355,12 @@ async function main() {
   viewed.mark(s, T.id, [by('b.js')], 'ok', info.tip);
   sum = viewed.summary(files2, viewed.read(s, T.id));
   assert(['Form1.Designer.cs', 'other.js'].includes(names[viewed.nextOpen(files2, sum, names.indexOf('b.js'))]), 'then the rarely read ones');
+  // the share read: a file rarely read weighs one line, whatever its size
+  const L = files2.filter((f) => !sum.by[f.path].low).reduce((x, f) => x + sum.by[f.path].lines.total, 0);
+  assert(L > 2 && sum.n.pct === Math.floor((L * 100) / (L + 2)) && sum.n.pct < 100, `${sum.n.pct} of ${L} + 2`);
+  viewed.mark(s, T.id, files2.filter((f) => sum.by[f.path].low), 'ok', info.tip);
+  assert.strictEqual(viewed.summary(files2, viewed.read(s, T.id)).n.pct, 100, 'every file 확인됨');
+  viewed.mark(s, T.id, files2.filter((f) => sum.by[f.path].low), null);
   ok('generated (pattern) and spacing-only files are low priority; nextOpen takes them last');
 
   // ---------------------------------------------------------------- what Copilot's review gets

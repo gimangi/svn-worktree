@@ -85,7 +85,7 @@ async function setup() {
   const writeLong = () => write(LONG, lines.join('\r\n') + '\r\n');
   writeLong();
   await svc.commitTask(task.id, 'more files');
-  // the first look, as the diff leaves it: every block read, every file 확인됨
+  // the first look, as the diff of 0.5.31 left it (blocks without line counts): every block read, every file 확인됨
   const info = await svc.taskInfo(task.id, { checkSvn: false });
   for (const f of info.files) {
     const ids = (await svc.changeLines(task.id, f.path, f.from)).map((h) => h.id);
@@ -114,6 +114,10 @@ function killIsolated() {
     "Get-CimInstance Win32_Process -Filter \"Name='Code.exe'\" | Where-Object { $_.CommandLine -like '*svnwt-viewed-done*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"], { stdio: 'ignore' });
 }
 
+// "확인 n%" in the status bar and the review: the share of the changed lines read. A block weighs its removed + added
+// lines: note.txt 1, extra.cpp 1, main.cpp 2, long.cpp 10 (its blocks 2, 6 and 2). 100 only when every file is 확인됨.
+const rd = (lines, of = 14) => new RegExp(`확인 ${Math.min(99, Math.floor((lines * 100) / of))}%`);
+const ALL = /확인 100%/;
 const results = [];
 const check = (name, ok, note) => { results.push({ name, ok }); console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${note ? ` — ${note}` : ''}`); };
 
@@ -212,18 +216,18 @@ async function main() {
     // ---------------------------------------------------------------- 1. a commit after the check, read again
     let r = await untilRows((x) => stateOf(x, LONG) === 'changed', '변경됨', 20000);
     const h0 = await head();
-    check('after the agent\'s commit: one file 변경됨, the others 확인됨', /확인 3\/4/.test(h0) && /변경됨 1/.test(h0) && [NOTE, EXTRA, MAIN].every((p) => stateOf(r, p) === 'ok'), h0);
+    check('after the agent\'s commit: one file 변경됨, the others 확인됨; the share is down by the 6 lines of the changed block only (8 of 14)', rd(8).test(h0) && /변경됨 1/.test(h0) && [NOTE, EXTRA, MAIN].every((p) => stateOf(r, p) === 'ok'), h0);
     await openFile(LONG);
-    let st = await safe(untilStatus(/블록 2\/3/, 'the unchanged blocks stay read', 10000));
+    let st = await safe(untilStatus(rd(8), 'the unchanged blocks stay read', 10000));
     await focusDiff();
     await d.key('ArrowDown', { alt: true, shift: true });
     let at = await untilLn(75);
-    st = await safe(untilStatus(/모두 확인됨/, 'the changed block read: every file 확인됨', 10000));
+    st = await safe(untilStatus(ALL, 'the changed block read: every file 확인됨', 10000));
     let all = '';
     let asked = await untilPick();
     at = await lnNow();
     await shot('1-asked');
-    check('the changed block read (Alt+Shift+↓): "모두 확인했습니다" comes up in the diff at once, 리뷰 닫기 first', at === 75 && /모두 확인됨/.test(st) && DONE.test(asked) && /long\.cpp/.test(await diffTab()), `Ln ${at} · ${st} · ${asked}`);
+    check('the changed block read (Alt+Shift+↓): "모두 확인했습니다" comes up in the diff at once, 리뷰 닫기 first', at === 75 && ALL.test(st) && DONE.test(asked) && /long\.cpp/.test(await diffTab()), `Ln ${at} · ${st} · ${asked}`);
     await d.key('ArrowDown', { alt: true });
     at = await untilLn(145);
     asked = await untilPick(false);
@@ -241,17 +245,19 @@ async function main() {
     // an uncommitted change far from what is on screen
     lines[2] = 'int line3 = 3 * 5; // fix';
     writeLong();
-    st = await safe(untilStatus(/블록 2\/3/, 'the uncommitted block is unread', 8000));
-    check('an uncommitted change to a file 확인됨 (off screen): an unread block, not one the mark covers', /long\.cpp/.test(tab) && at === 145 && /블록 2\/3/.test(st), `${tab} · Ln ${at} · ${st}`);
+    await sleep(2500);
+    st = await marksBar();
+    check('an uncommitted change to a file 확인됨 (off screen): the file still counts as 확인됨', /long\.cpp/.test(tab) && at === 145 && ALL.test(st), `${tab} · Ln ${at} · ${st}`);
     await svc.commitTask(task.id, 'fix 1');
-    st = await safe(untilStatus(/확인 3\/4.*변경됨/, 'the commit shows in the diff', 12000));
+    // an unread block, not one the mark covered: the share is down by its 2 lines
+    st = await safe(untilStatus(/확인 85%.*변경됨/, 'the commit shows in the diff', 12000));
     asked = await pick();
-    check('its commit shows in the diff without leaving it: 변경됨, not read by itself, 모두 확인했습니다 is taken back', /확인 3\/4.*변경됨/.test(st) && /블록 2\/3/.test(st) && !/모두 확인했습니다/.test(st) && asked === '', `${st} · ${asked}`);
+    check('its commit shows in the diff without leaving it: 변경됨, not read by itself (12 of 14 lines), 모두 확인했습니다 is taken back', /확인 85%.*변경됨/.test(st) && !/모두 확인했습니다/.test(st) && asked === '', `${st} · ${asked}`);
     await d.key('ArrowUp', { alt: true, shift: true });
     at = await untilLn(3);
-    st = await safe(untilStatus(/모두 확인됨/, 'read: every file 확인됨', 10000));
+    st = await safe(untilStatus(ALL, 'read: every file 확인됨', 10000));
     asked = await untilPick();
-    check('Alt+Shift+↑ to it, read: "모두 확인했습니다" at once', at === 3 && /모두 확인됨/.test(st) && DONE.test(asked), `Ln ${at} · ${st} · ${asked}`);
+    check('Alt+Shift+↑ to it, read: "모두 확인했습니다" at once', at === 3 && ALL.test(st) && DONE.test(asked), `Ln ${at} · ${st} · ${asked}`);
     await d.key('Escape');
     await untilPick(false);
     // the block on screen while the agent changes and commits it: read before its commit
@@ -270,17 +276,20 @@ async function main() {
     const viewedCore = require('../../src/core/viewed');
     const now = (await svc.taskInfo(task.id, { checkSvn: false })).files;
     for (let i = 0; i < 48 && viewedCore.summary(now, viewedCore.read(svc, task.id)).by[LONG].state !== 'ok'; i++) await sleep(250);
-    st = await safe(untilStatus(/모두 확인됨/, 'read before the commit: 확인됨 again after it', 12000));
+    st = await safe(untilStatus(ALL, 'read before the commit: 확인됨 again after it', 12000));
     all = await status();
     asked = await pick();
     await shot('2-watched');
-    check('a block read on screen before its commit: 확인됨 again once it is committed; nobody moved in the diff, so the status bar says 모두 확인했습니다 and nothing comes up', at === 3 && g.unread === 0 && /모두 확인됨/.test(st) && /모두 확인했습니다/.test(all) && asked === '', `Ln ${at} · ✓ ${g.read} ○ ${g.unread} · ${st} · ${asked}`);
+    check('a block read on screen before its commit: 확인됨 again once it is committed; nobody moved in the diff, so the status bar says 모두 확인했습니다 and nothing comes up', at === 3 && g.unread === 0 && ALL.test(st) && /모두 확인했습니다/.test(all) && asked === '', `Ln ${at} · ✓ ${g.read} ○ ${g.unread} · ${st} · ${asked}`);
     await d.key('ArrowDown', { alt: true });
     asked = await untilPick();
     check('then Alt+↓ asks', DONE.test(asked), asked);
     await d.key('Escape');
     await untilPick(false);
     // the same with a commit nothing tells the window of (git in the agent's terminal): seen at the next move in the diff
+    // (the window reads everything again a few seconds after an svnwt event, the commit before this one, and once more
+    // 6 s later: such a refresh between the git commit and the key would see the commit first. Let them pass.)
+    await sleep(12000);
     lines[2] = 'int line3 = 3 * 9; // fix 3';
     writeLong();
     await sleep(3000);
@@ -304,25 +313,26 @@ async function main() {
     lines[144] = longLines[144]; // the block at line 145 is gone
     writeLong();
     await svc.commitTask(task.id, 'took a change back');
-    st = await safe(untilStatus(/확인 3\/4/, 'the commit shows in another file\'s diff', 12000));
+    // every line left is read, the file is not 확인됨 again yet: 99
+    st = await safe(untilStatus(rd(12, 12), 'the commit shows in another file\'s diff', 12000));
     await focusDiff();
     await d.key('ArrowDown', { alt: true, shift: true });
     asked = await untilPick();
-    const st3 = await safe(untilStatus(/모두 확인됨/, 'marked', 6000));
-    check('a file 변경됨 with no block left to read: Alt+Shift+↓ marks it and asks "모두 확인했습니다"', /확인 3\/4/.test(st) && DONE.test(asked) && /모두 확인됨/.test(st3) && /main\.cpp/.test(await diffTab()), `${st} → ${st3} · ${asked}`);
+    const st3 = await safe(untilStatus(ALL, 'marked', 6000));
+    check('a file 변경됨 with no block left to read: Alt+Shift+↓ marks it and asks "모두 확인했습니다"', rd(12, 12).test(st) && DONE.test(asked) && ALL.test(st3) && /main\.cpp/.test(await diffTab()), `${st} → ${st3} · ${asked}`);
     await d.key('Escape');
     await untilPick(false);
 
     // ---------------------------------------------------------------- 4. the last block confirmed by hand
     await focusDiff();
     await space();
-    st = await safe(untilStatus(/확인 3\/4/, 'Space: the block unread'));
+    st = await safe(untilStatus(rd(10, 12), 'Space: the block unread'));
     asked = await pick();
     await space();
-    const st4 = await safe(untilStatus(/모두 확인됨/, 'Space: the block read'));
+    const st4 = await safe(untilStatus(ALL, 'Space: the block read'));
     const asked4 = await untilPick();
     await shot('4-by-hand');
-    check('Space on the last block left: "모두 확인했습니다" at once', /확인 3\/4/.test(st) && asked === '' && /모두 확인됨/.test(st4) && DONE.test(asked4), `${st} → ${st4} · ${asked4}`);
+    check('Space on the last block left: "모두 확인했습니다" at once', rd(10, 12).test(st) && asked === '' && ALL.test(st4) && DONE.test(asked4), `${st} → ${st4} · ${asked4}`);
     await d.key('Enter');
     const taskTabs = () => d.eval(`[...document.querySelectorAll('.tabs-container .tab')].map((t) => t.getAttribute('aria-label') || '').filter((l) => /#${task.no}[ )]/.test(l))`);
     let left = await taskTabs();

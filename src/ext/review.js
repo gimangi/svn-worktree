@@ -225,6 +225,9 @@ class ReviewPanel {
       const info = await this.ctx.service.taskInfo(this.taskId, { checkSvn, wtMaxAgeMs: UI_WT_MAX_AGE_MS });
       if (gen !== this.gen) return;
       if (info.task.status !== 'archived') {
+        // blocks read in files that changed since: counted for the files as they are now (once per change)
+        try { await viewed.recount(this.ctx.service, this.taskId, info.files || []); } catch (_) { /* read-only home */ }
+        if (gen !== this.gen) return;
         try { info.viewed = viewed.summary(info.files || [], viewed.read(this.ctx.service, this.taskId), { isLow: viewedUi.isLow() }); } catch (_) { /* no marks */ }
         if (info.viewed) viewedUi.counts(this.taskId, info.viewed.n);
       }
@@ -529,7 +532,8 @@ class ReviewPanel {
       const low = vs && v.low ? ` <span class="badge muted">${v.low === 'whitespace' ? '공백만' : '생성'}</span>` : '';
       const cms = cmOf.get(f.path) || (f.from && cmOf.get(f.from)) || [];
       const cm = cms.length ? ` <span class="badge ${cmStale ? 'muted' : 'info'} cm" title="${esc(cms.map((c) => `${c.line ? c.line + ': ' : ''}${String(c.body).split('\n')[0]}`).join('\n'))}">코멘트 ${cms.length}</span>` : '';
-      const blk = vs && v.blocks && v.state !== 'ok' && v.blocks.total > 1 && v.blocks.seen ? ` <span class="muted blk" title="diff에서 읽은 변경 블록. 다 읽으면 확인됨">블록 ${v.blocks.seen}/${v.blocks.total}</span>` : '';
+      // a file read in part: the share of its changed lines read
+      const blk = vs && v.state !== 'ok' && v.lines && v.lines.read ? ` <span class="muted blk">${Math.min(99, Math.floor((v.lines.read * 100) / v.lines.total))}%</span>` : '';
       const label = `${f.from ? `<span class="muted">${esc(f.from)} → </span>` : ''}${esc(f.path)}`;
       return `
       <tr class="file nav${vs ? ` v-${v.state}` : ''}${vs && vs.last === f.path ? ' last' : ''}${inGroup !== null ? ' in' : ''}" tabindex="0" data-file='${esc(JSON.stringify(f))}'${inGroup !== null ? ` data-in="${esc(inGroup)}"` : ''}${vs && vs.last === f.path ? ' title="마지막으로 본 파일"' : ''}>
@@ -617,13 +621,13 @@ class ReviewPanel {
     ].filter(([, html]) => html);
   }
 
-  /** "확인 3/12 · 보류 1 · 남은 9개만" next to the file list title. */
+  /** "확인 62% · 보류 1 · 남은 9개만" next to the file list title: the share of the changed lines read. */
   viewHead(vs) {
     if (!vs || !vs.n.total) return '';
     const n = vs.n;
     const all = n.ok === n.total;
     const tip = 'Space 확인 · H 보류 · diff에서 Space 블록 확인 · Shift+Space 블록 보류';
-    const counts = `<span class="vprog${all ? ' done' : ''}" title="${esc(tip)}">${all ? '모두 확인됨' : `확인 ${n.ok}/${n.total}`}${n.hold ? ` · 보류 ${n.hold}` : ''}${n.changed ? ` · 변경됨 ${n.changed}` : ''}</span>`;
+    const counts = `<span class="vprog${all ? ' done' : ''}" title="${esc(tip)}">확인 ${n.pct}%${n.hold ? ` · 보류 ${n.hold}` : ''}${n.changed ? ` · 변경됨 ${n.changed}` : ''}</span>`;
     const filter = this.onlyLeft ? ' · <a href="#" data-cmd="onlyLeft" class="vfilter">모두 보기</a>'
       : n.ok && !all ? ` · <a href="#" data-cmd="onlyLeft" class="vfilter">남은 ${n.left}개만</a>` : '';
     // once marks are in use: what is left as one multi-file diff, the held files as a question to the agent
@@ -632,10 +636,10 @@ class ReviewPanel {
     return ` ${counts}${filter}${more}${ask}`;
   }
 
-  /** Thin bar under the file list title: share of files marked 확인됨. */
+  /** Thin bar under the file list title: the share of the changed lines read. */
   viewBar(vs) {
-    if (!vs || !vs.n.total || !vs.n.ok) return '';
-    return `<div class="vbar"><i style="width:${Math.round((vs.n.ok / vs.n.total) * 100)}%"></i></div>`;
+    if (!vs || !vs.n.total || !vs.n.pct) return '';
+    return `<div class="vbar"><i style="width:${vs.n.pct}%"></i></div>`;
   }
 
   /** The page for `parts` ([name, html] sections). Its script replaces sections in place when push sends new ones. */

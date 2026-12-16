@@ -91,11 +91,12 @@ function taskRow(service, scope, t, tasks, { local, commit, live = null }) {
   // 자동 반영 (src/core/live.js): how much of it is on the working copy
   const lv = liveState(live, t, { local, commit });
   if (lv) description += ` · ${liveLabel(lv, liveCount(live, t.id))}`;
-  // how far the user got reading the diff (확인 / 보류, counted by the review: src/core/viewed.js)
+  // how far the user got reading the diff: the share of the changed lines read (counted by the review: src/core/viewed.js;
+  // sum.pct is missing in counts kept by 0.5.31 and older: the share of the files until the review counts again)
   if (open) {
     try {
       const sm = viewed.readOf(scope, t.id).sum;
-      if (sm && sm.total && (sm.ok || sm.hold)) description += (sm.ok === sm.total ? ' · 모두 확인' : ` · 확인 ${sm.ok}/${sm.total}`) + (sm.hold ? ` · 보류 ${sm.hold}` : '');
+      if (sm && sm.total && (sm.ok || sm.hold)) description += ` · 확인 ${sm.ok === sm.total ? 100 : Number.isFinite(sm.pct) ? sm.pct : Math.min(99, Math.floor((sm.ok * 100) / sm.total))}%` + (sm.hold ? ` · 보류 ${sm.hold}` : '');
     } catch (_) { /* no marks */ }
   }
   let icon = mineLocal ? (mineLocal.ready ? LOCAL_ICON : SPIN_ICON) : prepared ? PREPARED_ICON : (STATUS_ICON[t.status] || ['circle-outline']);

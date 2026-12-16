@@ -3,7 +3,7 @@
  * 확인 / 보류 marks while reading a task's diff (src/core/viewed.js keeps them).
  * - review list: the mark column, Space / H, "남은 n개만", folders, the files rarely read, the file looked at last (review.js)
  * - diff: title bar button 확인 표시 ↔ 확인 취소 (Alt+Enter), 보류 (Alt+Shift+Enter) and 남은 파일 in "…",
- *   the count in the status bar. Marking a file moves on to the next file not yet looked at; after the last one
+ *   the share read in the status bar. Marking a file moves on to the next file not yet looked at; after the last one
  *   the review comes back.
  * - blocks: the unit of the check. A change block is read once all its lines were on screen for a moment (Alt+↓/↑,
  *   scroll, minimap alike): a ✓ beside its first line and a green band beside its other lines (○ and amber while
@@ -136,9 +136,9 @@ function noteVisible() {
   }).map(hunkKey);
   if (fresh.length) {
     for (const k of fresh) { blocks.seen.add(k); blocks.lines.delete(k); }
-    try { viewed.seeBlocks(api.service, blocks.taskId, blocks.f, [...blocks.seen], blocks.hunks.map(hunkKey)); } catch (_) { /* read-only home */ }
+    try { viewed.seeBlocks(api.service, blocks.taskId, blocks.f, [...blocks.seen], blocks.hunks); } catch (_) { /* read-only home */ }
     drawBlocks();
-    showBar();
+    resum(); // the lines of these blocks are read: the share in the status bar and in the task tree
   }
   // also with nothing new: the blocks left after a new commit may all have been read before
   if (!markRead() && fresh.length) refreshReview(blocks.taskId);
@@ -250,11 +250,11 @@ async function trackBlocks(c, st) {
   // comes later (the agent's edit, shown here before its commit) is not one the mark covers
   if (st === 'ok' && known && !viewed.covered(data, c.f)) {
     seen = new Set(all);
-    try { viewed.seeBlocks(api.service, c.task.id, c.f, all, all, { cover: true }); } catch (_) { /* read-only home */ }
+    try { viewed.seeBlocks(api.service, c.task.id, c.f, all, hunks, { cover: true }); } catch (_) { /* read-only home */ }
   }
   // a mark taken off by hand before 0.5.24 kept its blocks read: they are unread now, the ones on screen stay so
   if (viewed.unmarkedBefore(data, c.f)) {
-    try { viewed.setBlocks(api.service, c.task.id, c.f, all, null, all); } catch (_) { /* read-only home */ }
+    try { viewed.setBlocks(api.service, c.task.id, c.f, all, null, hunks); } catch (_) { /* read-only home */ }
     seen = new Set();
     for (const k of all) skip.add(k);
   }
@@ -288,16 +288,27 @@ function drawComments(c) {
 
 // ------------------------------------------------------------------ the diff in front
 let shown = null; // what the status bar shows: { c, sum }
+/** "확인 62%": the share of the task's changed lines read; then what the file in front is (보류, 변경됨). */
 function showBar() {
   if (!bar || !shown) return;
   const { c, sum } = shown;
   const n = sum.n;
   const st = sum.by[c.f.path].state;
   const mine = blocks && blocks.right === c.nav.right;
-  const b = mine && (blocks.hunks.length > 1 || blocks.held.size) ? ` · 블록 ${blocks.seen.size}/${blocks.hunks.length}${blocks.held.size ? ` · 블록 보류 ${blocks.held.size}` : ''}` : '';
-  bar.text = `$(checklist) ${n.ok === n.total ? '모두 확인됨' : `확인 ${n.ok}/${n.total}`}${st === 'hold' && !(mine && blocks.held.size) ? ' · 보류' : st === 'changed' ? ' · 변경됨' : ''}${b}`;
+  const b = mine && blocks.held.size ? ` · 블록 보류 ${blocks.held.size}` : '';
+  bar.text = `$(checklist) 확인 ${n.pct}%${st === 'hold' && !b ? ' · 보류' : st === 'changed' ? ' · 변경됨' : ''}${b}`;
   bar.tooltip = `#${c.task.no} 남은 파일${n.hold ? ` · 보류 ${n.hold}` : ''}\nAlt+Shift+↓ 다음 안 읽은 블록 · Space, 줄 번호 클릭 블록 확인/확인 취소 · Shift+Space 블록 보류\nAlt+Enter 파일 확인하고 다음 파일 · Alt+Shift+Enter 파일 보류`;
   bar.show();
+}
+
+/** The marks were written by the diff in front: its counts again, for the status bar and the task tree. */
+function resum() {
+  if (!shown) return;
+  try {
+    shown.sum = sumOf(shown.c.task.id, shown.c.files);
+    counts(shown.c.task.id, shown.sum.n);
+  } catch (_) { /* task gone */ }
+  showBar();
 }
 
 /**
@@ -333,7 +344,13 @@ async function onDiff(background = false) {
   counts(c.task.id, sum.n);
   try { if (viewed.setLast(api.service, c.task.id, c.f.path)) refreshReview(c.task.id); } catch (_) { /* read-only home */ }
   await trackBlocks(c, st);
-  if (my === seq) showBar();
+  if (my !== seq) return;
+  // blocks read in files that changed since (other files too): counted for the files as they are now
+  let did = false;
+  try { did = await viewed.recount(api.service, c.task.id, c.files); } catch (_) { /* read-only home */ }
+  if (my !== seq) return;
+  resum();
+  if (did) refreshReview(c.task.id);
 }
 
 /** The task's review: read again now if on screen, else when it is shown again (behind a diff in the same group). */
@@ -456,7 +473,7 @@ async function setBlocksInDiff(state, only) {
   const was = ids.map(stateOfBlock);
   const next = state;
   let r;
-  try { r = viewed.setBlocks(api.service, b.taskId, b.f, ids, next, b.hunks.map(hunkKey)); } catch (e) { vscode.window.showErrorMessage(e.message); return; }
+  try { r = viewed.setBlocks(api.service, b.taskId, b.f, ids, next, b.hunks); } catch (e) { vscode.window.showErrorMessage(e.message); return; }
   b.seen = new Set(r.seen);
   b.held = new Set(r.held);
   for (const k of ids) { b.lines.delete(k); if (next) b.skip.delete(k); else b.skip.add(k); }
@@ -620,7 +637,7 @@ async function confirmLeft(t) {
   } catch (_) { return true; }
 }
 
-/** Every file of the task is 확인됨 (the status bar's 모두 확인됨). Not an archived task: it has no marks. */
+/** Every file of the task is 확인됨 (the status bar's 확인 100%). Not an archived task: it has no marks. */
 async function allViewed(taskId) {
   try {
     const r = await rangeOf(taskId);
