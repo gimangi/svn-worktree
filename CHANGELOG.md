@@ -1,6 +1,6 @@
 # 변경 이력
 
-## 다음 버전
+## 0.5.33
 - **자동 업데이트가 폴더 이름으로 된 VSIX 도 찾음**: `updateUrl` 이 `.../extensions/team.svnwt` 이면 그 안의 `team.svnwt-<버전>.vsix` 를 업데이트로 봄. 전과 같이 `svn-worktree-<버전>.vsix`, `gimangi.svn-worktree-<버전>.vsix` 도 찾음
   - 팀 빌드 (`svnwt.config.json` 포함) 의 VSIX 이름도 `dist\team.svnwt-<버전>.vsix` 로 나옴. 이름을 바꾸지 않고 그대로 올리면 됨. `--public` 빌드는 전과 같이 `svn-worktree-<버전>.vsix`
 - **자동 반영된 작업을 에이전트가 로컬 사이트에서 바로 테스트**: 에이전트에게 작업을 로컬 사이트에서 확인하라고 하면 커밋·반영 요청·되돌리기 없이 테스트하고 화면을 작업에 첨부함. 전에는 에이전트가 커밋하고 `svnwt_test_request` 로 반영을 요청한 뒤 결과를 계속 기다렸음
