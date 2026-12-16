@@ -82,7 +82,12 @@ async function main() {
   assert.strictEqual(core.newestIn([], 'svn-worktree'), null);
   assert.deepStrictEqual(core.newestIn(['svn-worktree-0.5.9.vsix', 'gimangi.svn-worktree-0.5.11.vsix', 'svnwt.svn-worktree-0.9.0.vsix'], ['svn-worktree', 'gimangi.svn-worktree']),
     { version: '0.5.11', file: 'gimangi.svn-worktree-0.5.11.vsix' });
-  ok('version compare, newest VSIX by name (build name or extension id)');
+  assert.deepStrictEqual(core.versionFolders(['team.svnwt-0.5.9/', 'team.svnwt-0.5.33/', 'team.svnwt-9.0.0.vsix', 'other.ext-9.0.0/', '0.9.0/', 'team.svnwt/', 'svn-worktree-0.5.10/', ''], ['team.svnwt', 'svn-worktree']),
+    [{ version: '0.5.33', folder: 'team.svnwt-0.5.33' }, { version: '0.5.10', folder: 'svn-worktree-0.5.10' }, { version: '0.5.9', folder: 'team.svnwt-0.5.9' }]);
+  assert.strictEqual(core.vsixIn(['notes.txt', 'a.vsix', 'svn-worktree-0.5.33.vsix'], ['svn-worktree']), 'svn-worktree-0.5.33.vsix');
+  assert.strictEqual(core.vsixIn(['team.svnwt.vsix'], ['svn-worktree']), 'team.svnwt.vsix');
+  assert.strictEqual(core.vsixIn(['notes.txt'], ['svn-worktree']), null);
+  ok('version compare, newest VSIX by name (build name or extension id), version folders');
 
   const t = await env.detect(true);
   if (!t.svn) throw new Error('svn.exe needed');
@@ -108,15 +113,39 @@ async function main() {
   await assert.rejects(core.findNewest({ svnExe: SVN, url: `${repoUrl}/nope`, pkgName: 'svn-worktree' }), core.SvnUpdateError);
   ok('svn list finds the newest VSIX, svn export downloads it, a wrong URL is an SvnUpdateError');
 
+  // --- version folders: <url>/<x.y.z>/<any>.vsix; an empty newest folder (upload in progress) is skipped
+  const vurl = `${repoUrl}/tools/extensions`;
+  const vimp = path.join(ROOT, 'vimport');
+  for (const [dir, file, body] of [['team.svnwt-0.5.9', 'svn-worktree-0.5.9.vsix', 'v9'], ['team.svnwt-0.5.33', 'svn-worktree-0.5.33.vsix', 'v33'], ['team.svnwt-0.5.40', 'readme.txt', 'x'], ['other.ext-9.0.0', 'other.vsix', 'no']]) {
+    fs.mkdirSync(path.join(vimp, dir), { recursive: true });
+    fs.writeFileSync(path.join(vimp, dir, file), body);
+  }
+  fs.writeFileSync(path.join(vimp, 'svn-worktree-0.5.20.vsix'), 'flat20');
+  await sh(SVN, ['import', '--non-interactive', '-m', 'vsix', vimp, vurl]);
+  const vnew = await core.findNewest({ svnExe: SVN, url: vurl, pkgName: ['team.svnwt', 'svn-worktree', 'gimangi.svn-worktree'] });
+  assert.deepStrictEqual(vnew, { version: '0.5.33', file: 'team.svnwt-0.5.33/svn-worktree-0.5.33.vsix' });
+  const vdest = path.join(ROOT, 'dl2', path.basename(vnew.file));
+  await core.download({ svnExe: SVN, url: vurl, file: vnew.file, dest: vdest });
+  assert.strictEqual(fs.readFileSync(vdest, 'utf8'), 'v33');
+  ok('version folder: newest folder with a VSIX wins over a flat VSIX, empty newer folder skipped, downloaded');
+
   // --- config file
   const cfgDir = path.join(ROOT, 'cfg');
   fs.mkdirSync(cfgDir);
   assert.strictEqual(core.readConfig(cfgDir), null);
   fs.writeFileSync(path.join(cfgDir, core.CONFIG_FILE), '﻿{ "updateUrl": " https://svn.example/x/ " }');
   assert.deepStrictEqual(core.readConfig(cfgDir), { updateUrl: 'https://svn.example/x' });
+  fs.writeFileSync(path.join(cfgDir, core.CONFIG_FILE), '{ "updateUrl": "https://svn.example/x", "updateName": " team.svnwt " }');
+  assert.deepStrictEqual(core.readConfig(cfgDir), { updateUrl: 'https://svn.example/x', updateName: 'team.svnwt' });
   fs.writeFileSync(path.join(cfgDir, core.CONFIG_FILE), '{ broken');
   assert.ok(core.readConfig(cfgDir).error);
   ok('config: missing → null, BOM and trailing slash handled, broken → error');
+
+  // --- a window whose config names the folder prefix installs from the version folder
+  const wv = fakeWindow({ extensionsDir: path.join(ROOT, 'extv'), version: '0.5.14', config: { updateUrl: vurl, updateName: 'team.svnwt' } });
+  assert.deepStrictEqual(await wv.up.check(false), { installed: '0.5.33' });
+  assert.ok(/svn-worktree-0\.5\.33\.vsix$/.test(wv.installs()[0][1].fsPath));
+  ok('extension: updateName + team.svnwt-x.y.z folders → installs the newest folder\'s VSIX');
 
   // --- window 1 updates; window 2 (another VS Code window, same extensions dir) only asks to reload
   const extensionsDir = path.join(ROOT, 'extensions');

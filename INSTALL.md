@@ -36,10 +36,12 @@ code --install-extension svn-worktree-0.5.32.vsix
 
 1. 배포 담당자가 저장소 루트에 `svnwt.config.json` 을 만듭니다 (`.gitignore` 에 있어 공개 저장소에는 올라가지 않음).
    ```json
-   { "updateUrl": "https://svn.example.com/repos/tools/svnwt" }
+   { "updateUrl": "https://svn.example.com/repos/tools/extensions", "updateName": "team.svnwt" }
    ```
 2. `scripts\build-vsix.cmd` (또는 `build-release.cmd`) 로 빌드하면 이 파일이 VSIX 안에 들어갑니다. 빌드 출력에 포함된 URL이 표시됩니다. 넣지 않으려면 `--public` 을 붙입니다.
-3. 만든 `svn-worktree-<버전>.vsix` 를 그 SVN 폴더 바로 아래에 커밋합니다. 확장 ID 형식인 `gimangi.svn-worktree-<버전>.vsix` 도 됩니다. 폴더에서 가장 높은 버전이 업데이트 대상입니다.
+3. 버전마다 `<updateName>-<버전>` 폴더를 만들어 VSIX 하나를 넣고 커밋합니다. 예: `extensions/team.svnwt-0.5.33/svn-worktree-0.5.33.vsix`. 폴더 안 VSIX 파일 이름은 상관없습니다. 가장 높은 버전 폴더가 업데이트 대상이고, 이름이 `<updateName>-` 로 시작하지 않는 폴더(다른 확장)는 보지 않습니다.
+   - `updateName` 을 빼면 `svn-worktree-<버전>`, `gimangi.svn-worktree-<버전>` 폴더를 봅니다.
+   - 폴더 없이 `svn-worktree-<버전>.vsix` 를 `updateUrl` 바로 아래에 두는 이전 방식도 됩니다.
 
 팀원은 이 기능이 들어간 VSIX 를 처음 한 번만 직접 설치합니다. 그 뒤로는 VS Code 를 시작하고 30초 뒤, 그리고 4시간마다 확장이 그 폴더를 확인해 새 버전을 설치하고 *다시 로드* 를 묻습니다.
 SVN 체크아웃은 필요 없습니다 (`svn list` / `svn export` 로 URL 을 직접 읽음). 인증은 TortoiseSVN 등에 저장된 SVN 자격 증명을 쓰고, 비밀번호를 묻지 않습니다.
