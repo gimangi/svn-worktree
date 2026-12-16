@@ -3,8 +3,8 @@ const vscode = require('vscode');
 const { STATUS_TEXT, UI_WT_MAX_AGE_MS, stateLabel } = require('./tree');
 const viewed = require('../core/viewed');
 const viewedUi = require('./viewed');
-const { liveState, liveCount } = require('./taskRow');
-const { liveRecord } = require('../core/live');
+const { liveState, liveCount, liveCommit } = require('./taskRow');
+const { liveRecord, editedOf } = require('../core/live');
 
 const esc = (s) => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const VERDICT = { approve: ['승인', 'ok'], request_changes: ['변경 요청', 'bad'], comment: ['코멘트', 'info'] };
@@ -18,6 +18,8 @@ const STATUS_CLASS = { active: 'info', landed: 'warn', committed: 'ok', archived
 const KEYS_TIP = '리뷰 화면: ↑↓ 이동 · Enter 열기 · Space 확인 · H 보류\ndiff: Alt+↓ / Alt+↑ 다음·이전 변경 (파일 끝에서 다음 파일로)\nSpace 블록 확인/확인 취소 · Shift+Space 블록 보류 (우클릭 메뉴에도 있음)\nAlt+Shift+↓ / Alt+Shift+↑ 다음·이전 안 읽은 블록 (보류 포함, 파일을 넘어감) · Alt+Enter 파일 확인하고 다음 파일 · Alt+Shift+Enter 파일 보류\nAlt+E 편집 모드 (편집 중 Alt+↑/↓는 줄 이동) · Esc 리뷰 화면';
 const PV_TIP = '미리보기 탭입니다. 다른 작업을 열면 이 탭에 열립니다.';
 /** "#6" of a task id like "6-readme" (what the tree shows). */
+/** Names of the first files of a list, for one line. */
+const fileNames = (files, max = 3) => (files.length <= max ? files : [...files.slice(0, max), `외 ${files.length - max}개`]).map((x) => String(x).split('/').pop()).join(', ');
 const taskNo = (id) => { const m = /^(\d+)-/.exec(String(id || '')); return m ? '#' + m[1] : String(id || ''); };
 const FILE_ROWS_MAX = 300; // changed files listed in the review until "모두 표시"
 // tooltip of the mark at the start of a file row (확인 / 보류, src/core/viewed.js)
@@ -141,7 +143,6 @@ class ReviewPanel {
         case 'keep': return undefined;
         case 'commitChoose': return vscode.commands.executeCommand('svnwt.commitSvnChoose', this.taskId);
         case 'cancelCommit': return vscode.commands.executeCommand('svnwt.cancelCommit', this.taskId);
-        case 'copyMessage': return vscode.commands.executeCommand('svnwt.copyCommitMessage', this.taskId);
         case 'refreshPrepare': return vscode.commands.executeCommand('svnwt.refreshPrepare', this.taskId);
         case 'openChanges': return vscode.commands.executeCommand('svnwt.openChanges', this.taskId);
         case 'openDiff': return vscode.commands.executeCommand('svnwt.openFileDiff', this.taskId, m.file, { beside: true, width: m.width });
@@ -158,6 +159,7 @@ class ReviewPanel {
         case 'rebuildLocal': return vscode.commands.executeCommand('svnwt.rebuildLocal', this.taskId);
         case 'liveBoard': return vscode.commands.executeCommand('svnwt.liveBoard', this.taskId);
         case 'liveBuild': return vscode.commands.executeCommand('svnwt.liveBuild', this.taskId);
+        case 'liveTake': return vscode.commands.executeCommand('svnwt.liveTake', this.taskId);
         case 'liveTakeBack': return vscode.commands.executeCommand('svnwt.liveTakeBack', this.taskId);
         case 'copyCmd': return vscode.commands.executeCommand('svnwt.copyCommitCommand', this.taskId);
         case 'sync': return vscode.commands.executeCommand('svnwt.syncTask', this.taskId);
@@ -235,6 +237,8 @@ class ReviewPanel {
       try {
         const rec = liveRecord(this.ctx.service.resolveScope(info.task.scopeId));
         info.live = { state: liveState(rec, info.task, { local: info.testInProgress, commit: info.commitInProgress }), out: (rec && rec.out && rec.out[info.task.id]) || null, n: liveCount(rec, info.task.id), solo: (rec && rec.solo) || null };
+        const le = rec && rec.tasks && rec.tasks[info.task.id];
+        if (info.live.state === 'live') Object.assign(info.live, { commit: liveCommit(rec, info.task), behind: (le && le.behind) || [], edited: editedOf(le), changelist: (le && le.cl) || info.task.changelist || `svnwt-${info.task.no}` });
       } catch (_) { /* none */ }
       const reviews = this.ctx.service.listReviews(this.taskId);
       const runs = this.ctx.service.listArtifacts(this.taskId);
@@ -333,12 +337,11 @@ class ReviewPanel {
     const agentBusy = ag === 'running' || ag === 'waiting';
     if (info.worktree && (info.worktree.rebasing || info.worktree.merging)) notes.push(['warn', 'rebase가 충돌로 멈춰 있습니다. 에이전트에게 맡기거나 worktree에서 충돌을 해결하세요.']);
     // while the agent works these are its edits in progress: it commits them itself
-    if (dirty.length && t.status !== 'committed' && !agentBusy) notes.push(['warn', `worktree에 git 커밋하지 않은 변경 ${dirty.length}개가 있습니다. ${info.live && info.live.state ? '커밋 준비할 때 git 커밋합니다.' : '커밋한 내용만 SVN에 반영합니다.'}`]);
+    if (dirty.length && t.status !== 'committed' && !agentBusy) notes.push(['warn', `worktree에 git 커밋하지 않은 변경 ${dirty.length}개가 있습니다. ${info.live && info.live.state ? 'working copy에는 반영돼 있습니다.' : '커밋한 내용만 SVN에 반영합니다.'}`]);
     const local = info.testInProgress;
     const mineLocal = local && local.mine ? local : null;
-    // marked while 자동 반영 has it on the working copy (nothing set aside), or alone there for its commit
-    const livePrepared = t.status === 'active' && !!t.prepared && !info.commitInProgress && !local;
-    const prepared = livePrepared || !!(info.commitInProgress && info.commitInProgress.mine);
+    // alone on the working copy for its commit (자동 반영: `live.commit` below, nothing is set aside then)
+    const prepared = !!(info.commitInProgress && info.commitInProgress.mine);
     let title = stateLabel(t, { local: mineLocal, prepared });
     let text = '';
     let buttons = [];
@@ -355,18 +358,26 @@ class ReviewPanel {
         notes.push(['warn', `반영한 뒤 새 git 커밋이 생겼습니다. working copy에는 ${local.sha.slice(0, 8)}까지만 있습니다.`]);
         buttons.splice(1, 0, ['applyLocal', '새 커밋으로 다시 반영']);
       }
-    } else if (livePrepared) {
-      text = `TortoiseSVN 커밋 창에서 changelist ${t.changelist} 파일 ${t.prepared.files}개를 커밋하세요.`;
-      buttons = [['copyMessage', '커밋 메시지 복사', 'primary'], ['liveBoard', '로컬 반영 보기'], ['openChanges', '모든 변경 사항 보기'], ['cancelCommit', '커밋 준비 취소']];
     } else if (t.status === 'active') {
       if (!files.length) {
         text = agentBusy ? '에이전트가 작업하고 있습니다. git 커밋한 변경이 아직 없습니다.'
           : 'git 커밋한 변경이 아직 없습니다.';
         if (!agentBusy) buttons = [['delegate', '에이전트에게 맡기기…', 'primary'], ['worktree', 'worktree 열기…']];
       } else if (live.state === 'live') {
-        // 자동 반영 has it there: nothing to apply, the next step is the commit
-        text = 'working copy에 반영돼 있습니다 (자동 반영).';
-        buttons = [['commitSvn', '커밋 준비', 'primary'], ['liveBuild', '빌드'], ['liveBoard', '로컬 반영 보기'], ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];
+        // 자동 반영 has it there in its changelist: 커밋 준비됨 by itself, something to do only when it is not
+        const rest = [['liveBoard', '로컬 반영 보기'], ['liveBuild', '빌드'], ['openChanges', '모든 변경 사항 보기']];
+        if (live.commit === 'behind') {
+          title = 'rebase 필요';
+          text = `SVN에서 변경된 파일 ${live.behind.length}개와 겹칩니다 (${fileNames(live.behind)}).`;
+          buttons = [['rebaseLand', 'rebase', 'primary'], ...rest];
+        } else if (live.commit === 'edited') {
+          text = `working copy에서 직접 수정된 파일 ${live.edited.length}개가 있습니다 (${fileNames(live.edited)}).`;
+          buttons = [['liveTake', '이 작업 파일로 반영', 'primary'], ...rest];
+        } else {
+          if (live.commit === 'ready') title = '커밋 준비됨';
+          text = `working copy에 반영돼 있습니다 (changelist ${live.changelist}, 파일 ${live.n.in}개).`;
+          buttons = [['liveBuild', '빌드'], ['liveBoard', '로컬 반영 보기'], ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];
+        }
         links.push(['liveTakeBack', '로컬에서 빼기']);
       } else if (live.state) {
         // 자동 반영 has the task, but not every file of it is on the working copy: which, and picking them, is the 로컬 반영 screen
@@ -375,7 +386,7 @@ class ReviewPanel {
         text = on ? `파일 ${live.n.total}개 중 ${live.n.in}개가 working copy에 반영돼 있습니다 (자동 반영).`
           : live.state === 'wait' ? '변경한 파일이 모두 다른 작업이나 로컬 변경과 겹쳐 반영하지 않았습니다 (자동 반영).'
             : live.out && live.out.by === 'solo' && soloNo ? `${soloNo} 작업만 반영 중이라 로컬에서 뺐습니다 (자동 반영).` : '로컬에서 뺀 작업입니다 (자동 반영).';
-        buttons = [['liveBoard', '로컬 반영 보기', 'primary'], ['commitSvn', '커밋 준비'], ...(on ? [['liveBuild', '빌드']] : []), ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];
+        buttons = [['liveBoard', '로컬 반영 보기', 'primary'], ...(live.state === 'out' ? [] : [['liveTake', '이 작업 파일로 반영']]), ...(on ? [['liveBuild', '빌드']] : []), ['openChanges', '모든 변경 사항 보기'], ['askCopilot', 'Copilot 리뷰 요청']];
         if (on) links.push(['liveTakeBack', '로컬에서 빼기']);
       } else {
         text = '로컬에 반영하면 working copy에 이 작업만 남겨 빌드합니다. 다른 로컬 변경은 빼 두었다가 되돌립니다.';
@@ -602,7 +613,7 @@ class ReviewPanel {
     if (t.status === 'archived') return this.renderArchived(info, { files, add, del, fileRows, commitRows, reviewHtml, runs, descHtml });
 
     const local = info.testInProgress && info.testInProgress.mine ? info.testInProgress : null;
-    const prepared = !!(info.commitInProgress && info.commitInProgress.mine) || (t.status === 'active' && !!t.prepared && !info.commitInProgress && !info.testInProgress);
+    const prepared = !!(info.commitInProgress && info.commitInProgress.mine);
     return [
       ['header', `<header>
         <h1>#${t.no} ${esc(t.title)} <a href="#" data-cmd="rename" class="rename" title="이름 변경">✎</a> <span class="badge ${local || prepared ? 'warn' : STATUS_CLASS[t.status]}" title="${esc(local || prepared ? '' : (STATUS_TEXT[t.status] || ''))}">${esc(stateLabel(t, { local, prepared }))}</span>

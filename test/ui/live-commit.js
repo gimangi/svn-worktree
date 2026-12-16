@@ -1,18 +1,18 @@
 'use strict';
 require('../hide-windows');
 /**
- * 커밋 준비 while 자동 반영 has the tasks on the working copy, in a real VS Code (hidden desktop), the extension from
+ * 커밋 준비됨 while 자동 반영 has the tasks on the working copy, in a real VS Code (hidden desktop), the extension from
  * this working tree.
  *   Code.exe (ELECTRON_RUN_AS_NODE=1) test\\ui\\live-commit.js
  *
  * Two tasks that both change Pay.cs (the first one has it), and a local change of the user's in no task.
  * 1. Both are on the working copy, each in its changelist.
- * 2. 커밋 준비 of the first one from the 로컬 반영 screen: nothing is set aside, row / screen / review say 커밋 준비됨,
- *    the commit message is offered, one notification.
- * 3. 커밋 준비 of the second one: asked about Pay.cs (the first task has it); *이 작업 파일로 반영* → it is whole and
- *    prepared, the first one waits for Pay.cs and is not prepared any more.
+ * 2. The first one is whole there: 커밋 준비됨 by itself, nothing pressed, nothing set aside, no notification; row,
+ *    로컬 반영 screen and review say so, and there is no 커밋 준비 / 커밋 준비 취소 / commit message to press.
+ * 3. The second one is not (Pay.cs): its review offers *이 작업 파일로 반영*, asked once → it is whole and 커밋 준비됨,
+ *    the first one waits for Pay.cs and is not any more.
  * 4. Its changelist committed with svn (as TortoiseSVN does): the window finds it and says 커밋 완료, by itself.
- * 5. 커밋 준비 취소 of a prepared task takes only the mark: its files stay.
+ * 5. The first task is behind the SVN base now and Pay.cs changed there: rebase 필요 instead of 커밋 준비됨.
  */
 const fs = require('fs');
 const os = require('os');
@@ -58,6 +58,7 @@ async function setup() {
   const mk = async (title, files) => {
     const t = await svc.createTask(scope.id, { title });
     for (const [rel, text] of Object.entries(files)) W(path.join(t.workPath, ...rel.split('/')), text);
+    await svc.commitTask(t.id, title); // as an agent leaves it: the review shows what is committed to git
     const x = svc.resolveTask(t.id); // not "just created by Copilot": no worktree folder added, no host restart
     x.task.createdAt = new Date(Date.now() - 3600 * 1000).toISOString();
     svc._saveTask(x.scope, x.task);
@@ -136,52 +137,54 @@ async function main() {
     check('both tasks are on the working copy, each in its changelist; the local change of the user is in none',
       JSON.stringify(c1[T1.changelist]) === JSON.stringify(['M Pay.cs', 'M PayView.cshtml']) && JSON.stringify(c1[T2.changelist]) === JSON.stringify(['M Log.cs']) && JSON.stringify(c1['']) === JSON.stringify(['M web.config']), JSON.stringify(c1));
 
-    // ---------------------------------------------------------------- 2. 커밋 준비: nothing set aside
+    // ---------------------------------------------------------------- 2. 커밋 준비됨 by itself
+    await until('#1 marked', () => !!task(T1).prepared, 60000);
     await d.command('SVN Worktree: 로컬 반영 보기');
     await page(`(doc) => doc.querySelectorAll('tbody tr').length >= 3 || undefined`, 30000);
-    await click(head(T1, 'commit'));
-    await until('#1 prepared', () => !!task(T1).prepared, 60000);
-    await idle();
-    const t2 = await until('the notification', async () => { const t = await toasts(); return t.some((x) => /#1 커밋 준비됨/.test(x)) && t; });
-    const r2 = await until('the row', async () => { const r = await rows(); return r.some((x) => /결제 수정 \| 커밋 준비됨/.test(x)) && r; });
-    const h2 = await heads();
-    await shot('2-prepared');
+    const r2 = await until('the row', async () => { const r = await rows(); return r.some((x) => /결제 수정 \| .*커밋 준비됨/.test(x)) && r; });
+    const h2 = await until('the screen', async () => { const h = await heads(); return h.some((x) => /#1 .*커밋 준비됨 2/.test(x)) && h; });
+    const t2 = await toasts();
+    await shot('2-ready');
     const c2 = cls();
-    check('커밋 준비 with 자동 반영: nothing set aside, the other task and the local change stay; row, screen and one notification say 커밋 준비됨',
+    const { taskRow, scopeWcState } = require('../../src/ext/taskRow');
+    const ctx = (T) => { const sv = new Service(); const { scope, task: t } = sv.resolveTask(T.id); return taskRow(sv, scope, t, sv.listTasks(), scopeWcState(sv, scope.id)).contextValue; };
+    // the record is read from another process here: not while the window writes it
+    const x2 = await until('the menus', () => { const a = [ctx(T1), ctx(T2)]; return /\.live\.ready/.test(a[0]) && /\.live$/.test(a[1]) && a; }).catch(() => [ctx(T1), ctx(T2)]);
+    check('a task whole on the working copy is 커밋 준비됨 by itself: nothing pressed, set aside or told; row and screen say so, the other task is 일부 반영',
       JSON.stringify(c2) === JSON.stringify(c1) && R('Web/Log.cs') === 'Log two\r\n' && R('Web/web.config') === 'config mine\r\n' && !new Service().pendingCommits().length
-      && t2.filter((x) => /커밋 준비됨/.test(x)).length === 1 && t2.some((x) => x.includes(`changelist ${T1.changelist}`) && /파일 2개/.test(x))
-      && h2.some((x) => /#1 .*커밋 준비됨 2 .*\[.*cancelCommit/.test(x)) && h2.some((x) => /#2 .*\[.*commit,/.test(x)),
-      `${JSON.stringify(t2)} ${JSON.stringify(r2)} ${JSON.stringify(h2)}`);
+      && !t2.some((x) => /커밋 준비/.test(x)) && !task(T2).prepared
+      && h2.some((x) => /#1 .*커밋 준비됨 2/.test(x) && !/commit/i.test(x.slice(x.indexOf('[')))) && h2.some((x) => /#2 .*일부 반영 1\/2 .*\[.*win/.test(x) && !/commit/i.test(x.slice(x.indexOf('['))))
+      && r2.some((x) => /로그 정리 \| .*일부 반영 1\/2/.test(x)) && /\.live\.ready/.test(x2[0]) && /\.live$/.test(x2[1]),
+      `${JSON.stringify(c2)} ${JSON.stringify(t2)} ${JSON.stringify(r2)} ${JSON.stringify(h2)} ${x2.join(' ')}`);
 
-    // the review says what to commit, with the message to copy
-    await d.command('Notifications: Clear All Notifications');
+    // the review says which changelist, and has nothing to press for the commit
+    const next = (T) => d.webview(`(doc) => { const n = doc.querySelector('.next'); return n ? { text: n.textContent.replace(/\\s+/g, ' ').trim(), buttons: [...n.querySelectorAll('button, a')].map((b) => b.textContent.trim()) } : null; }`, 5000, T.id).catch(() => null);
     await click(`th [data-act="openReview"][data-task="${T1.id}"]`);
-    const rv = await until('the review', async () => {
-      const t = await d.webview(`(doc) => { const n = doc.querySelector('.next'); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; }`, 5000, T1.id).catch(() => '');
-      return /커밋 준비됨/.test(t) && t;
-    }, 30000);
+    const rv = await until('the review', async () => { const v = await next(T1); return v && /커밋 준비됨/.test(v.text) && v; }, 30000);
     await shot('2-review');
-    check('the review of a prepared task: which changelist to commit, 커밋 메시지 복사, 커밋 준비 취소',
-      rv.includes(`changelist ${T1.changelist} 파일 2개를 커밋하세요`) && /커밋 메시지 복사/.test(rv) && /커밋 준비 취소/.test(rv) && /로컬 반영 보기/.test(rv) && !/빼 둔|빼 두/.test(rv), rv);
+    check('the review of such a task: 커밋 준비됨 with its changelist, no 커밋 준비 / 커밋 준비 취소 / 커밋 메시지 to press',
+      rv.text.includes(`changelist ${T1.changelist}, 파일 2개`) && rv.buttons.includes('로컬 반영 보기') && !rv.buttons.some((b) => /커밋 준비|커밋 메시지/.test(b)) && !/빼 둔|빼 두/.test(rv.text), JSON.stringify(rv));
 
-    // ---------------------------------------------------------------- 3. an overlapping file: asked, picked
+    // ---------------------------------------------------------------- 3. not whole: one thing to do
     await d.command('SVN Worktree: 로컬 반영 보기');
     await page(`(doc) => doc.querySelectorAll('tbody tr').length >= 3 || undefined`, 30000);
-    await click(head(T2, 'commit'));
+    await click(`th [data-act="openReview"][data-task="${T2.id}"]`);
+    const rv3 = await until('the review of #2', async () => { const v = await next(T2); return v && v.buttons.includes('이 작업 파일로 반영') && v; }, 30000);
+    await d.webview(`(doc) => { doc.querySelector('.next [data-cmd="liveTake"]').click(); return true; }`, 5000, T2.id);
     await d.waitFor(`!!document.querySelector('.monaco-dialog-box')`, 30000, 'the question about the overlapping file');
     const q3 = await dialog();
     const b3 = await dialogButtons();
     await shot('3-overlap');
     await d.click('.monaco-dialog-box .dialog-buttons .monaco-button', '이 작업 파일로 반영');
-    await until('#2 prepared', () => !!task(T2).prepared, 60000);
-    await idle();
-    const r3 = await until('the rows', async () => { const r = await rows(); return r.some((x) => /로그 정리 \| 커밋 준비됨/.test(x)) && r; });
+    await until('#2 marked', () => !!task(T2).prepared, 60000);
+    const r3 = await until('the rows', async () => { const r = await rows(); return r.some((x) => /로그 정리 \| .*커밋 준비됨/.test(x)) && r.some((x) => /결제 수정 \| .*일부 반영 1\/2/.test(x)) && r; });
     const c3 = cls();
     await shot('3-picked');
-    check('a file another task has: one question naming it; 이 작업 파일로 반영 → this task is whole and prepared, the other one waits and is not prepared',
-      /#2: working copy에 이 작업 내용이 아닌 파일 1개가 있습니다/.test(q3) && /#1 작업이 반영 중: Pay\.cs/.test(q3) && b3.includes('이 작업 파일로 반영') && b3.includes('로컬 반영 보기')
-      && R('Web/Pay.cs') === 'Pay two\r\n' && !task(T1).prepared && JSON.stringify(c3[T2.changelist]) === JSON.stringify(['M Log.cs', 'M Pay.cs']) && JSON.stringify(c3[T1.changelist]) === JSON.stringify(['M PayView.cshtml'])
-      && r3.some((x) => /결제 수정 \| .*일부 반영 1\/2/.test(x)), `${q3} ${JSON.stringify(b3)} ${JSON.stringify(c3)} ${JSON.stringify(r3)}`);
+    check('a task that is not whole: its review offers 이 작업 파일로 반영, one question naming the file → it is 커밋 준비됨, the other one waits and is not',
+      !/커밋 준비됨/.test(rv3.text) && !rv3.buttons.includes('커밋 준비')
+      && /#2: working copy에 이 작업 내용이 아닌 파일 1개가 있습니다/.test(q3) && /#1 작업이 반영 중: Pay\.cs/.test(q3) && b3.includes('이 작업 파일로 반영') && b3.includes('로컬 반영 보기')
+      && R('Web/Pay.cs') === 'Pay two\r\n' && !task(T1).prepared && JSON.stringify(c3[T2.changelist]) === JSON.stringify(['M Log.cs', 'M Pay.cs']) && JSON.stringify(c3[T1.changelist]) === JSON.stringify(['M PayView.cshtml']),
+      `${JSON.stringify(rv3)} ${q3} ${JSON.stringify(b3)} ${JSON.stringify(c3)} ${JSON.stringify(r3)}`);
 
     // ---------------------------------------------------------------- 4. committed in an SVN client
     await d.command('Notifications: Clear All Notifications');
@@ -194,21 +197,16 @@ async function main() {
     check('its changelist committed with svn: found by the window without anything asked, told once; the local change is still there',
       t4.filter((x) => /#2/.test(x)).length === 1 && R('Web/Log.cs') === 'Log two\r\n' && R('Web/web.config') === 'config mine\r\n' && !cls()[T2.changelist], `${JSON.stringify(t4)} ${JSON.stringify(r4)} ${JSON.stringify(cls())}`);
 
-    // ---------------------------------------------------------------- 5. 커밋 준비 취소: only the mark
-    await d.command('Notifications: Clear All Notifications');
+    // ---------------------------------------------------------------- 5. behind, and its file changed in SVN: rebase 필요
+    const r5 = await until('the row of #1', async () => { const r = await rows(); return r.some((x) => /결제 수정 \| .*rebase 필요/.test(x)) && r; }, 60000);
     await d.command('SVN Worktree: 로컬 반영 보기');
-    await page(`(doc) => doc.querySelectorAll('tbody tr').length >= 1 || undefined`, 30000);
-    const before = { pay: R('Web/Pay.cs'), view: R('Web/Views/PayView.cshtml') };
-    await click(head(T1, 'commit'));
-    // #1 is behind the base now (Pay.cs changed in SVN with #2's commit): said, not prepared
-    await d.waitFor(`!!document.querySelector('.monaco-dialog-box')`, 30000, 'the question about the base');
-    const q5 = await dialog();
-    const b5 = await dialogButtons();
+    const h5 = await until('the screen', async () => { const h = await heads().catch(() => []); return h.some((x) => /#1 .*rebase 필요/.test(x)) && h; }, 30000);
+    await click(`th [data-act="openReview"][data-task="${T1.id}"]`);
+    const rv5 = await until('the review of #1', async () => { const v = await next(T1); return v && /rebase 필요/.test(v.text) && v; }, 30000);
     await shot('5-behind');
-    await d.key('Escape');
-    await idle();
-    check('a task whose file changed in SVN since it began: rebase is offered, it is not prepared and its files stay',
-      /#1: 작업을 시작한 뒤 SVN에서 변경된 파일 1개가 있습니다 \(Pay\.cs\)/.test(q5) && b5.includes('rebase 후 커밋 준비') && !task(T1).prepared && R('Web/Views/PayView.cshtml') === before.view, `${q5} ${JSON.stringify(b5)}`);
+    check('a task whose file changed in SVN since it began is not 커밋 준비됨: row, screen and review say rebase 필요 and offer the rebase',
+      !task(T1).prepared && h5.some((x) => /#1 .*rebase 필요 .*\[.*rebase/.test(x)) && /SVN에서 변경된 파일 1개와 겹칩니다 \(Pay\.cs\)/.test(rv5.text) && rv5.buttons[0] === 'rebase',
+      `${JSON.stringify(r5)} ${JSON.stringify(h5)} ${JSON.stringify(rv5)}`);
   } catch (e) {
     await shot('error');
     check('ran to the end', false, e.message.split('\n')[0]);

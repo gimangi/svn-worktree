@@ -31,9 +31,11 @@
  * put them back as they were.
  *
  * Commit: every task's live files are in its own changelist, so several tasks can wait for their commit at once and
- * nothing is set aside. 커밋 준비 (`prepare`) only makes sure the task is whole on the working copy (the files another
- * task or a local change of the user has are picked for it, when the user says so) and on the newest SVN base, and
- * marks it (task.prepared). A task whose live files are all in SVN BASE is committed, whoever committed them.
+ * nothing is set aside. 커밋 준비됨 (task.prepared) is not asked for: every sync gives it to the tasks whose changelist
+ * is what should be committed (whole on the working copy, no file of it changed in SVN since its base, none edited by
+ * hand there) and takes it from the others. `prepare` is what the user does about a task that did not get it: the
+ * files another task or a local change has are picked for it. A task whose live files are all in SVN BASE is
+ * committed, whoever committed them.
  */
 const fs = require('fs');
 const path = require('path');
@@ -69,9 +71,18 @@ function normalize(r) {
 }
 /** Every file the task changes, as the record knows it: on the working copy, waiting, or reverted by the user. */
 const wanted = (e) => (e ? [...Object.keys(e.files || {}), ...Object.keys(e.wait || {}), ...(e.held || [])] : []);
+/** Live files of a record entry that the user edited in the working copy since (as the last sync saw them). */
+const editedOf = (e) => (e && e.chk && e.chk.off ? String(e.chk.off).split('|').filter(Boolean).map((x) => x.slice(0, x.lastIndexOf(':'))) : []);
+/**
+ * Why the changelist of a live task is not what should be committed (null: it is, 커밋 준비됨):
+ * 'part' (files of it wait for another task or a local change, or the user reverted them), 'behind' (a file of it
+ * changed in SVN since its base: the commit would put the old content back), 'edited' (a live file edited by hand).
+ */
+const notReady = (e) => (!e || !Object.keys(e.files || {}).length || e.wait || (e.held || []).length ? 'part' : (e.behind || []).length ? 'behind' : editedOf(e).length ? 'edited' : null);
 
 function createLive(service) {
   const s = service;
+  const liveRead = require('./liveRead');
   /**
    * A task some sync found committed (this window's, another window's, the MCP server's): one small file each, taken
    * by the first window that looks (a rename: one window tells the user, once).
@@ -115,7 +126,7 @@ function createLive(service) {
     const gd = s._wtGitDir(task.workPath);
     if (!gd || ['rebase-merge', 'rebase-apply', 'MERGE_HEAD'].some((f) => fs.existsSync(path.join(gd, f)))) return null;
     // git only when the worktree or its refs changed since the last read (src/core/liveRead.js)
-    const list = await require('./liveRead').list(s, scope, task, gd, BASE_REF);
+    const list = await liveRead.list(s, scope, task, gd, BASE_REF);
     if (!list) return null;
     const out = new Map(list.map(([rel, op]) => [rel, { op, src: path.join(task.workPath, ...rel.split('/')) }]));
     // a worktree file that cannot be read (being written): left as it is this time
@@ -516,13 +527,13 @@ function createLive(service) {
    * `over` (a task id, 커밋 준비): its live files the user edited in the working copy are the task's again.
    * A task whose live files are all in SVN BASE as it has them was committed (TortoiseSVN, any client): it is marked
    * so, and the SVN base is read again. A task marked 커밋 준비됨 that changed or is not whole any more loses the mark.
-   * @returns {Promise<{paused?: boolean, live: Array, out: Array, notify: Array, took: Array, solo: string|null, changed: number, committed: Array, unprepared: Array}>}
+   * @returns {Promise<{paused?: boolean, live: Array, out: Array, notify: Array, took: Array, solo: string|null, changed: number, committed: Array, prepared: Array, unprepared: Array}>}
    *   took: tasks that gave files up to the task the user picked, [{ id, no, title, files }]
-   *   committed: tasks found committed now, [{ id, no, title }]; unprepared: tasks that lost the mark, [{ id, no, title }]
+   *   committed: tasks found committed now, [{ id, no, title }]; prepared / unprepared: tasks that got / lost 커밋 준비됨, [{ id, no, title }]
    */
   async function sync(scopeRef, { tasks = null, force = null, deep = false, over = null } = {}) {
     const scope = s.resolveScope(scopeRef);
-    const paused = { paused: true, live: [], out: [], notify: [], took: [], solo: null, changed: 0, committed: [], unprepared: [] };
+    const paused = { paused: true, live: [], out: [], notify: [], took: [], solo: null, changed: 0, committed: [], prepared: [], unprepared: [] };
     if (s._commitMarker(scope)) return paused;
     return s._scopeLock(scope, `${scope.id}: 자동 반영`, async () => {
       if (s._commitMarker(scope)) return paused;
@@ -584,12 +595,24 @@ function createLive(service) {
       const runs = new Map();
       const notify = [];
       const committed = [];
+      const prepared = [];
       const unprepared = [];
-      const unprepare = (id) => {
-        const t = all.get(id);
-        if (!t || !t.prepared) return;
-        all.set(id, s._setPrepared(scope, id, null));
-        unprepared.push({ id, no: t.no, title: t.title });
+      // 커밋 준비됨 is not asked for: a task has it while its changelist is what should be committed (notReady)
+      const marks = async (sc) => {
+        for (const [id, t] of all) {
+          const e = rec.tasks[id];
+          if (e && t.status === 'active') {
+            const mine = wanted(e).map(lk);
+            const b = (await liveRead.moved(s, sc, t, BASE_REF)).filter((rel) => mine.includes(lk(rel))).sort();
+            if (b.length) e.behind = b; else delete e.behind;
+          }
+          const ok = t.status === 'active' && !notReady(e);
+          const n = ok ? Object.keys(e.files).length : 0;
+          if (ok ? t.prepared && t.prepared.files === n : !t.prepared) continue;
+          if (!ok && t.status !== 'active') continue; // a mark of the commit that sets changes aside is not this one
+          all.set(id, s._setPrepared(scope, id, ok ? { at: (t.prepared && t.prepared.at) || now(), files: n } : null));
+          (ok ? prepared : unprepared).push({ id, no: t.no, title: t.title });
+        }
       };
       const took = new Map(); // task -> files it gave up to the task the user picked
       const unsaved = new Set(store.unsavedFiles().map(key));
@@ -629,7 +652,6 @@ function createLive(service) {
           oe.wait = Object.assign(oe.wait || {}, { [x.rel]: id });
           if (!took.has(x.from)) took.set(x.from, []);
           took.get(x.from).push(x.rel);
-          unprepare(x.from);
           went = true;
           changed++;
         }
@@ -638,7 +660,6 @@ function createLive(service) {
         changed += r.changed;
         if (r.tidy) went = true;
         const ent = r.ent;
-        if (r.changed) unprepare(id); // what would be committed is not what was looked at
         const mine = Object.keys(ent.files);
         if (mine.length && !Object.keys(c.wait).length && !ent.held && ent.svn && mine.every((rel) => ent.svn.includes(rel))) {
           // every file of it is in SVN BASE as the task has it: committed. Its record goes like that of any committed task
@@ -684,27 +705,27 @@ function createLive(service) {
       for (const [k, pid] of Object.entries(rec.pick)) {
         if (rec.out[pid] ? !active(all.get(pid)) : !wanted(rec.tasks[pid]).some((r) => lk(r) === k)) delete rec.pick[k];
       }
-      // 커밋 준비됨 holds only while the task is whole on the working copy
-      for (const [id, t] of all) {
-        const e = rec.tasks[id];
-        if (t.prepared && t.status === 'active' && (!e || e.wait || e.held)) unprepare(id);
-      }
       if (went) await tidy(scope, svn, rec);
       sameWc(scope, rec, stamp);
+      await marks(s.resolveScope(scope.id));
       write(scope, rec);
       // the SVN base moved with the commit: read it again (the other tasks are behind it now, svnWatch asks about a rebase)
-      if (committed.length) { try { await s._snapshot(s.resolveScope(scope.id), {}); } catch (_) { /* read again by the next SVN check */ } }
+      if (committed.length) {
+        try { await s._snapshot(s.resolveScope(scope.id), {}); } catch (_) { /* read again by the next SVN check */ }
+        await marks(s.resolveScope(scope.id));
+        write(scope, rec);
+      }
       if (changed) store.touchEvents({ scope: scope.id, live: changed });
       const title = (id) => (all.get(id) ? all.get(id).title : '');
       return {
-        live: liveList(scope, rec, all), out: outList(rec, all), notify, solo: rec.solo, changed, committed, unprepared,
+        live: liveList(scope, rec, all), out: outList(rec, all), notify, solo: rec.solo, changed, committed, prepared, unprepared,
         took: [...took].map(([id, files]) => ({ id, no: all.get(id) ? all.get(id).no : null, title: title(id), files: files.sort() })),
       };
     });
   }
 
   function liveList(scope, rec, all) {
-    return Object.entries(rec.tasks).map(([id, e]) => ({ id, no: e.no, title: all.get(id) ? all.get(id).title : '', files: Object.keys(e.files || {}).length, held: (e.held || []).length, wait: Object.keys(e.wait || {}).length, since: e.since, prepared: !!(all.get(id) && all.get(id).prepared) }))
+    return Object.entries(rec.tasks).map(([id, e]) => ({ id, no: e.no, title: all.get(id) ? all.get(id).title : '', files: Object.keys(e.files || {}).length, held: (e.held || []).length, wait: Object.keys(e.wait || {}).length, since: e.since, prepared: !!(all.get(id) && all.get(id).prepared), behind: (e.behind || []).length }))
       .sort((a, b) => a.no - b.no);
   }
   function outList(rec, all) {
@@ -764,7 +785,7 @@ function createLive(service) {
       }
       for (const rel of e.held || []) row(rel).cells[id] = 'held';
       const total = wanted(e).length;
-      tasks.push(Object.assign(info(id, e.no), { state: n === total ? 'live' : n ? 'part' : 'wait', in: n, total, wait: Object.keys(e.wait || {}).length, held: (e.held || []).length }));
+      tasks.push(Object.assign(info(id, e.no), { state: n === total ? 'live' : n ? 'part' : 'wait', in: n, total, wait: Object.keys(e.wait || {}).length, held: (e.held || []).length, behind: (e.behind || []).length, changelist: clOf(all.get(id) || { no: e.no }) }));
     }
     for (const [id, o] of Object.entries(rec.out)) {
       for (const rel of o.files || []) row(rel).cells[id] = 'out';
@@ -953,40 +974,28 @@ function createLive(service) {
   }
 
   /**
-   * 커밋 준비 while 자동 반영 is on. The task's files are on the working copy already, in its changelist, so nothing is
-   * set aside and other tasks can be prepared at the same time. This makes sure that what would be committed is the
-   * task, whole and on the newest SVN base:
-   *   - uncommitted worktree changes are committed to git (the working copy has them already)
-   *   - behind the SVN base, and a file of it changed in SVN since: { ok: false, reason: 'behind', behind, files }
-   *     (rebase first; a task behind whose files nobody else changed is committed as it is)
-   *   - files of it that are not its own on the working copy (another task has them, the user changed them locally,
-   *     reverted them, or edited the live file there): { ok: false, reason: 'overlap', wait, held, edited }.
-   *     With `take` (the user said so) they become the task's: the other task waits for them, the user's version
-   *     goes to the 보관본 list (a local change comes back by itself when the task leaves the file).
-   * ok: the task is marked (task.prepared: { at, tip, files }) and its commit message is written to messageFile.
-   * The mark goes when the task changes on the working copy, is not whole any more, or is committed.
+   * 커밋 준비됨 comes by itself (sync: `marks`). This is what the user does when it did not: files of the task that
+   * are not its own on the working copy (another task has them, the user changed them locally, reverted them, or
+   * edited the live file there) become the task's with `take` (the other task waits for them, the user's version
+   * goes to the 보관본 list; a local change comes back by itself when the task leaves the file).
+   *   - behind the SVN base, and a file of it changed in SVN since: { ok: false, reason: 'behind', files } (rebase)
+   *   - such files, without `take`: { ok: false, reason: 'overlap', wait, held, edited }
+   *   - ok: { ok: true, changelist, files } (the task has the mark now), done: found committed instead
+   * Nothing is committed to git here: worktree changes not in git are on the working copy like the others, and go
+   * into git when the SVN commit is found (service._liveCommitted).
    */
   async function prepare(ref, { take = false } = {}) {
     const { scope, task } = s.resolveTask(ref);
     if (task.status !== 'active') throw new Error('진행 중인 작업만 커밋할 수 있습니다.');
     if (s._commitMarker(scope)) throw busyError();
-    s._assertNoUnsavedWcOfTask(task.id, '커밋 준비를 하지');
-    const wt = await s._worktreeState(scope, task);
-    if (wt.rebasing || wt.merging) throw new Error('worktree에서 rebase가 진행 중입니다. 끝낸 뒤 다시 하세요.');
-    if (wt.dirty.length) await s.commitTask(task.id, `${task.title} (SVN 커밋 전 자동 커밋)`); else await s._dropBuildOutputs(task.id, () => {});
+    s._assertNoUnsavedWcOfTask(task.id, '작업 파일을 반영하지');
     // the working copy was updated since svnwt read it (svn update in TortoiseSVN): read the SVN base again first
     if ((await s.wcRevision(scope.id)).changed) await s.refreshScope(scope.id);
-    // behind the SVN base: the working copy has the task's files as the worktree has them, so a file that changed in
-    // SVN since would go back to its old content with the commit. Other files can be committed as they are.
-    const git = await s.git(scope);
-    const range = await s._range(scope, task);
-    const behind = Number(decode(await git.buf(['rev-list', '--count', `${range.tip}..${BASE_REF}`])).trim()) || 0;
-    if (behind) {
-      const want = await desired(scope, task);
-      const moved = decode(await git.buf(['diff', '--name-only', '--no-renames', '-z', range.base, BASE_REF, '--'])).split('\0').filter(Boolean);
-      const files = moved.filter((rel) => want && [...want.keys()].some((w) => lk(w) === lk(rel))).sort();
-      if (!want || files.length) return { ok: false, reason: 'behind', behind, files };
-    }
+    // behind the SVN base, and a file of it changed in SVN since: nothing is taken for it before the rebase (the file
+    // would get the task's content, made from the old one)
+    const mine = wanted(read(scope).tasks[task.id]).map(lk);
+    const behind = (await liveRead.moved(s, s.resolveScope(scope.id), task, BASE_REF)).filter((rel) => mine.includes(lk(rel))).sort();
+    if (behind.length) return { ok: false, reason: 'behind', files: behind, committed: [] };
     if (take) {
       await s._scopeLock(scope, `${scope.id}: 자동 반영 선택`, async () => {
         const rec = read(scope);
@@ -1009,28 +1018,12 @@ function createLive(service) {
       if (!o) throw new Error('커밋할 변경이 없습니다.');
       return { ok: false, reason: 'overlap', wait: [], held: o.files || [], edited: [], out: o.by, solo: o.by === 'solo' && rec.solo ? named(rec.solo) : null, committed: r.committed };
     }
-    const wait = Object.entries(e.wait || {}).map(([rel, o]) => ({ rel, with: named(o) })).sort((a, b) => a.rel.localeCompare(b.rel));
+    if ((e.behind || []).length) return { ok: false, reason: 'behind', files: e.behind, committed: r.committed };
+    const wait = Object.entries(e.wait || {}).map(([rel, o]) => ({ rel, with: named(o) })).sort((x, y) => x.rel.localeCompare(y.rel));
     const edited = Object.entries(e.files || {}).filter(([rel, f]) => { const h = hash(readOrNull(fromPosix(scope.svnPath, rel))); return f.op === 'D' ? h !== null : h !== f.hash; }).map(([rel]) => rel).sort();
     if (wait.length || (e.held || []).length || edited.length) return { ok: false, reason: 'overlap', wait, held: e.held || [], edited, committed: r.committed };
-    return s._scopeLock(scope, `작업 #${task.no} 커밋 준비`, async () => {
-      const { tip } = await s._range(scope, s.resolveTask(task.id).task);
-      const files = Object.keys(e.files).sort();
-      const fresh = s._setPrepared(scope, task.id, { at: now(), tip, files: files.length });
-      const message = await s.getCommitMessage(task.id);
-      const messageFile = s._msgFile(scope, fresh);
-      try { if (readOrNull(messageFile) === null || fs.readFileSync(messageFile, 'utf8') !== message) fs.writeFileSync(messageFile, message, 'utf8'); } catch (_) { /* the message is in the result */ }
-      store.touchEvents({ scope: scope.id, task: task.id, commit: 'prepared' });
-      return { ok: true, task: task.id, changelist: e.cl || clOf(fresh), files, message, messageFile, took: r.took, local: files.filter((rel) => rec.local[lk(rel)]), committed: r.committed };
-    });
-  }
-
-  /** 커밋 준비 취소 of such a task: only the mark goes, the working copy stays as it is. */
-  async function unprepare(ref) {
-    const { scope, task } = s.resolveTask(ref);
-    if (!task.prepared) return { task: task.id, changed: false };
-    await s._scopeLock(scope, `작업 #${task.no} 커밋 준비 취소`, async () => { s._setPrepared(scope, task.id, null); });
-    store.touchEvents({ scope: scope.id, task: task.id, commit: 'cancelled' });
-    return { task: task.id, changed: true };
+    const files = Object.keys(e.files).sort();
+    return { ok: true, task: task.id, changelist: e.cl || clOf(all.get(task.id) || task), files, took: r.took, local: files.filter((rel) => rec.local[lk(rel)]), committed: r.committed };
   }
 
   /** Take every live task out (the feature turned off); the user's local changes that tasks had replaced come back. */
@@ -1209,7 +1202,7 @@ function createLive(service) {
   }
 
   return {
-    sync, state, taskState, board, switchTo, pick, pickLocal, win, takeBack, putBack, setSolo, clear, desired, offInWc, prepare, unprepare, wcStamp, _read: read, BASE_REF,
+    sync, state, taskState, board, switchTo, pick, pickLocal, win, takeBack, putBack, setSolo, clear, desired, offInWc, prepare, wcStamp, clOf, _read: read, BASE_REF,
     takeCommitted,
     enabled, setEnabled, request, requestItem, claimRequest, finishRequest, waitRequest, plan, applyFor, setFor,
   };
@@ -1218,4 +1211,4 @@ function createLive(service) {
 /** The scope's live.json as it is (one small file; null when nothing is live). */
 function liveRecord(scope) { const r = store.readJson(path.join(scope.home, 'live.json'), null); return r ? normalize(r) : null; }
 
-module.exports = { createLive, liveRecord, wanted };
+module.exports = { createLive, liveRecord, wanted, notReady, editedOf };

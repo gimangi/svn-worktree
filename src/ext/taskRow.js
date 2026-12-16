@@ -5,7 +5,7 @@
  * No `vscode` here (test/agents-window.js).
  */
 const viewed = require('../core/viewed');
-const { liveRecord, wanted } = require('../core/live');
+const { liveRecord, wanted, notReady } = require('../core/live');
 const STATUS_LABEL = {
   active: '진행 중',
   landed: '커밋 대기',
@@ -65,8 +65,24 @@ function liveCount(live, id) {
   const e = live && live.tasks && live.tasks[id];
   return e ? { in: Object.keys(e.files || {}).length, total: wanted(e).length } : null;
 }
+/**
+ * The commit of a task 자동 반영 has whole on the working copy: 'ready' (커밋 준비됨: its changelist is what should be
+ * committed; the mark comes by itself, src/core/live.js), or why not: 'behind' (a file of it changed in SVN since its
+ * base), 'edited' (a live file edited by hand there), 'busy' (the agent is still working). null: not whole there.
+ */
+function liveCommit(live, t) {
+  const e = live && live.tasks && live.tasks[t.id];
+  if (!e || t.status !== 'active') return null;
+  const why = notReady(e);
+  if (why) return why === 'part' ? null : why;
+  const ag = t.agent && t.agent.state;
+  if (ag === 'running' || ag === 'waiting') return 'busy';
+  return t.prepared ? 'ready' : null;
+}
 /** The state as the row, the review and the 로컬 반영 screen name it. */
-function liveLabel(state, n) {
+function liveLabel(state, n, commit = null) {
+  if (state === 'live' && commit === 'ready') return '커밋 준비됨';
+  if (state === 'live' && commit === 'behind') return 'rebase 필요';
   return state === 'live' ? '로컬 반영됨' : state === 'part' ? `일부 반영 ${n.in}/${n.total}` : state === 'wait' ? '반영 대기' : state === 'out' ? '로컬에서 뺌' : '';
 }
 
@@ -76,13 +92,13 @@ function liveLabel(state, n) {
  * @param {object[]} tasks the scope's tasks (who waits for whom)
  * @param {{local:object|null, commit:object|null}} wc scopeWcState of the scope
  * @returns {{state:string, label:string, description:string, icon:string[], contextValue:string}}
- *   contextValue: task.<state>[.empty][.busy][.live|.liveoff][.leftovers][.waiting][.running] (the menus in package.json match on it)
+ *   contextValue: task.<state>[.empty][.busy][.live|.liveoff][.ready][.leftovers][.waiting][.running] (the menus in package.json match on it)
  */
 function taskRow(service, scope, t, tasks, { local, commit, live = null }) {
   const onWc = (local && local.task) || (commit && commit.task) || null;
   const mineLocal = local && local.task === t.id ? local : null;
-  // its commit is prepared: alone on the working copy (the commit marker), or marked while 자동 반영 has it there
-  const prepared = !mineLocal && ((!!commit && commit.task === t.id) || (t.status === 'active' && !!t.prepared && !onWc));
+  // its commit is prepared: alone on the working copy (the commit marker). 자동 반영: the live label says it (liveCommit)
+  const prepared = !mineLocal && !!commit && commit.task === t.id;
   const open = t.status === 'active' || t.status === 'landed';
   const state = mineLocal ? 'local' : prepared ? 'prepared' : t.status;
   const label = stateLabel(t, { local: mineLocal, prepared });
@@ -90,7 +106,8 @@ function taskRow(service, scope, t, tasks, { local, commit, live = null }) {
   let description = label + (state === 'landed' && nFiles !== null ? ` · ${nFiles}파일` : '') + (mineLocal && mineLocal.ready && mineLocal.by === 'agent' ? ' · 에이전트 테스트' : '');
   // 자동 반영 (src/core/live.js): how much of it is on the working copy
   const lv = liveState(live, t, { local, commit });
-  if (lv) description += ` · ${liveLabel(lv, liveCount(live, t.id))}`;
+  const lc = lv === 'live' ? liveCommit(live, t) : null;
+  if (lv) description += ` · ${liveLabel(lv, liveCount(live, t.id), lc)}`;
   // how far the user got reading the diff: the share of the changed lines read (counted by the review: src/core/viewed.js;
   // sum.pct is missing in counts kept by 0.5.31 and older: the share of the files until the review counts again)
   if (open) {
@@ -108,7 +125,8 @@ function taskRow(service, scope, t, tasks, { local, commit, live = null }) {
   if (busy) contextValue += '.busy';
   // 자동 반영 has the task: no 로컬에 반영, the 로컬 반영 screen instead (.live: files of it are on the working copy,
   // so 커밋 준비 / 빌드 / 로컬에서 빼기 too; .liveoff: none is)
-  if (lv) contextValue += lv === 'live' || lv === 'part' ? '.live' : '.liveoff';
+  // .ready: 커밋 준비됨 already, no 커밋 준비 to press
+  if (lv) contextValue += (lv === 'live' || lv === 'part' ? '.live' : '.liveoff') + (lc === 'ready' ? '.ready' : '');
   if (t.status === 'active' && t.waitFor && t.waitFor.tasks.length) {
     const pending = t.waitFor.tasks.filter((w) => { const o = tasks.find((x) => x.id === w.id); return o && o.status === 'landed'; });
     description += pending.length ? ` · #${pending.map((w) => w.no).join(', #')} 커밋 후` : ' · rebase 후 반영';
@@ -192,4 +210,4 @@ function usageRows(u) {
   return rows;
 }
 
-module.exports = { STATUS_LABEL, stateLabel, scopeWcState, liveState, liveCount, liveLabel, taskRow, usageRows, archiveBlock, archiveCandidates };
+module.exports = { STATUS_LABEL, stateLabel, scopeWcState, liveState, liveCount, liveLabel, liveCommit, taskRow, usageRows, archiveBlock, archiveCandidates };

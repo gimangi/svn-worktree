@@ -90,7 +90,7 @@ function createLiveUi({ vscode, service, live: core, refreshAll, log, output, wi
         let r;
         syncing++;
         try { r = await live.sync(scopeId, { tasks: ids ? [...ids] : null }); } catch (e) { log(`자동 반영 (${scopeId}): ${e.message}`); continue; } finally { syncing--; }
-        if (r.changed || r.unprepared.length) { log(`자동 반영 (${scopeId}): ${r.live.map((x) => `#${x.no}${x.wait ? ` (대기 ${x.wait})` : ''}`).join(' ') || '없음'}${r.out.length ? `, 뺌 ${r.out.map((x) => `#${x.no}`).join(' ')}` : ''}`); refreshAll(); }
+        if (r.changed || r.prepared.length || r.unprepared.length) { log(`자동 반영 (${scopeId}): ${r.live.map((x) => `#${x.no}${x.wait ? ` (대기 ${x.wait})` : ''}`).join(' ') || '없음'}${r.out.length ? `, 뺌 ${r.out.map((x) => `#${x.no}`).join(' ')}` : ''}`); refreshAll(); }
         sawWc(scopeId);
         notice(r.notify);
       }
@@ -268,7 +268,7 @@ function createLiveUi({ vscode, service, live: core, refreshAll, log, output, wi
   }
 
   async function syncNow(scopeId, ids = null, { deep = false } = {}) {
-    try { const r = await live.sync(scopeId, { tasks: ids, deep }); if (r.changed || r.unprepared.length) { refreshAll(); update(); } } catch (e) { log(`자동 반영 (${scopeId}): ${e.message}`); }
+    try { const r = await live.sync(scopeId, { tasks: ids, deep }); if (r.changed || r.prepared.length || r.unprepared.length) { refreshAll(); update(); } } catch (e) { log(`자동 반영 (${scopeId}): ${e.message}`); }
   }
 
   /**
@@ -276,7 +276,8 @@ function createLiveUi({ vscode, service, live: core, refreshAll, log, output, wi
    * which is where a committed task is found. One stat of wc.db per scope; what a sync itself wrote is not news.
    */
   const wcSeen = new Map(); // scope id -> wc.db stamp
-  const stampOf = (scopeId) => { try { return core.wcStamp(service.resolveScope(scopeId)); } catch (_) { return null; } };
+  // with the revision svnwt read last: when the SVN base moves (svn update), which task is behind it is read again
+  const stampOf = (scopeId) => { try { const sc = service.resolveScope(scopeId); return `${core.wcStamp(sc)}|${sc.revision}`; } catch (_) { return null; } };
   function sawWc(scopeId) { wcSeen.set(scopeId, stampOf(scopeId)); }
   function checkSvn() {
     told(); // also what another window's or the agent's sync found

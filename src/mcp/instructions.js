@@ -60,11 +60,12 @@ the same way an agent works on a git branch/worktree and opens a pull request.
 7. When the work is done, go through the task diff against every rule and applicable instruction, then call
    \`svnwt_task_changelist\` with \`rulesChecked=true\` (without it the task is not marked ready while there are rules
    or instructions; the answer lists them). It marks the task ready for review and does not touch the SVN working copy:
-   at commit time the human presses "커밋 준비", which puts only this task on the working copy. Tell the user
-   the task is ready for review.
+   the human commits the task's changelist there (with 자동 반영 its files are in that changelist already; without
+   it the human presses "커밋 준비", which puts only this task on the working copy). Tell the user the task is ready
+   for review.
 8. NEVER run \`svn commit\`, \`svn revert\`, \`svn update\` or \`svn switch\` yourself. The human reviews the change
-   in the "SVN Worktree" view (PR-like review) and commits there ("커밋 준비"), which makes
-   sure only this task's changes are committed. Tell the user the task is ready and where to commit it.
+   in the "SVN Worktree" view (PR-like review) and commits the task's changelist, so that only this task's
+   changes are committed. Tell the user the task is ready and where to commit it.
 9. If the SVN base moved (other commits), call \`svnwt_task_sync\` to rebase the task on the latest SVN state;
    resolve conflicts inside the worktree, then \`svnwt_task_sync\` with cont=true.
 10. Report results to the user in the user's language (Korean if they write Korean).

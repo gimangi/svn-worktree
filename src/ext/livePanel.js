@@ -30,7 +30,7 @@ const ICONS = {
   build: '<path d="M9.6 2.5a3.2 3.2 0 00-3 4.4L2.5 11 5 13.5l4.1-4.1a3.2 3.2 0 004.3-3.7l-2 2-1.8-.5-.5-1.8 2-2a3.2 3.2 0 00-1.5-.9z"/>',
   power: '<path d="M8 2.5v5"/><path d="M4.6 4.6a5 5 0 106.8 0"/>',
   spin: '<path d="M8 2.5A5.5 5.5 0 1013.5 8"/>',
-  commit: '<circle cx="8" cy="8" r="2.6"/><path d="M1.5 8h3.9M10.6 8h3.9"/>',
+  rebase: '<path d="M13 8a5 5 0 01-9 3M3 8a5 5 0 019-3"/><path d="M12.5 2.5V5H10M3.5 13.5V11H6"/>',
 };
 
 const CSS = `
@@ -136,7 +136,9 @@ function client(ICONS) {
   const scroll = {}; // scope -> where its table was scrolled to (kept over a redraw)
 
   function pill(t, compact) {
-    if (t.prepared) return `<span class="pill on">${compact ? '' : '커밋 '}준비됨 ${t.in}</span>`;
+    const busy = t.agent === 'running' || t.agent === 'waiting';
+    if (t.state === 'live' && t.behind) return '<span class="pill">rebase 필요</span>';
+    if (t.state === 'live' && t.prepared && !busy) return `<span class="pill on" title="changelist ${esc(t.changelist)}">${compact ? '' : '커밋 '}준비됨 ${t.in}</span>`;
     if (t.state === 'live') return `<span class="pill on">반영됨 ${t.in}</span>`;
     if (t.state === 'part') return `<span class="pill">${compact ? '' : '일부 반영 '}${t.in}/${t.total}</span>`;
     if (t.state === 'wait') return `<span class="pill">대기 ${t.total}</span>`;
@@ -148,8 +150,7 @@ function client(ICONS) {
     const acts = [];
     const alone = b.solo === t.id;
     if (!b.paused) {
-      if (t.prepared) acts.push(`<button class="ib on" data-act="cancelCommit" ${d} data-wait="1" title="커밋 준비 취소">${icon('commit')}</button>`);
-      else if (t.state !== 'out') acts.push(`<button class="ib" data-act="commit" ${d} data-wait="1" title="커밋 준비">${icon('commit')}</button>`);
+      if (t.state === 'live' && t.behind) acts.push(`<button class="ib" data-act="rebase" ${d} data-wait="1" title="rebase">${icon('rebase')}</button>`);
       acts.push(alone ? `<button class="ib on" data-act="soloOff" data-scope="${esc(b.scope)}" data-wait="1" title="모두 반영">${icon('solo')}</button>`
         : `<button class="ib" data-act="solo" ${d} data-wait="1" title="이 작업만 반영">${icon('solo')}</button>`);
       if (t.state !== 'out' && t.wait + t.held > 0) acts.push(`<button class="ib" data-act="win" ${d} data-wait="1" title="겹치는 파일 모두 이 작업으로">${icon('all')}</button>`);
@@ -308,8 +309,7 @@ function createLiveBoard({ vscode, service, live, act, enabled, log }) {
         case 'solo': text = await act.solo(m.task); break;
         case 'soloOff': text = await act.soloOff(m.scope); break;
         case 'takeBack': text = await act.takeBack(m.task); break;
-        case 'commit': await vscode.commands.executeCommand('svnwt.commitSvn', m.task); break;
-        case 'cancelCommit': await vscode.commands.executeCommand('svnwt.cancelCommit', m.task); break;
+        case 'rebase': await vscode.commands.executeCommand('svnwt.rebaseAndLand', m.task); break;
         case 'putBack': text = await act.putBack(m.task); break;
         case 'build': await act.build(m.scope); break;
         case 'off': await act.setEnabled(false); break;

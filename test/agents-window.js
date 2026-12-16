@@ -120,6 +120,19 @@ async function main() {
     assert.deepStrictEqual(shown('agents/changes/actions/primary', 'svnwt.sessionTask', r.contextValue), ['svnwt.commitSvn', 'svnwt.liveBoard', 'svnwt.liveBuild', 'svnwt.liveTakeBack', 'svnwt.openReview']);
     const ctxMenu = shown('view/item/context', 'viewItem', r.contextValue, false);
     assert(!ctxMenu.includes('svnwt.applyLocal') && ['svnwt.commitSvn', 'svnwt.liveBoard', 'svnwt.liveBuild', 'svnwt.liveTakeBack'].every((x) => ctxMenu.includes(x)), ctxMenu.join(' '));
+    // 커밋 준비됨 (the mark 자동 반영 gives a task that is whole on the working copy): said in the row, and no 커밋 준비 to
+    // press in the tree or in the Agents window; while its agent works, or a file of it changed in SVN, it is not said
+    const ready = { ...a, prepared: { at: 'x', files: 1 } };
+    r = row(ready, all, wcLive);
+    assert.deepStrictEqual([r.description, r.contextValue], ['진행 중 · 커밋 준비됨', 'task.active.live.ready']);
+    assert.deepStrictEqual(shown('view/item/context', 'viewItem', r.contextValue), ['svnwt.liveBoard']);
+    assert.deepStrictEqual(shown('agents/changes/actions/primary', 'svnwt.sessionTask', r.contextValue), ['svnwt.liveBoard', 'svnwt.liveBuild', 'svnwt.liveTakeBack', 'svnwt.openReview']);
+    assert(!shown('view/item/context', 'viewItem', r.contextValue, false).includes('svnwt.commitSvn'));
+    r = row({ ...ready, agent: { state: 'running' } }, all, wcLive);
+    assert.deepStrictEqual([r.description, r.contextValue], ['에이전트 실행 중 · 진행 중 · 로컬 반영됨', 'task.active.live.running']);
+    r = row(a, all, { local: null, commit: null, live: { tasks: { '1-t': { no: 1, files: { 'a.cs': {} }, behind: ['a.cs'] } }, out: {} } });
+    assert.deepStrictEqual([r.description, r.contextValue], ['진행 중 · rebase 필요', 'task.active.live']);
+    assert(!pkg.contributes.commands.some((y) => /copyCommitMessage/.test(y.command)) && !JSON.stringify(pkg.contributes.menus).includes('copyCommitMessage'));
     // some of its files are there: the same buttons, the row says how many
     r = row(b, all, wcLive);
     assert.deepStrictEqual([r.description, r.contextValue], ['진행 중 · 일부 반영 1/3', 'task.active.live']);
@@ -156,17 +169,25 @@ async function main() {
     try { ({ ReviewPanel } = require('../src/ext/review')); } finally { Module._load = load; }
     const next = (info) => ReviewPanel.prototype.renderNext.call({}, { worktree: { dirty: [] }, baseIsLatest: true, ...info }, [{ path: 'a.cs' }]);
     const cmds = (html) => [...html.matchAll(/data-cmd="([^"]+)"/g)].map((m) => m[1]);
-    let h = next({ task: a, live: { state: 'live', out: null, n: { in: 1, total: 1 } } });
-    assert.deepStrictEqual(cmds(h), ['commitSvn', 'liveBuild', 'liveBoard', 'openChanges', 'askCopilot', 'liveTakeBack']);
-    assert(h.includes('working copy에 반영돼 있습니다 (자동 반영)') && /data-cmd="commitSvn" class="primary"/.test(h), h);
+    // whole on the working copy: 커밋 준비됨 with its changelist, nothing to press for the commit
+    let h = next({ task: a, live: { state: 'live', out: null, n: { in: 1, total: 1 }, commit: 'ready', changelist: 'svnwt-1', behind: [], edited: [] } });
+    assert.deepStrictEqual(cmds(h), ['liveBuild', 'liveBoard', 'openChanges', 'askCopilot', 'liveTakeBack']);
+    assert(h.includes('커밋 준비됨') && h.includes('working copy에 반영돼 있습니다 (changelist svnwt-1, 파일 1개).') && !/커밋 메시지|커밋 준비 취소|class="primary"/.test(h), h);
+    // not 커밋 준비됨: the one thing to do about it
+    h = next({ task: a, live: { state: 'live', out: null, n: { in: 1, total: 1 }, commit: 'behind', changelist: 'svnwt-1', behind: ['Web/a.cs'], edited: [] } });
+    assert.deepStrictEqual(cmds(h).slice(0, 4), ['rebaseLand', 'liveBoard', 'liveBuild', 'openChanges']);
+    assert(h.includes('rebase 필요') && h.includes('SVN에서 변경된 파일 1개와 겹칩니다 (a.cs).') && /data-cmd="rebaseLand" class="primary"/.test(h), h);
+    h = next({ task: a, live: { state: 'live', out: null, n: { in: 1, total: 1 }, commit: 'edited', changelist: 'svnwt-1', behind: [], edited: ['Web/a.cs'] } });
+    assert.deepStrictEqual(cmds(h).slice(0, 2), ['liveTake', 'liveBoard']);
+    assert(h.includes('working copy에서 직접 수정된 파일 1개가 있습니다 (a.cs).') && !h.includes('커밋 준비됨'), h);
     h = next({ task: b, live: { state: 'part', out: null, n: { in: 1, total: 3 } } });
-    assert.deepStrictEqual(cmds(h), ['liveBoard', 'commitSvn', 'liveBuild', 'openChanges', 'askCopilot', 'liveTakeBack']);
+    assert.deepStrictEqual(cmds(h), ['liveBoard', 'liveTake', 'liveBuild', 'openChanges', 'askCopilot', 'liveTakeBack']);
     assert(h.includes('파일 3개 중 1개가 working copy에 반영돼 있습니다 (자동 반영).') && /data-cmd="liveBoard" class="primary"/.test(h), h);
     h = next({ task: c, live: { state: 'wait', out: null, n: { in: 0, total: 1 } } });
-    assert.deepStrictEqual(cmds(h), ['liveBoard', 'commitSvn', 'openChanges', 'askCopilot']);
+    assert.deepStrictEqual(cmds(h), ['liveBoard', 'liveTake', 'openChanges', 'askCopilot']);
     assert(h.includes('변경한 파일이 모두 다른 작업이나 로컬 변경과 겹쳐 반영하지 않았습니다 (자동 반영).'), h);
     h = next({ task: d, live: { state: 'out', out: rec.out['4-t'], n: null } });
-    assert.deepStrictEqual(cmds(h), ['liveBoard', 'commitSvn', 'openChanges', 'askCopilot']);
+    assert.deepStrictEqual(cmds(h), ['liveBoard', 'openChanges', 'askCopilot']);
     assert(h.includes('로컬에서 뺀 작업입니다 (자동 반영).'), h);
     h = next({ task: d, live: { state: 'out', out: { by: 'solo' }, n: null, solo: '1-t' } });
     assert(h.includes('#1 작업만 반영 중이라 로컬에서 뺐습니다 (자동 반영).'), h);

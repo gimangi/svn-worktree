@@ -117,8 +117,9 @@ async function main() {
   assert(bar && bar.shown && /#1 #2|#\d+ #\d+/.test(bar.text), bar && bar.text);
   const tasks = s.listTasks({ scope: scope.id });
   const row = taskRow(s, s.resolveScope(scope.id), s.resolveTask(T1.id).task, tasks, scopeWcState(s, scope.id));
-  assert(/로컬 반영됨/.test(row.description), row.description);
-  assert(/\.live$/.test(row.contextValue), row.contextValue); // no 로컬에 반영 button on its row (package.json menus)
+  // whole on the working copy: 커밋 준비됨 by itself, nothing was pressed
+  assert(/커밋 준비됨/.test(row.description), row.description);
+  assert(/\.live\.ready$/.test(row.contextValue), row.contextValue); // no 로컬에 반영 / 커밋 준비 button on its row (package.json menus)
   ok('worktree edits of two tasks reach the working copy through the watcher; tree row and status bar say so');
 
   // 2) T2 changes T1's file too: that file waits, the rest of T2 stays in; told once
@@ -175,7 +176,8 @@ async function main() {
   {
     const html = draw(shown());
     assert(!/누르면|여기에 표시/.test(html), html); // a tooltip names what the click does; no how-to lines
-    for (const x of [`#${T1.no} one`, `#${T2.no} two`, '일부 반영 1/2', '반영됨 1', 'data-act="pick"', 'data-act="solo"', 'data-act="win"', 'class="contested"', '충돌 파일', '자동 반영 끄기']) assert(html.includes(x), `${x}\n${html}`);
+    for (const x of [`#${T1.no} one`, `#${T2.no} two`, '일부 반영 1/2', '커밋 준비됨 1', 'data-act="pick"', 'data-act="solo"', 'data-act="win"', 'class="contested"', '충돌 파일', '자동 반영 끄기']) assert(html.includes(x), `${x}\n${html}`);
+    assert(!/data-act="(commit|cancelCommit)"/.test(html), 'no 커밋 준비 / 커밋 준비 취소 on the screen');
     assert.strictEqual((html.match(/data-act="pick"/g) || []).length, 1);
   }
   ok('the screen shows who has which file; picking a task for a file moves that file alone, either way');
@@ -210,7 +212,7 @@ async function main() {
   svn('revert', f('A.cs'));
   assert.strictEqual(await ui.applyFirst(s.resolveTask(T1.id).task), true);
   assert.strictEqual(R(f('A.cs')), 'A one\r\n');
-  assert(/\.live$/.test(rowOf(T1).contextValue), rowOf(T1).contextValue);
+  assert(/\.live(\.ready)?$/.test(rowOf(T1).contextValue), rowOf(T1).contextValue);
   // reverted once more, the window keeps its focus (svn revert from a terminal): seen by the next check; 다시 반영 on the screen
   svn('revert', f('A.cs'));
   await until('the second revert is seen', () => /\.liveoff$/.test(rowOf(T1).contextValue));
@@ -304,18 +306,17 @@ async function main() {
   }
   ok('the screen is one scope\'s, under the scope\'s name; every scope is its own command');
 
-  // 커밋 준비 with 자동 반영: the row says 커밋 준비됨 (커밋 준비 취소 instead of 커밋 준비, the live menus stay), and a
-  // changelist committed in an SVN client is found by the window without anything asked of it
+  // 자동 반영 has the task whole on the working copy: the row says 커밋 준비됨 by itself (no 커밋 준비 to press, the live
+  // menus stay), and a changelist committed in an SVN client is found by the window without anything asked of it
   {
     const T9 = await s.createTask(scope.id, { title: 'nine' });
     W(tw(T9, 'N9.cs'), 'nine\r\n');
     await until('T9 on the working copy', () => fs.existsSync(f('N9.cs')));
-    const p = await ui.live.prepare(T9.id);
-    assert(p.ok && p.changelist === T9.changelist, JSON.stringify(p));
+    await until('T9 is 커밋 준비됨', () => !!s.resolveTask(T9.id).task.prepared);
     const r9 = taskRow(s, s.resolveScope(scope.id), s.resolveTask(T9.id).task, s.listTasks({ scope: scope.id }), scopeWcState(s, scope.id));
-    assert.strictEqual(r9.state, 'prepared');
-    assert(/^커밋 준비됨/.test(r9.description), r9.description);
-    assert(/^task\.prepared.*\.live$/.test(r9.contextValue), r9.contextValue);
+    assert.strictEqual(r9.state, 'active');
+    assert(/커밋 준비됨/.test(r9.description), r9.description);
+    assert(/^task\.active.*\.live\.ready$/.test(r9.contextValue), r9.contextValue);
     ui.tick(); // the working copy as the window last saw it
     svn('commit', '--changelist', T9.changelist, '-m', 'nine', path.join(wc, 'trunk'));
     ui.tick();
@@ -323,7 +324,7 @@ async function main() {
     assert.strictEqual(s.resolveTask(T9.id).task.status, 'committed');
     assert.deepStrictEqual(committedSeen.map((c) => c.no), [T9.no]);
   }
-  ok('a prepared task shows 커밋 준비됨; its changelist committed in an SVN client is seen in the background');
+  ok('a task whole on the working copy shows 커밋 준비됨 by itself; its changelist committed in an SVN client is seen in the background');
 
   // 5) turned off: every task out, the local change stays
   await vscode.workspace.getConfiguration().update('localApply.live', false);

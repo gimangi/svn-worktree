@@ -25,6 +25,7 @@ const statKey = (p) => { try { const s = fs.statSync(p); return `${s.mtimeMs}:${
 const bases = new Map(); // task id -> { k, at, base }
 const lists = new Map(); // task id -> { stamp, n, at, dir, list }
 const watch = new Map(); // task id -> { n }  n: changes seen in the worktree so far
+const moves = new Map(); // task id -> { k, at, files }
 
 /** This process watches the task's worktree from now on (or stopped): what was read before does not count. */
 function watched(taskId, on) {
@@ -48,6 +49,29 @@ async function baseOf(service, scope, task, BASE_REF) {
   const { base } = await service._range(scope, task);
   if (k) bases.set(task.id, { k, at, base }); else bases.delete(task.id);
   return base;
+}
+
+/**
+ * Files that changed in SVN since the task's base (the task is behind the SVN base). Asked once per change of the two
+ * refs; a task on the newest base (its base is the commit the ref file names) starts no process even then.
+ */
+async function moved(service, scope, task, BASE_REF) {
+  const refs = service._refStamp(scope, ['refs/heads/' + task.branch, BASE_REF]);
+  const k = refs ? `${refs}|${task.branch}|${task.baseCommit || ''}` : null;
+  const hit = moves.get(task.id);
+  if (k && hit && hit.k === k && Date.now() - hit.at < MAX_AGE) return hit.files;
+  const at = Date.now();
+  const base = await baseOf(service, scope, task, BASE_REF);
+  let files = null;
+  try { if (fs.readFileSync(path.join(scope.gitDir, ...BASE_REF.split('/')), 'utf8').trim() === base) files = []; } catch (_) { /* a packed ref: git tells */ }
+  if (!files) {
+    const git = await service.git(scope);
+    const r = await git.raw(['diff', '--name-only', '--no-renames', '-z', base, BASE_REF, '--']);
+    if (r.code !== 0) { moves.delete(task.id); return []; }
+    files = decode(r.stdout).split('\0').filter(Boolean);
+  }
+  if (k) moves.set(task.id, { k, at, files }); else moves.delete(task.id);
+  return files;
 }
 
 /**
@@ -87,4 +111,4 @@ async function list(service, scope, task, gd, BASE_REF) {
   return res;
 }
 
-module.exports = { list, baseOf, watched, touched, MAX_AGE };
+module.exports = { list, baseOf, moved, watched, touched, MAX_AGE };

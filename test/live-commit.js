@@ -82,37 +82,43 @@ async function main() {
   assert.deepStrictEqual(cls(), { '': ['A Sub', 'M G.cs'], [T1.changelist]: ['A Sub/New1.cs', 'M A.cs'], [T2.changelist]: ['D C.cs', 'M B.cs'] }, JSON.stringify(cls()));
   assert.strictEqual(live._read(scope).tasks[T1.id].cl, T1.changelist);
   ok('each task has its changelist on the working copy');
+  const notReady = (t) => require('../src/core/live').notReady(live._read(scope).tasks[t.id]);
 
   // 2) nothing new: no svn process, and nothing is found committed
   let c = await countSvn(() => live.sync(scope.id));
   assert.deepStrictEqual(c.svn, [], c.svn.join(' '));
   assert.deepStrictEqual(c.r.committed, []);
+  assert.deepStrictEqual([c.r.prepared, c.r.unprepared], [[], []]);
   ok('a sync with nothing new starts no svn');
 
-  // 3) 커밋 준비 of two tasks at once: nothing is set aside, both are marked, each has its message
-  const before = cls();
-  let p1 = await live.prepare(T1.id);
-  let p2 = await live.prepare(T2.id);
-  assert.ok(p1.ok && p2.ok, JSON.stringify([p1, p2]));
-  assert.strictEqual(p1.changelist, T1.changelist);
-  assert.deepStrictEqual(p1.files, ['Web/A.cs', 'Web/Sub/New1.cs']);
-  assert.ok(fs.existsSync(p1.messageFile) && R(p1.messageFile) === p1.message && p1.message.includes('one'), p1.message);
+  // 3) 커밋 준비됨 comes by itself: both tasks have it after the first sync, nothing is set aside, nothing was asked
+  assert.deepStrictEqual(r.prepared.map((x) => x.no), [T1.no, T2.no], JSON.stringify(r.prepared));
   assert.ok(task(T1).prepared && task(T2).prepared && task(T1).status === 'active');
-  assert.deepStrictEqual(cls(), before, 'the working copy is as it was');
+  assert.strictEqual(task(T1).prepared.files, 2);
   assert.strictEqual(s._commitMarker(scope), null, 'no commit marker: 자동 반영 goes on');
   assert.strictEqual(R(f('G.cs')), 'G mine\r\n');
-  ok('two tasks are 커밋 준비됨 at the same time, nothing set aside');
+  const before = cls();
+  const p1 = await live.prepare(T1.id); // asked anyway (the tree's command): says the same, changes nothing
+  assert.ok(p1.ok && p1.changelist === T1.changelist, JSON.stringify(p1));
+  assert.deepStrictEqual(p1.files, ['Web/A.cs', 'Web/Sub/New1.cs']);
+  assert.ok(!('message' in p1) && !('messageFile' in p1), 'no commit message is made');
+  assert.deepStrictEqual(cls(), before, 'the working copy is as it was');
+  ok('two tasks are 커밋 준비됨 at the same time by themselves, nothing set aside');
 
-  // 4) a change in the worktree after that goes to the working copy and takes the mark off (only of that task)
+  // 4) a change in the worktree after that goes to the working copy; the task is still whole there, so it keeps the mark
   W(tw(T2, 'B.cs'), 'B two again\r\n');
   r = await live.sync(scope.id, { tasks: [T2.id] });
   assert.strictEqual(R(f('B.cs')), 'B two again\r\n');
-  assert.deepStrictEqual(r.unprepared.map((x) => x.no), [T2.no]);
-  assert.ok(!task(T2).prepared && task(T1).prepared);
-  p2 = await live.prepare(T2.id);
-  assert.ok(p2.ok && task(T2).prepared, JSON.stringify(p2));
-  assert.strictEqual((await s.taskInfo(T2.id, { checkSvn: false })).worktree.dirty.length, 0, 'the uncommitted change was committed to git');
-  ok('a prepared task that changes loses the mark; preparing again commits the worktree change to git');
+  assert.deepStrictEqual([r.prepared, r.unprepared], [[], []]);
+  assert.ok(task(T2).prepared && task(T1).prepared);
+  assert.strictEqual((await s.taskInfo(T2.id, { checkSvn: false })).worktree.dirty.length, 1, 'nothing is committed to git for it');
+  // a task whose mark is missing (a record made before the mark came by itself) gets it with the next sync, without svn
+  s._setPrepared(scope, T2.id, null);
+  c = await countSvn(() => live.sync(scope.id));
+  assert.deepStrictEqual(c.svn, [], c.svn.join(' '));
+  assert.deepStrictEqual(c.r.prepared.map((x) => x.no), [T2.no]);
+  assert.ok(task(T2).prepared);
+  ok('a task that changes stays 커밋 준비됨; a task without the mark gets it with the next sync');
 
   // 5) the user commits one changelist with an SVN client: that task is committed, the other stays as it is
   // (a new folder is in no changelist: it is committed along as a target, as TortoiseSVN does when its file is checked)
@@ -133,23 +139,24 @@ async function main() {
   assert.deepStrictEqual(live.takeCommitted(), []);
   ok('a changelist committed in an SVN client: the task is 커밋 완료, found without a commit marker');
 
-  // 6) behind the new SVN base, but nobody changed its files: committed as it is
-  p2 = await live.prepare(T2.id);
-  assert.ok(p2.ok, JSON.stringify(p2));
-  ok('a task behind the base whose files did not change in SVN can be prepared');
+  // 6) behind the new SVN base, but nobody changed its files: still 커밋 준비됨
+  r = await live.sync(scope.id);
+  assert.ok(task(T2).prepared && !notReady(T2), JSON.stringify(live._read(scope).tasks[T2.id]));
+  ok('a task behind the base whose files did not change in SVN stays 커밋 준비됨');
 
   // 7) a file another task has: 커밋 준비 says so; with take the file is this task's and the other one waits
   const T3 = await s.createTask(scope.id, { title: 'three' });
   W(tw(T3, 'B.cs'), 'B three\r\n');
   W(tw(T3, 'E.cs'), 'E three\r\n');
   await s.commitTask(T3.id, 'three');
-  await live.sync(scope.id);
+  r = await live.sync(scope.id);
+  assert.ok(!r.prepared.length && notReady(T3) === 'part', 'a task that is not whole on the working copy does not get the mark');
   let p3 = await live.prepare(T3.id);
   assert.ok(!p3.ok && p3.reason === 'overlap', JSON.stringify(p3));
   assert.deepStrictEqual(p3.wait.map((x) => [x.rel, x.with.no]), [['Web/B.cs', T2.no]]);
   assert.ok(!task(T3).prepared && task(T2).prepared);
   p3 = await live.prepare(T3.id, { take: true });
-  assert.ok(p3.ok, JSON.stringify(p3));
+  assert.ok(p3.ok && task(T3).prepared, JSON.stringify(p3));
   assert.strictEqual(R(f('B.cs')), 'B three\r\n');
   assert.deepStrictEqual(cls()[T3.changelist], ['M B.cs', 'M E.cs']);
   assert.deepStrictEqual(cls()[T2.changelist], ['D C.cs']);
@@ -163,13 +170,14 @@ async function main() {
   W(tw(T4, 'F.cs'), 'F four\r\n');
   await s.commitTask(T4.id, 'four');
   await live.sync(scope.id);
+  assert.ok(!task(T4).prepared && notReady(T4) === 'part');
   W(f('F.cs'), 'F four, edited by hand\r\n');
   let p4 = await live.prepare(T4.id);
   assert.ok(!p4.ok && p4.reason === 'overlap', JSON.stringify(p4));
   assert.deepStrictEqual(p4.wait.map((x) => [x.rel, !!x.with.local]), [['Web/G.cs', true]]);
   assert.deepStrictEqual(p4.edited, ['Web/F.cs']);
   p4 = await live.prepare(T4.id, { take: true });
-  assert.ok(p4.ok, JSON.stringify(p4));
+  assert.ok(p4.ok && task(T4).prepared, JSON.stringify(p4));
   assert.strictEqual(R(f('G.cs')), 'G four\r\n');
   assert.strictEqual(R(f('F.cs')), 'F four\r\n');
   assert.deepStrictEqual(p4.local, ['Web/G.cs']);
@@ -187,24 +195,39 @@ async function main() {
   assert.ok(!live._read(scope).local || !Object.keys(live._read(scope).local).length);
   ok('after the commit the file stays as committed');
 
-  // 10) behind, and a file of it changed in SVN since: rebase first
+  // 10) a live file edited by hand in the working copy: the changelist is not the task any more
   const T5 = await s.createTask(scope.id, { title: 'five' });
   W(tw(T5, 'D.cs'), 'D five\r\n');
   await s.commitTask(T5.id, 'five');
-  await live.sync(scope.id);
+  r = await live.sync(scope.id);
+  assert.ok(task(T5).prepared);
+  W(f('D.cs'), 'D five, edited by hand\r\n');
+  r = await live.sync(scope.id);
+  assert.deepStrictEqual(r.unprepared.map((x) => x.no), [T5.no], JSON.stringify(r.unprepared));
+  assert.strictEqual(notReady(T5), 'edited');
+  let p5 = await live.prepare(T5.id, { take: true });
+  assert.ok(p5.ok && task(T5).prepared && R(f('D.cs')) === 'D five\r\n', JSON.stringify(p5));
+  ok('a live file edited by hand takes the mark off; the task file put back gives it again');
+
+  // 10b) behind, and a file of it changed in SVN since: not 커밋 준비됨 (its commit would put the old content back)
   const other = path.join(ROOT, 'other');
   svn('checkout', 'file:///' + repo.replace(/\\/g, '/') + '/trunk', other);
   W(path.join(other, 'Web', 'E.cs'), 'E by someone\r\n');
   svn('commit', '-m', 'someone', other);
   svn('revert', f('E.cs')); // T3 has it: out of the way of the update (held)
   svn('update', trunk);
-  let p5 = await live.prepare(T5.id);
-  assert.ok(p5.ok, JSON.stringify(p5)); // D.cs did not change in SVN
-  await live.sync(scope.id);
+  await s.refreshScope(scope.id); // what the SVN check of the window does after an update
+  r = await live.sync(scope.id);
+  assert.ok(task(T5).prepared && !notReady(T5), 'D.cs did not change in SVN'); // behind, but nobody changed its file
   p3 = await live.prepare(T3.id, { take: true });
   assert.ok(!p3.ok && p3.reason === 'behind', JSON.stringify(p3));
   assert.deepStrictEqual(p3.files, ['Web/E.cs']);
-  ok('a task behind the base with a file that changed in SVN since is not prepared');
+  assert.ok(!task(T3).prepared && notReady(T3), JSON.stringify(live._read(scope).tasks[T3.id]));
+  assert.deepStrictEqual(live._read(scope).tasks[T3.id].behind, ['Web/E.cs']);
+  assert.strictEqual(live.board(scope.id).tasks.find((x) => x.id === T3.id).behind, 1);
+  c = await countSvn(() => live.sync(scope.id));
+  assert.deepStrictEqual(c.svn, [], c.svn.join(' '));
+  ok('a task behind the base with a file that changed in SVN since is not 커밋 준비됨');
 
   // 11) a file reverted by hand leaves the changelist; taking a task out leaves nothing in a changelist
   assert.ok(!(cls()[T3.changelist] || []).some((x) => x.endsWith('E.cs')), JSON.stringify(cls()));
