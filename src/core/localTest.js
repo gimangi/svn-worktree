@@ -90,7 +90,8 @@ function iisSites() {
       const bases = [];
       const bRe = /<binding\b([^>]*?)\/?>/gi;
       for (let b = bRe.exec(sm[2]); b; b = bRe.exec(sm[2])) { const a = attrs(b[1]); const u = bindingUrl(a.protocol, a.bindingInformation); if (u) bases.push(u); }
-      const base = bases.find((u) => u.startsWith('http://')) || bases[0];
+      // a site that has https is used through https (the user, 2026-12-16)
+      const base = bases.find((u) => u.startsWith('https://')) || bases[0];
       if (!base) continue;
       const appRe = /<application\b([^>]*)>([\s\S]*?)<\/application>/gi;
       for (let am = appRe.exec(sm[2]); am; am = appRe.exec(sm[2])) {
@@ -334,7 +335,7 @@ const HOW = [
   'How to check the task on the local site (it runs from the SVN working copy, where 자동 반영 keeps this task\'s files as its worktree has them, uncommitted edits too):',
   '1. Address: `site` (`siteFrom` says where it is from: an IIS site whose folder is this working copy, the address saved for the scope, or a project file). When it is null do not guess: ask the user for the address, then save it with svnwt_local_site_set so later tests have it (`siteCandidates`, when given, are the IIS sites that run from this working copy or the addresses the project files name: ask which one).',
   '2. Build: only when a file in `build.changedSinceBuild` is compiled code (.cs, .vb, a project file …): svnwt_local_build_run, and stop when it fails. Pages, scripts and styles need none.',
-  '3. Test with the browser tools you have (Playwright etc.) or a script; with no browser tool, headless Edge takes a screenshot: msedge --headless=new --user-data-dir=<testDir>\\edge --window-size=1280,900 --screenshot=<file.png> <url>. Put one-off scripts and screenshots in `testDir`, NOT in the worktree: a new file there goes onto the working copy and into the task\'s changelist. (A test that is part of the task itself belongs in the worktree.) On a shared DB use only test accounts / test data and clean up what you created.',
+  '3. Test with the browser tools you have (Playwright etc.) or a script; with no browser tool, headless Edge takes a screenshot: msedge --headless=new --user-data-dir=<testDir>\\edge --window-size=1280,900 --screenshot=<file.png> <url> (an https site with a development certificate: add --ignore-certificate-errors). Put one-off scripts and screenshots in `testDir`, NOT in the worktree: a new file there goes onto the working copy and into the task\'s changelist. (A test that is part of the task itself belongs in the worktree.) On a shared DB use only test accounts / test data and clean up what you created.',
   '4. svnwt_task_attach_screenshots with on="local", url (the page you checked), status and summary; `paths` = the screenshot files (without paths the images in testDir are taken). The user sees the run on the task\'s review.',
   'Nothing to request or release, and no commit is needed first. To fix something: edit in the worktree, it is on the working copy about a second later (call svnwt_live_state again before the next test: it waits for that).',
 ].join('\n');

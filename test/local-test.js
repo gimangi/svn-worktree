@@ -179,17 +179,19 @@ async function main() {
     siteXml('Other', [['http', '*:80:other.local']], [['/', 'C:\\other &amp; more']]));
   process.env.SVNWT_IIS_CONFIG = iisFile;
   r = await siteNow();
-  assert.deepStrictEqual([r[0], /^IIS site "Default Web Site" \/Shop \(/.test(r[1]), r[2], r[3]], ['http://localhost:8080/Shop', true, undefined, undefined], JSON.stringify(r));
+  assert.deepStrictEqual([r[0], /^IIS site "Default Web Site" \/Shop \(/.test(r[1]), r[2], r[3]], ['https://localhost/Shop', true, undefined, undefined], 'https when the site has it: ' + JSON.stringify(r));
   // it wins over what a project file names; the saved address wins over it
   W(f('Shop.csproj'), '<Project><IISUrl>http://localhost/Old</IISUrl></Project>');
   localTest.setSite(s, scope.id, null);
-  assert.strictEqual((await siteNow())[0], 'http://localhost:8080/Shop');
+  assert.strictEqual((await siteNow())[0], 'https://localhost/Shop');
   await callTool('svnwt_local_site_set', { scope: scope.id, url });
   assert.deepStrictEqual((await siteNow()).slice(0, 2), [url, 'saved (svnwt_local_site_set)']);
   await callTool('svnwt_local_site_set', { scope: scope.id, url: '' });
-  // a host header; the site's folder above the scope folder (the working copy root); a specific address
+  // a host header (https first there too); the site's folder above the scope folder (the working copy root); a specific address
   iis(siteXml('Shop', [['http', '*:80:shop.local']], [['/', web]]));
   assert.strictEqual((await siteNow())[0], 'http://shop.local');
+  iis(siteXml('Shop', [['http', '*:80:shop.local'], ['https', '*:44300:shop.local']], [['/', web]]));
+  assert.strictEqual((await siteNow())[0], 'https://shop.local:44300');
   iis(siteXml('Root', [['http', '127.0.0.1:81:']], [['/app', wc]]));
   assert.strictEqual((await siteNow())[0], 'http://localhost:81/app/trunk');
   iis(siteXml('Lan', [['https', '10.0.0.5:8443:']], [['/', trunk]]));
