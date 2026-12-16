@@ -1,7 +1,7 @@
 # 변경 이력
 
 ## 다음 버전
-- **자동 업데이트가 버전 폴더에서 VSIX 를 찾음**: `svnwt.config.json` 의 `updateUrl` 아래 `<updateName>-<버전>/` 폴더 (예: `team.svnwt-0.5.33/`) 에서 가장 높은 버전의 VSIX 를 설치함. 폴더 안 VSIX 이름은 상관없음. 새 버전 폴더에 아직 VSIX 가 없으면 그 아래 버전을 봄. 전처럼 `updateUrl` 바로 아래 둔 `svn-worktree-<버전>.vsix` 도 찾음
+- **자동 업데이트가 폴더 이름으로 된 VSIX 도 찾음**: `updateUrl` 이 `.../extensions/team.svnwt` 이면 그 안의 `team.svnwt-<버전>.vsix` 를 업데이트로 봄. 전과 같이 `svn-worktree-<버전>.vsix`, `gimangi.svn-worktree-<버전>.vsix` 도 찾음
 - **자동 반영된 작업을 에이전트가 로컬 사이트에서 바로 테스트**: 에이전트에게 작업을 로컬 사이트에서 확인하라고 하면 커밋·반영 요청·되돌리기 없이 테스트하고 화면을 작업에 첨부함. 전에는 에이전트가 커밋하고 `svnwt_test_request` 로 반영을 요청한 뒤 결과를 계속 기다렸음
   - `svnwt_live_state` 에 작업을 주면 사이트 주소, 마지막 빌드 뒤 변경된 파일, 같이 반영된 다른 작업, 반영되지 않은 파일, 테스트 파일을 둘 폴더를 알려 줌. 조회 전에 그 작업의 최신 변경을 먼저 반영함 (VS Code 창이 닫혀 있어도)
   - 사이트 주소는 프로젝트 파일에서 찾음 (csproj 의 `<IISUrl>`, .sln 의 웹 사이트, `launchSettings.json`). 하나로 정해지지 않으면 에이전트가 사용자에게 물어 `svnwt_local_site_set` 으로 scope 에 저장함

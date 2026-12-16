@@ -60,7 +60,7 @@ function createSelfUpdate({ vscode, ctx, log }) {
 
     return store.withLock(path.join(store.appHome(), 'update.lock'), async () => {
       let newest;
-      try { newest = await core.findNewest({ svnExe: tools.svn.path, url, pkgName: [cfg.updateName, pkg.name, id] }); } catch (e) { return svnFail(`svn list ${url}: ${e.message}`); }
+      try { newest = await core.findNewest({ svnExe: tools.svn.path, url, pkgName: [pkg.name, id] }); } catch (e) { return svnFail(`svn list ${url}: ${e.message}`); }
       if (!newest || core.cmpVersion(newest.version, current) <= 0) {
         log(`업데이트 확인: 최신 버전 (${current}${newest ? `, SVN ${newest.version}` : ', SVN 에 VSIX 없음'})`);
         if (manual) vscode.window.showInformationMessage(`최신 버전입니다 (${current}).`);
@@ -74,7 +74,7 @@ function createSelfUpdate({ vscode, ctx, log }) {
       }
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'svnwt-update-'));
       try {
-        const dest = path.join(dir, path.basename(newest.file));
+        const dest = path.join(dir, newest.file);
         try { await core.download({ svnExe: tools.svn.path, url, file: newest.file, dest }); } catch (e) { return svnFail(`svn export ${url}/${newest.file}: ${e.message}`); }
         try {
           await vscode.commands.executeCommand('workbench.extensions.installExtension', vscode.Uri.file(dest));
