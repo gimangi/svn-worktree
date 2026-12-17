@@ -73,8 +73,8 @@ function createHandler(deps) {
     if (!task) {
       const scope = await deps.pickScopeFor();
       if (!scope) {
-        stream.markdown('등록된 scope가 없습니다.');
-        stream.button({ command: 'svnwt.initScope', title: '폴더를 scope로 등록' });
+        stream.markdown('등록된 프로젝트가 없습니다.');
+        stream.button({ command: 'svnwt.initScope', title: '폴더를 프로젝트로 등록' });
         return {};
       }
       task = await service.createTask(scope.id, { title: titleFrom(prompt), description: prompt });

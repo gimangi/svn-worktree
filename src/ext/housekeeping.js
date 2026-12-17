@@ -147,10 +147,10 @@ function createHousekeeping({ vscode, service, isInside, log, refreshAll, withSt
     for (const id of ids) {
       const cur = service.misplacedScopes().find((x) => x.id === id);
       if (!cur) continue;
-      if (cur.blocked) { vscode.window.showWarningMessage(`${id}: 지금은 저장 위치를 옮길 수 없습니다 (${cur.blocked}). 끝난 뒤 "SVN Worktree: scope 저장 위치 옮기기" 명령을 실행하세요.`); continue; }
+      if (cur.blocked) { vscode.window.showWarningMessage(`${id}: 지금은 저장 위치를 옮길 수 없습니다 (${cur.blocked}). 끝난 뒤 "SVN Worktree: 저장 위치 옮기기" 명령을 실행하세요.`); continue; }
       const open = (vscode.workspace.workspaceFolders || []).map((f, i) => ({ f, i })).filter(({ f }) => f.uri.scheme === 'file' && isInside(f.uri.fsPath, cur.home));
       if (open.some((x) => x.i === 0)) {
-        vscode.window.showWarningMessage(`${id}: 이 창의 첫 폴더가 옮길 worktree라 여기서는 옮길 수 없습니다. working copy를 연 창에서 "SVN Worktree: scope 저장 위치 옮기기" 명령을 실행하세요.`);
+        vscode.window.showWarningMessage(`${id}: 이 창의 첫 폴더가 옮길 worktree라 여기서는 옮길 수 없습니다. working copy를 연 창에서 "SVN Worktree: 저장 위치 옮기기" 명령을 실행하세요.`);
         continue;
       }
       // this window's file watchers and terminals hold the folders: let go of them first, put them back afterwards
@@ -191,7 +191,7 @@ function createHousekeeping({ vscode, service, isInside, log, refreshAll, withSt
   async function offerRelocate(ctx, { always = false } = {}) {
     let list = [];
     try { list = service.misplacedScopes(); } catch (e) { log(`저장 위치 확인: ${e.message}`); return; }
-    if (!list.length) { if (always) vscode.window.showInformationMessage(`모든 scope의 svnwt 데이터가 저장 폴더(${service.storageRoot()})에 있습니다.`); return; }
+    if (!list.length) { if (always) vscode.window.showInformationMessage(`모든 프로젝트의 svnwt 데이터가 저장 폴더(${service.storageRoot()})에 있습니다.`); return; }
     const k = (s) => `${s.id}|${s.home}|${service.storageRoot()}`.toLowerCase();
     const asked = ctx.globalState.get(RELOCATE_ASKED, []);
     if (!always && !list.some((s) => !asked.includes(k(s)))) return;

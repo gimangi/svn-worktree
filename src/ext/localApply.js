@@ -48,8 +48,8 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
     const scope = service.resolveScope(t.scopeId);
     if (typeof scope.localBuild === 'string') return true;
     const a = await vscode.window.showInformationMessage(
-      `로컬 반영 후 실행할 빌드 명령을 정할까요? (scope ${scope.id})`,
-      { modal: true, detail: '예: dotnet build Web\\Web.csproj\n또는 msbuild 경로가 들어 있는 build-local.cmd\nscope 폴더에서 cmd.exe로 실행합니다.' },
+      `로컬 반영 후 실행할 빌드 명령을 정할까요? (프로젝트 ${scope.id})`,
+      { modal: true, detail: '예: dotnet build Web\\Web.csproj\n또는 msbuild 경로가 들어 있는 build-local.cmd\n프로젝트 폴더에서 cmd.exe로 실행합니다.' },
       '빌드 명령 설정…', '빌드 없이 반영');
     if (!a) return false;
     if (a === '빌드 없이 반영') { service.setLocalBuild(scope.id, ''); return true; }
@@ -73,8 +73,8 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
   async function pickScopeId() {
     const list = service.listScopes();
     if (list.length === 1) return list[0].id;
-    const p = await vscode.window.showQuickPick(list.map((s) => ({ label: s.id, description: s.svnPath })), { title: 'scope 선택' });
-    if (!p) throw new Error('scope를 고르지 않았습니다.');
+    const p = await vscode.window.showQuickPick(list.map((s) => ({ label: s.id, description: s.svnPath })), { title: '프로젝트 선택' });
+    if (!p) throw new Error('프로젝트를 고르지 않았습니다.');
     return p.label;
   }
 
@@ -97,7 +97,7 @@ function createLocalApply({ vscode, service, refreshAll, log, output, withCancel
   function agentBuild(t, b) {
     const scope = service.resolveScope(t.scopeId);
     const why = b && b.missing ? b.missing : b ? `빌드 실패 (exit ${b.code}), 로그: ${b.logFile}` : '';
-    return attachToChat(`svnwt scope ${scope.id} 의 SVN working copy (${scope.svnPath}) 를 빌드하는 방법을 찾아줘. 지금 상태: ${why}. ` +
+    return attachToChat(`svnwt 프로젝트 ${scope.id} 의 SVN working copy (${scope.svnPath}) 를 빌드하는 방법을 찾아줘. 지금 상태: ${why}. ` +
       'Visual Studio MSBuild 위치(vswhere)와 빌드할 .sln 을 찾고, svnwt_local_build_set 으로 명령을 저장한 뒤 svnwt_local_build_run 으로 빌드해서 결과를 알려줘. ' +
       '빌드 오류가 코드 문제면 working copy 를 고치지 말고 어떤 작업(worktree)에서 고쳐야 하는지 알려줘.');
   }

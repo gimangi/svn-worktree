@@ -41,7 +41,7 @@ function resolvePath(ctx, p) {
   const abs = path.resolve(ctx.task.workPath, p || '.');
   const real = realOrNearest(abs);
   if (!inside(real, ctx.realWork)) {
-    throw new Error(`작업 worktree 밖의 경로라 사용할 수 없습니다: ${p}\n이 작업의 파일은 ${ctx.task.workPath} 아래에 있고, 수정은 그 안에서만 할 수 있습니다. worktree 밖에서는 SVN working copy 의 scope 밖 파일(예: ../common)만 read_file · list_dir 로 읽을 수 있습니다.`);
+    throw new Error(`작업 worktree 밖의 경로라 사용할 수 없습니다: ${p}\n이 작업의 파일은 ${ctx.task.workPath} 아래에 있고, 수정은 그 안에서만 할 수 있습니다. worktree 밖에서는 SVN working copy 의 프로젝트 밖 파일(예: ../common)만 read_file · list_dir 로 읽을 수 있습니다.`);
   }
   const rel = path.relative(ctx.task.workPath, abs);
   if (rel.split(/[\\/]/)[0] === '.git') throw new Error('.git 내부는 다룰 수 없습니다.');
@@ -67,7 +67,7 @@ function resolveReadPath(ctx, p) {
   if (path.relative(wcRoot, found).split(/[\\/]/).includes('.svn')) throw new Error('.svn 내부는 다룰 수 없습니다.');
   if (inside(found, svnPath)) {
     const rel = path.relative(svnPath, found).split(path.sep).join('/') || '.';
-    throw new Error(`scope 안의 파일은 worktree 에서 읽으세요 (SVN working copy 쪽은 이 작업의 변경이 없는 이전 내용입니다): ${rel}`);
+    throw new Error(`프로젝트 안의 파일은 worktree 에서 읽으세요 (SVN working copy 쪽은 이 작업의 변경이 없는 이전 내용입니다): ${rel}`);
   }
   return found;
 }

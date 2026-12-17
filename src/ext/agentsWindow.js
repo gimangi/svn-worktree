@@ -46,7 +46,7 @@ function taskListRows(service, { offerButtons = false, svnPending = [] } = {}) {
   }
   if (!scopes.length) {
     return [
-      { kind: 'action', command: 'svnwt.initScope', label: '폴더를 scope로 등록', description: '등록한 폴더는 작업마다 worktree를 따로 만들어 고칩니다', icon: ['root-folder'] },
+      { kind: 'action', command: 'svnwt.initScope', label: '폴더를 프로젝트로 등록', description: '등록한 폴더는 작업마다 worktree를 따로 만들어 고칩니다', icon: ['root-folder'] },
       { kind: 'action', command: 'svnwt.checkEnvironment', label: '환경 점검 (Git / SVN)', icon: ['tools'] },
     ];
   }

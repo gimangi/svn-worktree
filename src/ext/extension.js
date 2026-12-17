@@ -123,14 +123,14 @@ async function pickScope(arg) {
   if (arg && arg.scope && arg.scope.id) return arg.scope;
   if (arg && arg.kind === 'task') return service.resolveScope(arg.task.scopeId);
   const scopes = service.listScopes();
-  if (!scopes.length) throw Object.assign(new Error('등록된 scope가 없습니다.'), { code: 'NO_SCOPE' });
+  if (!scopes.length) throw Object.assign(new Error('등록된 프로젝트가 없습니다.'), { code: 'NO_SCOPE' });
   const ed = vscode.window.activeTextEditor;
   if (ed && ed.document.uri.scheme === 'file') {
     const hit = service.findByPath(ed.document.uri.fsPath);
     if (hit.scope) return hit.scope;
   }
   if (scopes.length === 1) return scopes[0];
-  const pick = await vscode.window.showQuickPick(scopes.map((s) => ({ label: s.id, description: `r${s.revision}`, detail: s.svnPath, s })), { placeHolder: 'scope 선택' });
+  const pick = await vscode.window.showQuickPick(scopes.map((s) => ({ label: s.id, description: `r${s.revision}`, detail: s.svnPath, s })), { placeHolder: '프로젝트 선택' });
   if (!pick) throw new Error('취소됨');
   return pick.s;
 }
@@ -144,7 +144,7 @@ function refreshAll() {
 }
 
 /**
- * The tree's welcome text ("폴더를 scope로 등록") is shown on the context key svnwt.noScope, which only this code
+ * The tree's welcome text ("폴더를 프로젝트로 등록") is shown on the context key svnwt.noScope, which only this code
  * sets. An empty tree alone showed it too: while the extension was still starting (a window start, the extension
  * host restarting when the window becomes a workspace) it looked as if every scope and task was gone.
  */
@@ -1210,7 +1210,7 @@ function registerCommands(ctx) {
         }
         if (e && e.code === 'NO_SCOPE') {
           // nothing to work on yet: the way out is one click away, not a command to look for
-          vscode.window.showWarningMessage(`${e.message}`, '폴더를 scope로 등록').then((a) => { if (a) vscode.commands.executeCommand('svnwt.initScope'); }, () => {});
+          vscode.window.showWarningMessage(`${e.message}`, '폴더를 프로젝트로 등록').then((a) => { if (a) vscode.commands.executeCommand('svnwt.initScope'); }, () => {});
           return undefined;
         }
         log(`${id} 실패: ${e && e.stack}`);
@@ -1240,7 +1240,7 @@ function registerCommands(ctx) {
     let folder = uri instanceof vscode.Uri ? uri.fsPath : null;
     if (!folder) {
       const def = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
-      const pick = await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, defaultUri: def && def.uri, openLabel: 'scope로 등록', title: 'scope로 등록할 SVN 폴더 선택 (작업에 필요한 범위만)' });
+      const pick = await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, defaultUri: def && def.uri, openLabel: '프로젝트로 등록', title: '프로젝트로 등록할 SVN 폴더 선택 (작업에 필요한 범위만)' });
       if (!pick || !pick.length) return;
       folder = pick[0].fsPath;
     }
@@ -1249,13 +1249,13 @@ function registerCommands(ctx) {
     const link = await vscode.window.showQuickPick([
       { label: '이 폴더만', description: '보통은 이것으로 충분합니다', detail: '작업마다 이 폴더의 worktree를 만듭니다.', v: false },
       { label: '이 폴더 + 옆 폴더 연결', description: '빌드가 이 폴더 밖을 참조할 때', detail: '예: ..\\common을 include하는 프로젝트. 옆 폴더는 복사하지 않고 원본을 junction으로 연결합니다.', v: true },
-    ], { title: `scope 등록: ${path.basename(folder)}`, placeHolder: 'worktree에 무엇을 넣을까요?' });
+    ], { title: `프로젝트 등록: ${path.basename(folder)}`, placeHolder: 'worktree에 무엇을 넣을까요?' });
     if (!link) return;
-    const res = await withProgress(`scope 등록 중: ${folder}`, () => service.initScope(folder, { linkOutside: link.v }));
+    const res = await withProgress(`프로젝트 등록 중: ${folder}`, () => service.initScope(folder, { linkOutside: link.v }));
     syncCopilotInstructions(ctx).then(() => tree && tree.refresh()).catch((e) => log(`지침 위치: ${e.message}`));
     refreshAll();
-    const done = `scope "${res.scope.id}" 등록 완료 (r${res.scope.revision}, 파일 ${res.snapshot.files}개, ${Math.round(res.snapshot.elapsedMs / 100) / 10}s)` +
-      (res.overlaps && res.overlaps.length ? ` · 겹치는 scope: ${res.overlaps.join(', ')}` : '');
+    const done = `프로젝트 "${res.scope.id}" 등록 완료 (r${res.scope.revision}, 파일 ${res.snapshot.files}개, ${Math.round(res.snapshot.elapsedMs / 100) / 10}s)` +
+      (res.overlaps && res.overlaps.length ? ` · 겹치는 프로젝트: ${res.overlaps.join(', ')}` : '');
     // a scope without a task: what to do next is one click away (a first-time user has nothing else to go on)
     let empty = false;
     try { empty = !service.listTasks({ scope: res.scope.id, includeArchived: true }).length; } catch (_) { /* just the plain message */ }
@@ -1263,7 +1263,7 @@ function registerCommands(ctx) {
     vscode.window.showInformationMessage(done, '에이전트에게 맡기기').then((a) => {
       if (a === '에이전트에게 맡기기') return vscode.commands.executeCommand('svnwt.agent.newTask', { scope: service.resolveScope(res.scope.id) });
       return undefined;
-    }, (e) => log(`scope 등록 알림: ${e.message}`));
+    }, (e) => log(`프로젝트 등록 알림: ${e.message}`));
   });
 
   // the tree's "사용 요약" node as a list: for the command palette and the Agents window (no tree there)
@@ -1292,7 +1292,7 @@ function registerCommands(ctx) {
 
   reg('svnwt.removeScope', async (arg) => {
     const s = await pickScope(arg);
-    const ok = await vscode.window.showWarningMessage(`scope "${s.id}" 등록을 해제할까요? 활성 작업의 worktree도 지웁니다.`, { modal: true }, '해제');
+    const ok = await vscode.window.showWarningMessage(`프로젝트 "${s.id}" 등록을 해제할까요? 활성 작업의 worktree도 지웁니다.`, { modal: true }, '해제');
     if (ok !== '해제') return;
     for (const t of service.listTasks({ scope: s.id })) await removeFromWorkspace(t);
     await service.removeScope(s.id, { force: true });
@@ -1748,7 +1748,7 @@ function registerCommands(ctx) {
       const scopes = service.listScopes();
       if (!scopes.length) return;
       scopeId = scopes.length === 1 ? scopes[0].id
-        : await vscode.window.showQuickPick(scopes.map((s) => ({ label: s.id, description: s.svnPath })), { title: '어느 scope 폴더를 정리할까요?' }).then((x) => x && x.label);
+        : await vscode.window.showQuickPick(scopes.map((s) => ({ label: s.id, description: s.svnPath })), { title: '어느 프로젝트 폴더를 정리할까요?' }).then((x) => x && x.label);
       if (!scopeId) return;
     }
     const sc = await withProgress('SVN 남은 변경을 확인하는 중…', () => service.scopeChanges(scopeId));
@@ -2382,7 +2382,7 @@ async function afterCommit(t, res, output) {
     if (await housekeeping.archiveIfAlways(t)) {
       vscode.window.setStatusBarMessage(`$(check) #${t.no} SVN 커밋 완료${m ? ` (r${m[1]})` : ''}, 작업을 보관했습니다.`, 8000);
       if (rest) {
-        vscode.window.showInformationMessage(`#${t.no} "${t.title}" SVN 커밋 완료${m ? ` (r${m[1]})` : ''}, 작업을 보관했습니다. scope 폴더에 다른 로컬 변경 ${rest}개가 남아 있습니다.`, '다른 로컬 변경 정리…')
+        vscode.window.showInformationMessage(`#${t.no} "${t.title}" SVN 커밋 완료${m ? ` (r${m[1]})` : ''}, 작업을 보관했습니다. 프로젝트 폴더에 다른 로컬 변경 ${rest}개가 남아 있습니다.`, '다른 로컬 변경 정리…')
           .then((x) => { if (x) vscode.commands.executeCommand('svnwt.discardScopeChanges', t.id); });
       }
       return;
@@ -2454,7 +2454,7 @@ function registerAgentCommands(ctx) {
   ctx.subscriptions.push(vscode.commands.registerCommand('svnwt.agent.enableAgentsButtons', async () => {
     const argv = proposedApi.argvFile();
     const id = ctx.extension.id;
-    const where = '세션 폴더가 scope의 working copy나 작업 worktree이면 Agents 창 제목 표시줄에 그 작업의 리뷰 열기 버튼이 보이고, 옆의 화살표에 로컬에 반영, 커밋 준비, 작업 목록이 있습니다.';
+    const where = '세션 폴더가 프로젝트의 working copy나 작업 worktree이면 Agents 창 제목 표시줄에 그 작업의 리뷰 열기 버튼이 보이고, 옆의 화살표에 로컬에 반영, 커밋 준비, 작업 목록이 있습니다.';
     if (agentsButtonsOn(ctx)) { vscode.window.showInformationMessage(`이미 켜져 있습니다. ${where}`); return; }
     if (!proposedApi.listedInArgv(id, argv)) {
       const ok = await vscode.window.showWarningMessage('Agents 창 제목 표시줄에 svnwt 버튼을 표시할까요? (실험)', {
@@ -2610,10 +2610,10 @@ async function syncCopilotInstructions(ctx) {
 /** Pick the .github/instructions folder of a scope from the ones under its working copy (first = default). */
 async function chooseInstructionsFolder(ctx, scopeId) {
   const scopes = service.listScopes();
-  if (!scopes.length) { vscode.window.showInformationMessage('등록된 scope가 없습니다.'); return undefined; }
+  if (!scopes.length) { vscode.window.showInformationMessage('등록된 프로젝트가 없습니다.'); return undefined; }
   let s = scopeId ? service.resolveScope(scopeId) : scopes.length === 1 ? scopes[0] : null;
   if (!s) {
-    const p = await vscode.window.showQuickPick(scopes.map((x) => ({ label: x.id, description: x.svnPath, s: x })), { placeHolder: 'scope 선택' });
+    const p = await vscode.window.showQuickPick(scopes.map((x) => ({ label: x.id, description: x.svnPath, s: x })), { placeHolder: '프로젝트 선택' });
     if (!p) return undefined;
     s = p.s;
   }
@@ -2772,7 +2772,7 @@ function statusBar(ctx) {
       item.show();
     } else if (hit && hit.scope && hit.location === 'svn') {
       item.text = '$(warning) SVN 원본';
-      item.tooltip = `working copy 원본 파일입니다 (scope ${hit.scope.id}). worktree에서 고치세요.`;
+      item.tooltip = `working copy 원본 파일입니다 (프로젝트 ${hit.scope.id}). worktree에서 고치세요.`;
       item.command = 'svnwt.createTask';
       item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
       item.show();
@@ -2816,7 +2816,7 @@ function offerScope(ctx) {
   const folder = (vscode.workspace.workspaceFolders || []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath)
     .find((p) => !declined.includes(p.toLowerCase()) && svnWcOf(p));
   if (!folder) return;
-  vscode.window.showInformationMessage(`SVN working copy "${path.basename(folder)}" 폴더를 scope로 등록할까요? 등록하면 작업마다 worktree를 따로 만들어 고칩니다.`, '등록', '다른 폴더 선택…', '다시 묻지 않음')
+  vscode.window.showInformationMessage(`SVN working copy "${path.basename(folder)}" 폴더를 프로젝트로 등록할까요? 등록하면 작업마다 worktree를 따로 만들어 고칩니다.`, '등록', '다른 폴더 선택…', '다시 묻지 않음')
     .then((a) => {
       if (a === '등록') return vscode.commands.executeCommand('svnwt.initScope', vscode.Uri.file(folder));
       if (a === '다른 폴더 선택…') return vscode.commands.executeCommand('svnwt.initScope');

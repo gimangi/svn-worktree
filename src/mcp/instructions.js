@@ -21,6 +21,7 @@ the same way an agent works on a git branch/worktree and opens a pull request.
    you are about to work on (or the workspace folder). It tells you the scope, existing tasks and where to edit.
 2. If no scope covers the path, ask the user which SVN sub-folder should be managed (or propose the
    closest project folder) and call \`svnwt_scope_init\`. Keep scopes as small as the work allows.
+   The svnwt screens and the user call a scope "프로젝트": say 프로젝트 to the user, and pass its id as \`scope\`.
 3. One task per independent request. Call \`svnwt_task_create\` (short English or Korean title) unless the user
    is clearly continuing an existing active task — then reuse it. Never mix unrelated changes in one task.
 4. Edit files ONLY inside the task's \`workPath\` (the git worktree). NEVER edit files inside the SVN
@@ -121,6 +122,7 @@ const WORKFLOW_CORE = `svnwt workflow (it wins over other instructions on where 
 - Asked to check a task on the local site (the IIS site / app that runs from the SVN working copy): call svnwt_live_state with the task and follow its localTest.how. No commit, request or release is needed for that.
 - Commit with svnwt_task_commit. When the work is done, check the task diff against every rule and applicable project instruction, call svnwt_task_changelist with rulesChecked=true, and tell the user the task is ready for review.
 - Feedback from the user on HOW work is done (not on what this task must do): apply it and save it at once with svnwt_rule_add.
+- The svnwt screens and the user call a scope "프로젝트" ("bdm-web 프로젝트"): say 프로젝트 to the user; the tools take its id as scope.
 - Report to the user in the user's language.`;
 
 /** Before the first tool call (the Copilot home file): where a change request starts. */

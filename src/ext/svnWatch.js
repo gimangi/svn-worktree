@@ -311,7 +311,7 @@ function createSvnWatch({ vscode, service, refreshAll, log, onCommitted, stateFi
       label: label(x.scope), description: `새 커밋 ${x.pending.length}개`,
       detail: x.pending.slice(-2).reverse().map(commitLine).join(' · '), picked: true, id: x.scope.id,
     }));
-    const r = await vscode.window.showQuickPick(items, { canPickMany: true, title: 'svn update', placeHolder: 'update할 scope. 진행 중인 작업은 update 후 rebase합니다' });
+    const r = await vscode.window.showQuickPick(items, { canPickMany: true, title: 'svn update', placeHolder: 'update할 프로젝트. 진행 중인 작업은 update 후 rebase합니다' });
     return r ? r.map((i) => i.id) : null;
   }
 

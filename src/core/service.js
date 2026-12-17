@@ -282,7 +282,7 @@ class Service {
     const scopes = this.listScopes();
     if (!ref) {
       if (scopes.length === 1) return scopes[0];
-      throw new Error(scopes.length ? `scope를 지정하세요. 등록된 scope: ${scopes.map((s) => s.id).join(', ')}` : '등록된 scope가 없습니다. svnwt_scope_init으로 등록하세요.');
+      throw new Error(scopes.length ? `프로젝트를 지정하세요 (scope). 등록된 프로젝트: ${scopes.map((s) => s.id).join(', ')}` : '등록된 프로젝트가 없습니다. svnwt_scope_init으로 등록하세요.');
     }
     const byId = scopes.find((s) => s.id === ref || s.name === ref);
     if (byId) return byId;
@@ -290,7 +290,7 @@ class Service {
       const hit = this.findByPath(ref);
       if (hit.scope) return hit.scope;
     }
-    throw new Error(`scope를 찾을 수 없습니다: ${ref}`);
+    throw new Error(`프로젝트를 찾을 수 없습니다: ${ref}`);
   }
 
   /** Map an arbitrary path to scope / task. */
@@ -391,7 +391,7 @@ class Service {
 
     const home = opts.home ? norm(opts.home) : this._pickHome(id, abs, info.uuid);
     const inWc = isInside(home, wcRoot) ? wcRoot : svnWcOf(home);
-    if (inWc) throw new Error(`scope 저장 위치가 working copy(${inWc}) 안에 있습니다: ${home}. SVN 변경 내역에 잡히므로 working copy 밖으로 지정하세요.`);
+    if (inWc) throw new Error(`저장 위치가 working copy(${inWc}) 안에 있습니다: ${home}. SVN 변경 내역에 잡히므로 working copy 밖으로 지정하세요.`);
     store.ensureDir(home);
     const gitDir = path.join(home, 'repo.git');
     const git = new Git((await this.tools()).git.path, gitDir);
@@ -5163,7 +5163,7 @@ class Service {
         worktrees: tasks.map((t) => ({ task: t.id, title: t.title, status: t.status, path: f.rel ? fromPosix(t.workPath, f.rel) : t.workPath })),
       };
     }
-    return { from: null, note: '등록된 scope 나 작업 worktree 에 속하지 않은 경로입니다.', containedScopes: f.containedScopes || [] };
+    return { from: null, note: '등록된 프로젝트나 작업 worktree 에 속하지 않은 경로입니다.', containedScopes: f.containedScopes || [] };
   }
 }
 

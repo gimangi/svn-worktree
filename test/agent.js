@@ -127,7 +127,7 @@ async function main() {
     assert(!fs.existsSync(path.join(wc, 'common', 'new.h')));
     // the scope's own files: the worktree has the task's version, the working copy an older one
     assert(/return 1;/.test(await runTool(ctx, 'read_file', { path: '../app/main.cpp' })), 'linked scope: ../<scope folder> is the worktree itself');
-    await fails('read_file', { path: path.join(wc, 'app', 'main.cpp') }, /^scope 안의 파일은 worktree 에서/);
+    await fails('read_file', { path: path.join(wc, 'app', 'main.cpp') }, /^프로젝트 안의 파일은 worktree 에서/);
     await fails('read_file', { path: '../.svn/wc.db' }, /^\.svn 내부/);
     await fails('read_file', { path: path.join(ROOT, 'beyond.txt') }, /^작업 worktree 밖/);
     await fails('list_dir', { path: path.join(ROOT) }, /^작업 worktree 밖/);

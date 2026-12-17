@@ -61,7 +61,7 @@
       {
         "view": "svnwt.tasks",
         "when": "svnwt.noScope",
-        "contents": "SVN working copy 안의 폴더를 scope로 등록하면 작업마다 worktree를 따로 만들어 고칩니다.\n[폴더를 scope로 등록](command:svnwt.initScope)\n[환경 점검 (Git / SVN)](command:svnwt.checkEnvironment)"
+        "contents": "SVN working copy 안의 폴더를 프로젝트로 등록하면 작업마다 worktree를 따로 만들어 고칩니다.\n[폴더를 프로젝트로 등록](command:svnwt.initScope)\n[환경 점검 (Git / SVN)](command:svnwt.checkEnvironment)"
       }
     ],
     "commands": [
@@ -130,7 +130,7 @@
       },
       {
         "command": "svnwt.initScope",
-        "title": "폴더를 scope로 등록",
+        "title": "폴더를 프로젝트로 등록",
         "category": "SVN Worktree",
         "icon": "$(root-folder)"
       },
@@ -153,7 +153,7 @@
       },
       {
         "command": "svnwt.removeScope",
-        "title": "scope 등록 해제",
+        "title": "프로젝트 등록 해제",
         "category": "SVN Worktree"
       },
       {
@@ -292,7 +292,7 @@
       },
       {
         "command": "svnwt.relocateScopes",
-        "title": "scope 저장 위치 옮기기",
+        "title": "저장 위치 옮기기",
         "category": "SVN Worktree"
       },
       {
@@ -1472,7 +1472,7 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "scope의 git 저장소와 worktree를 두는 폴더. 비우면 %LOCALAPPDATA%\\svnwt\\scopes. C: 드라이브가 작거나 빌드가 경로 길이 제한(260자)에 걸리면 D:\\svnwt 같은 짧은 경로로 바꾸세요. working copy 안의 폴더는 쓸 수 없습니다. 바꾸면 기존 scope를 옮길지 묻습니다."
+          "description": "프로젝트마다 만드는 git 저장소와 worktree를 두는 폴더. 비우면 %LOCALAPPDATA%\\svnwt\\scopes. C: 드라이브가 작거나 빌드가 경로 길이 제한(260자)에 걸리면 D:\\svnwt 같은 짧은 경로로 바꾸세요. working copy 안의 폴더는 쓸 수 없습니다. 바꾸면 기존 데이터를 옮길지 묻습니다."
         },
         "svnwt.archiveAfterCommit": {
           "type": "string",

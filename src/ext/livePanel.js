@@ -194,7 +194,7 @@ function client(ICONS) {
     const mine = every.some((f) => f.local);
     const solo = b.solo ? b.tasks.find((t) => t.id === b.solo) : null;
     const off = `<button class="btn" data-act="off" title="모든 작업을 로컬에서 뺌">${icon('power')}자동 반영 끄기</button>`;
-    let h = many ? `<h2><button data-act="openScope" data-scope="${esc(b.scope)}" title="이 scope만 보기">${esc(b.name)}</button></h2>` : '';
+    let h = many ? `<h2><button data-act="openScope" data-scope="${esc(b.scope)}" title="이 프로젝트만 보기">${esc(b.name)}</button></h2>` : '';
     h += `<div class="top">
       <div class="tile"><b>${on.length}</b><span>반영 중인 작업</span></div>
       <div class="tile"><b>${inFiles}</b><span>반영된 파일</span></div>

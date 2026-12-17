@@ -1,5 +1,11 @@
 # 변경 이력
 
+## 다음 버전
+- **scope 를 프로젝트로 부름**: 화면에 나오는 scope 를 모두 프로젝트로 바꿈. *폴더를 프로젝트로 등록*, *프로젝트 등록 해제*, *프로젝트 선택*, "등록된 프로젝트가 없습니다" 등
+  - 명령 *scope 저장 위치 옮기기* 는 *저장 위치 옮기기* 로 바꿈
+  - 설정 이름, 명령 ID, MCP 도구 이름 (`svnwt_scope_init` 등) 과 도구의 `scope` 인자, 저장 폴더 (`scopes\<scope>`) 는 그대로. 이미 등록한 프로젝트와 단축키 설정은 그대로 동작함
+  - 에이전트는 사용자에게 프로젝트라고 말하도록 안내를 받음
+
 ## 0.5.33
 - **자동 업데이트가 폴더 이름으로 된 VSIX 도 찾음**: `updateUrl` 이 `.../extensions/team.svnwt` 이면 그 안의 `team.svnwt-<버전>.vsix` 를 업데이트로 봄. 전과 같이 `svn-worktree-<버전>.vsix`, `gimangi.svn-worktree-<버전>.vsix` 도 찾음
   - 팀 빌드 (`svnwt.config.json` 포함) 의 VSIX 이름도 `dist\team.svnwt-<버전>.vsix` 로 나옴. 이름을 바꾸지 않고 그대로 올리면 됨. `--public` 빌드는 전과 같이 `svn-worktree-<버전>.vsix`

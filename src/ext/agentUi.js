@@ -124,7 +124,7 @@ async function setupAgent(ctx, d) {
   reg('svnwt.agent.newTask', async (arg) => {
     const scope = arg && arg.scope ? arg.scope : await d.pickScopeFor();
     if (!scope) {
-      const a = await vscode.window.showWarningMessage('등록된 scope가 없습니다.', '폴더를 scope로 등록');
+      const a = await vscode.window.showWarningMessage('등록된 프로젝트가 없습니다.', '폴더를 프로젝트로 등록');
       if (a) vscode.commands.executeCommand('svnwt.initScope');
       return;
     }

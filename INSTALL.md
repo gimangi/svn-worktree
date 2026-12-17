@@ -45,7 +45,7 @@ code --install-extension svn-worktree-0.5.33.vsix
 SVN 체크아웃은 필요 없습니다 (`svn list` / `svn export` 로 URL 을 직접 읽음). 인증은 TortoiseSVN 등에 저장된 SVN 자격 증명을 쓰고, 비밀번호를 묻지 않습니다.
 폴더가 없거나 svn 이 없거나 URL 에 접근할 수 없으면 알림 없이 넘어갑니다 (이유는 출력 창 *SVN Worktree* 에 남음). 바로 확인하려면 명령 *SVN Worktree: 업데이트 확인* 을 실행하면 결과가 표시됩니다.
 
-확장 ID 는 `gimangi.svn-worktree` 입니다 (0.5.16 까지는 `svnwt.svn-worktree`). 이전 ID 의 확장이 설치된 PC 에 새 VSIX 를 설치하면, 새 확장이 시작할 때 이전 확장을 제거하고 *다시 로드* 를 묻습니다. 작업·scope·`svnwt.*` 설정은 그대로입니다.
+확장 ID 는 `gimangi.svn-worktree` 입니다 (0.5.16 까지는 `svnwt.svn-worktree`). 이전 ID 의 확장이 설치된 PC 에 새 VSIX 를 설치하면, 새 확장이 시작할 때 이전 확장을 제거하고 *다시 로드* 를 묻습니다. 작업·프로젝트·`svnwt.*` 설정은 그대로입니다.
 
 ## SVN 커밋
 
@@ -58,7 +58,7 @@ SVN 체크아웃은 필요 없습니다 (`svn list` / `svn export` 로 URL 을 �
 | 위치 | 내용 |
 |---|---|
 | `%LOCALAPPDATA%\svnwt\scopes\<scope>\` (설정 `svnwt.storageFolder` 로 다른 폴더 지정 가능) | git 저장소(`repo.git`), 작업별 worktree(`wt\`), 작업 기록 |
-| `%LOCALAPPDATA%\svnwt\` | scope 목록, MCP 서버 사본(Visual Studio 연동용) |
+| `%LOCALAPPDATA%\svnwt\` | 프로젝트 목록, MCP 서버 사본(Visual Studio 연동용) |
 | `%USERPROFILE%\.mcp.json` 의 `servers.svnwt` | Visual Studio 의 Copilot Chat 이 읽는 MCP 서버 등록 (Visual Studio 가 있고 *등록* 을 눌렀을 때만). 파일의 다른 내용은 건드리지 않음 |
 | `%TEMP%\svnwt-diff\` | Visual Studio 비교 창에 보여 주는 SVN 기준 파일 사본 (이틀 뒤 정리) |
 | `%APPDATA%\Code\User\prompts\svnwt.instructions.md`, `svnwt-task.agent.md`, `svnwt-review.agent.md` | Copilot 지침과 커스텀 에이전트 (설정 `svnwt.installCopilotInstructions` 로 끌 수 있음) |
@@ -74,10 +74,10 @@ SVN working copy 안에는 아무것도 만들지 않습니다 (`.git` 없음).
 
 ## 문제 해결
 
-- **"잠금 대기 시간 초과"**: 같은 scope 에서 오래 걸리는 작업(SVN 기준 읽기, changelist 반영)이 진행 중이라는 뜻입니다. 메시지에 진행 중인 작업과 경과 시간이 나옵니다.
+- **"잠금 대기 시간 초과"**: 같은 프로젝트 에서 오래 걸리는 작업(SVN 기준 읽기, changelist 반영)이 진행 중이라는 뜻입니다. 메시지에 진행 중인 작업과 경과 시간이 나옵니다.
   진행 중인 작업이 없는데 계속되면 명령 *SVN Worktree: 잠금 상태 확인/해제* 로 남은 잠금을 해제하세요 (VS Code 가 비정상 종료돼 남은 잠금은 0.3.3 부터 자동으로 풀립니다).
 - **"window terminated unexpectedly (code -536870904)"**: VS Code 창의 메모리가 약 4GB 가 되어 강제 종료된 것입니다. 메모리는 몇 시간에 걸쳐 쌓이고, 종료는 diff 를 여는 것처럼 메모리가 더 필요한 순간에 일어납니다. svnwt 는 창 메모리가 `svnwt.memoryWarnMB`(기본 3000MB)를 넘으면 *창 다시 로드* 를 권합니다. 2분마다 확인하고, 100MB 이상 바뀌었거나 10분이 지나면 `%LOCALAPPDATA%\svnwt\memory.log` 에 창별 메모리와 열린 탭·diff 수를 남깁니다. 지금 값은 명령 *SVN Worktree: VS Code 창 메모리 확인* 으로 볼 수 있습니다.
-- **느린 SVN 기준 읽기**: *잠금 상태 확인/해제* 에 마지막 기준 읽기의 단계별 시간(svn status, 파일 해시)이 표시됩니다. scope 를 작업에 필요한 폴더로 좁히면 빨라집니다.
+- **느린 SVN 기준 읽기**: *잠금 상태 확인/해제* 에 마지막 기준 읽기의 단계별 시간(svn status, 파일 해시)이 표시됩니다. 프로젝트 를 작업에 필요한 폴더로 좁히면 빨라집니다.
 
 ## 제거
 
@@ -86,7 +86,7 @@ SVN working copy 안에는 아무것도 만들지 않습니다 (`.git` 없음).
 
 ## Visual Studio 2026 (선택)
 
-Visual Studio 에는 따로 설치하는 것이 없습니다. Visual Studio 가 있는 PC 에서 scope 를 등록해 두면 VS Code 가 한 번 묻고(*등록*), 사용자 폴더의 `.mcp.json` 에 `svnwt` 서버를 추가합니다. 명령 `SVN Worktree: Visual Studio Copilot Chat에 svnwt 등록` 으로 직접 할 수도 있습니다.
+Visual Studio 에는 따로 설치하는 것이 없습니다. Visual Studio 가 있는 PC 에서 프로젝트 를 등록해 두면 VS Code 가 한 번 묻고(*등록*), 사용자 폴더의 `.mcp.json` 에 `svnwt` 서버를 추가합니다. 명령 `SVN Worktree: Visual Studio Copilot Chat에 svnwt 등록` 으로 직접 할 수도 있습니다.
 등록한 뒤 Visual Studio 를 다시 시작하고 Copilot Chat 에이전트 모드의 도구 목록에서 svnwt 를 켭니다. 쓰는 방법은 README 의 *Visual Studio 2026* 을 보세요. 실제 Visual Studio 에서는 아직 검증하지 않았습니다.
 
 제거할 때는 `%USERPROFILE%\.mcp.json` 의 `servers.svnwt` 항목을 지웁니다.
