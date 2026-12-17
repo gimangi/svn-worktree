@@ -802,11 +802,13 @@ async function diffEditor() {
  * The cursor to a change. VS Code's Go Back (the mouse back button, Alt+←) keeps a cursor move by the API only when it
  * goes more than 10 lines: on the right side the diff is opened again with the selection, which it takes as a
  * navigation and keeps every time, so a jump made by mistake can be undone with the back button.
+ * Returns where the cursor went ({ uri, line }, line from 1).
  */
 async function revealChange(ed, h) {
   const right = ed.document.uri.toString() === diffNav.right;
   const line = Math.min(ed.document.lineCount, right ? h.new : h.old);
   const pos = new vscode.Position(Math.max(0, line - 1), 0);
+  const to = { uri: ed.document.uri.toString(), line: pos.line + 1 };
   diffNav.fresh = false;
   const group = right && vscode.window.tabGroups.all.find((g) => g.activeTab && g.activeTab.input instanceof vscode.TabInputTextDiff
     && g.activeTab.input.modified.toString() === diffNav.right && g.activeTab.input.original.toString() === diffNav.left);
@@ -815,11 +817,12 @@ async function revealChange(ed, h) {
     try {
       await vscode.commands.executeCommand('vscode.diff', tab.input.original, tab.input.modified, tab.label,
         { selection: new vscode.Range(pos, pos), preview: tab.isPreview, viewColumn: group.viewColumn });
-      return;
+      return to;
     } catch (e) { log('변경으로 이동: ' + e.message); }
   }
   ed.selection = new vscode.Selection(pos, pos);
   ed.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+  return to;
 }
 const changesOf = (nav) => { const f = nav.files[nav.index]; return service.changeLines(nav.taskId, f.path, f.from).catch(() => []); };
 async function gotoChange(edge, pending) {
@@ -858,7 +861,11 @@ async function stepChange(delta) {
  * None left: "모두 확인했습니다" when every file is 확인됨, else a status message. An archived task has no marks: Alt+↓.
  * A file not 확인됨 that has blocks but none left to read (its commit took a block away) is marked then (viewedUi.settle).
  * In a file 확인됨 only the one in front is looked at (a block of the agent's not committed yet).
+ * Undo: the other key right after a jump (the cursor where the jump put it) goes back where the jump started, also in
+ * another file, step by step for jumps made one after another. The block left behind was read on screen, so "previous
+ * unread" would pass over it: a jump made by mistake (A, read B, C: Alt+Shift+↓ from A to C) is undone this way.
  */
+let unreadTrail = null; // { taskId, delta, stack: [{ path, line }] where the jumps started, at: { uri, line } where the last one went }
 async function stepUnread(delta) {
   hideDoneAsk();
   if (changesTaskOf(vscode.window.tabGroups.activeTabGroup.activeTab)) return;
@@ -883,6 +890,18 @@ async function stepUnread(delta) {
     return open;
   };
   const ed = await diffEditor();
+  const now = ed && { uri: ed.document.uri.toString(), line: ed.selection.active.line + 1 };
+  const trail = unreadTrail && now && unreadTrail.taskId === nav.taskId && unreadTrail.at.uri === now.uri && unreadTrail.at.line === now.line ? unreadTrail : null;
+  unreadTrail = null;
+  if (trail && trail.delta === -delta && trail.stack.length) {
+    const o = trail.stack.pop();
+    const at = await revealLine(nav.taskId, files, here, ed, o);
+    if (at && trail.stack.length) unreadTrail = { ...trail, at };
+    vscode.window.setStatusBarMessage('이동 전 위치로 돌아왔습니다.', 3000);
+    return;
+  }
+  const stack = [...(trail && trail.delta === delta ? trail.stack : []), ...(now ? [{ path: files[here].path, line: now.line }] : [])].slice(-50);
+  const landed = (at) => { if (at && stack.length) unreadTrail = { taskId: nav.taskId, delta, stack, at }; };
   if (ed) {
     const right = ed.document.uri.toString() === nav.right;
     const at = (h) => Math.min(ed.document.lineCount, right ? h.new : h.old);
@@ -891,18 +910,17 @@ async function stepUnread(delta) {
     const t = delta > 0
       ? (nav.fresh && open.length && at(open[0]) <= cur ? open[0] : open.find((h) => at(h) > cur))
       : open.slice().reverse().find((h) => at(h) < cur);
-    if (t) { await revealChange(ed, t); return; }
+    if (t) { landed(await revealChange(ed, t)); return; }
   }
   for (let k = 1; k <= n; k++) {
     const j = (((here + delta * k) % n) + n) % n;
     const open = await openIn(files[j], j === here);
     if (!open.length) continue;
     const h = delta > 0 ? open[0] : open[open.length - 1];
-    if (j === here) { if (ed) await revealChange(ed, h); } else {
-      const to = diffNav.files.findIndex((x) => x.path === files[j].path);
-      if (to >= 0) await stepDiff(to - diffNav.index, null, true); else await openFileDiff(nav.taskId, files[j], {});
+    if (j === here) { if (ed) landed(await revealChange(ed, h)); } else {
+      await openWalkFile(nav.taskId, files[j]);
       const e2 = await diffEditor();
-      if (e2) await revealChange(e2, h);
+      if (e2) landed(await revealChange(e2, h));
     }
     if (delta > 0 ? j <= here : j >= here) vscode.window.setStatusBarMessage(delta > 0 ? '처음부터 다시 찾았습니다.' : '끝에서부터 다시 찾았습니다.', 3000);
     return;
@@ -910,6 +928,19 @@ async function stepUnread(delta) {
   if (read.length) await viewedUi.settle(nav.taskId, read);
   if (await viewedUi.allViewed(nav.taskId)) { viewedUi.takeDone(nav.taskId); offerCloseReview(nav.taskId); }
   else vscode.window.setStatusBarMessage('안 읽은 블록이 없습니다.', 3000);
+}
+/** The diff of one of the task's files, in the tab the walk is in when it is one of the files being walked. */
+async function openWalkFile(taskId, f) {
+  const to = diffNav.files.findIndex((x) => x.path === f.path);
+  if (to >= 0) await stepDiff(to - diffNav.index, null, true); else await openFileDiff(taskId, f, {});
+}
+/** Back to a line of a file of the task (unreadTrail), opening its diff again when it is another file. */
+async function revealLine(taskId, files, here, ed, o) {
+  const f = files.find((x) => x.path === o.path);
+  if (!f) return null;
+  let e = ed;
+  if (f !== files[here]) { await openWalkFile(taskId, f); e = await diffEditor(); }
+  return e ? revealChange(e, { new: o.line, old: o.line }) : null;
 }
 
 /**

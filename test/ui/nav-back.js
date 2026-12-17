@@ -1,12 +1,17 @@
 'use strict';
 require('../hide-windows');
 /**
- * The mouse back button (VS Code's Go Back, Alt+←) returns to where Alt+↓ / Alt+Shift+↓ jumped from, also when the
- * next change is only a few lines away and when the jump went to another file.
+ * Going back after a jump made by mistake.
  *   Code.exe (ELECTRON_RUN_AS_NODE=1) test\ui\nav-back.js
+ * 1. The mouse back button (VS Code's Go Back, Alt+←) returns to where Alt+↓ jumped from, also when the next change is
+ *    only a few lines away (VS Code keeps no history entry for a cursor move of the API within 10 lines).
+ * 2. Alt+Shift+↓ from a file whose blocks are all read goes to the next file; Alt+Shift+↑ right after it comes back to
+ *    the line it left (the blocks there are read: "previous unread" would pass over them). After the cursor moved,
+ *    Alt+Shift+↑ is "previous unread" again.
+ * 3. The mouse back button after a jump into another file: not yet (VS Code drops the history of the preview diff tab
+ *    the next file's diff replaces); only reported, NAVBACK_ACROSS=1 makes it a check.
  *
- * The demo task's file gets changes at lines 3, 6 and 9 of its base, a second file one at its end (closer than 10 lines: VS Code
- * keeps no history entry for a cursor move of the API within 10 lines).
+ * The demo task's file gets changes at lines 3, 6 and 9 of its base, a second file one at its top and one 150 lines down.
  */
 const fs = require('fs');
 const os = require('os');
@@ -54,7 +59,12 @@ async function setup() {
   const tracked = spawnSync('git', ['-C', task.workPath, 'ls-files'], { encoding: 'utf8' }).stdout.split('\n').filter((p) => p && p > file.path && /\.(cpp|h|cs|txt|js)$/.test(p));
   if (!tracked.length) throw new Error('no second file to change');
   const second = path.join(task.workPath, ...tracked[0].split('/'));
-  fs.appendFileSync(second, '\n// navback second file\n');
+  // two blocks far apart: the one at the end is not on screen with the first
+  const sl = fs.readFileSync(second, 'utf8').split(/\r?\n/);
+  sl[1] = '// navback second file top';
+  for (let i = 0; i < 150; i++) sl.push(`// navback filler ${i}`);
+  sl.push('// navback second file end');
+  fs.writeFileSync(second, sl.join('\n'));
   // committed on the task's branch: a file changed only in the worktree is not in the task's list yet
   const git = (...a) => { const x = spawnSync('git', ['-C', task.workPath, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }); if (x.status !== 0) throw new Error(x.stderr); };
   git('add', tracked[0]);
@@ -128,15 +138,25 @@ async function main() {
     check('Alt+↓ x2 in one file (3 lines apart), back x2: each step returns to where the jump before it started',
       new Set(seen).size === 3 && back.join() === seen.slice(0, 2).reverse().join(), `${seen.join(' → ')} | back ${back.join(' → ')}`);
 
-    // ---------------------------------------------------------------- Alt+Shift+↓ into the next file, then back
-        const before = await at();
-    let prev = before, last = before;
-    for (let i = 0; i < 8 && last.split(':')[0] === before.split(':')[0]; i++) { prev = last; await d.key('ArrowDown', { alt: true, shift: true }); last = await at(); }
+    // ---------------------------------------------------------------- Alt+Shift+↓ into the next file, Alt+Shift+↑ back
+    await sleep(1500); // the blocks on screen are read after 0.5 s
+    let before = await at(), there = before;
+    for (let i = 0; i < 6 && there.split(':')[0] === before.split(':')[0]; i++) { before = there; await d.key('ArrowDown', { alt: true, shift: true }); await sleep(800); there = await at(); }
+    await d.key('ArrowUp', { alt: true, shift: true });
+    const undone = await at();
+    check('Alt+Shift+↓ into another file, Alt+Shift+↑ at once: back at the line it left', there.split(':')[0] !== before.split(':')[0] && undone === before, `${before} → ${there} → ${undone}`);
+    await d.key('ArrowDown', { alt: true, shift: true });
+    const again = await at();
+    await d.key('ArrowDown');
+    await d.key('ArrowUp', { alt: true, shift: true });
+    const moved = await at();
+    check('after the cursor moved, Alt+Shift+↑ does not go back to the line the jump left', again.split(':')[0] === there.split(':')[0] && moved.split(':')[0] === there.split(':')[0], `${undone} → ${again} → ↓ → ${moved}`);
+    await d.key('Escape'); // "모두 확인했습니다" when nothing is left
+
+    // ---------------------------------------------------------------- the mouse back button after a jump into another file
     await mouseBack();
     const returned = await at();
-    console.log(`Alt+Shift+↓ to the next file: ${before} … ${prev} → ${last}, back → ${returned}`);
-    // not yet: VS Code drops the history of the preview diff tab the next file's diff replaces (only reported)
-    (process.env.NAVBACK_ACROSS ? check : (n, ok, note) => console.log(`${ok ? 'PASS' : 'NOT YET'} ${n} — ${note}`))('Alt+Shift+↓ into another file, back: the file and line it left', last.split(':')[0] !== before.split(':')[0] && returned === prev, `${prev} → ${last} → back ${returned}`);
+    (process.env.NAVBACK_ACROSS ? check : (n, ok, note) => console.log(`${ok ? 'PASS' : 'NOT YET'} ${n} — ${note}`))('Alt+Shift+↓ into another file, mouse back: the file and line it left', returned === before, `${there} → back ${returned}`);
   } catch (e) {
     check('ran to the end', false, e.message.split('\n')[0]);
   } finally {
