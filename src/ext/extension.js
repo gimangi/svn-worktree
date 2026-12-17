@@ -798,18 +798,34 @@ async function diffEditor() {
   }
   return null;
 }
-function revealChange(ed, h) {
-  const line = Math.min(ed.document.lineCount, ed.document.uri.toString() === diffNav.right ? h.new : h.old);
+/**
+ * The cursor to a change. VS Code's Go Back (the mouse back button, Alt+←) keeps a cursor move by the API only when it
+ * goes more than 10 lines: on the right side the diff is opened again with the selection, which it takes as a
+ * navigation and keeps every time, so a jump made by mistake can be undone with the back button.
+ */
+async function revealChange(ed, h) {
+  const right = ed.document.uri.toString() === diffNav.right;
+  const line = Math.min(ed.document.lineCount, right ? h.new : h.old);
   const pos = new vscode.Position(Math.max(0, line - 1), 0);
+  diffNav.fresh = false;
+  const group = right && vscode.window.tabGroups.all.find((g) => g.activeTab && g.activeTab.input instanceof vscode.TabInputTextDiff
+    && g.activeTab.input.modified.toString() === diffNav.right && g.activeTab.input.original.toString() === diffNav.left);
+  if (group) {
+    const tab = group.activeTab;
+    try {
+      await vscode.commands.executeCommand('vscode.diff', tab.input.original, tab.input.modified, tab.label,
+        { selection: new vscode.Range(pos, pos), preview: tab.isPreview, viewColumn: group.viewColumn });
+      return;
+    } catch (e) { log('변경으로 이동: ' + e.message); }
+  }
   ed.selection = new vscode.Selection(pos, pos);
   ed.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
-  diffNav.fresh = false;
 }
 const changesOf = (nav) => { const f = nav.files[nav.index]; return service.changeLines(nav.taskId, f.path, f.from).catch(() => []); };
 async function gotoChange(edge, pending) {
   const ed = await diffEditor();
   const hunks = await (pending || changesOf(diffNav));
-  if (ed && hunks.length) revealChange(ed, edge === 'last' ? hunks[hunks.length - 1] : hunks[0]);
+  if (ed && hunks.length) await revealChange(ed, edge === 'last' ? hunks[hunks.length - 1] : hunks[0]);
 }
 /** 다음/이전 변경 (Alt+↓ / Alt+↑): past the last change of a file it continues in the next file. */
 async function stepChange(delta) {
@@ -826,9 +842,9 @@ async function stepChange(delta) {
     const target = delta > 0
       ? (diffNav.fresh && at(hunks[0]) <= cur ? hunks[0] : hunks.find((h) => at(h) > cur))
       : hunks.slice().reverse().find((h) => at(h) < cur);
-    if (target) { revealChange(ed, target); return; }
+    if (target) { await revealChange(ed, target); return; }
     if (diffNav.files.length < 2) {
-      revealChange(ed, delta > 0 ? hunks[0] : hunks[hunks.length - 1]);
+      await revealChange(ed, delta > 0 ? hunks[0] : hunks[hunks.length - 1]);
       if (delta > 0 && await viewedUi.allViewed(diffNav.taskId)) offerCloseReview(diffNav.taskId);
       return;
     }
@@ -875,18 +891,18 @@ async function stepUnread(delta) {
     const t = delta > 0
       ? (nav.fresh && open.length && at(open[0]) <= cur ? open[0] : open.find((h) => at(h) > cur))
       : open.slice().reverse().find((h) => at(h) < cur);
-    if (t) { revealChange(ed, t); return; }
+    if (t) { await revealChange(ed, t); return; }
   }
   for (let k = 1; k <= n; k++) {
     const j = (((here + delta * k) % n) + n) % n;
     const open = await openIn(files[j], j === here);
     if (!open.length) continue;
     const h = delta > 0 ? open[0] : open[open.length - 1];
-    if (j === here) { if (ed) revealChange(ed, h); } else {
+    if (j === here) { if (ed) await revealChange(ed, h); } else {
       const to = diffNav.files.findIndex((x) => x.path === files[j].path);
       if (to >= 0) await stepDiff(to - diffNav.index, null, true); else await openFileDiff(nav.taskId, files[j], {});
       const e2 = await diffEditor();
-      if (e2) revealChange(e2, h);
+      if (e2) await revealChange(e2, h);
     }
     if (delta > 0 ? j <= here : j >= here) vscode.window.setStatusBarMessage(delta > 0 ? '처음부터 다시 찾았습니다.' : '끝에서부터 다시 찾았습니다.', 3000);
     return;
