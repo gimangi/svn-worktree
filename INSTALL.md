@@ -16,10 +16,10 @@ Git / SVN 이 PATH 나 기본 위치에 없으면 설정 `svnwt.gitPath`, `svnwt
 ## 설치
 
 ```powershell
-code --install-extension svn-worktree-0.5.35.vsix
+code --install-extension svn-worktree-0.5.36.vsix
 ```
 
-또는 VS Code 확장 보기 → `...` → *VSIX에서 설치…* → `svn-worktree-0.5.35.vsix`. 설치 후 VS Code 를 재시작합니다.
+또는 VS Code 확장 보기 → `...` → *VSIX에서 설치…* → `svn-worktree-0.5.36.vsix`. 설치 후 VS Code 를 재시작합니다.
 
 > **주의**: `.vsix` 파일을 더블클릭하면 Visual Studio 의 *VSIX Installer* 가 열립니다 ("올바른 VSIX 패키지가 아닙니다" 등). 이 확장은 VS Code 용이므로 위 두 방법 중 하나로 **VS Code 에서** 설치하세요.
 의존 패키지가 없어 오프라인 환경에서도 그대로 설치됩니다.
@@ -38,8 +38,8 @@ code --install-extension svn-worktree-0.5.35.vsix
    ```json
    { "updateUrl": "https://svn.example.com/repos/tools/extensions/team.svnwt" }
    ```
-2. `scripts\build-vsix.cmd` (또는 `build-release.cmd`) 로 빌드하면 이 파일이 VSIX 안에 들어가고, VSIX 이름은 `updateUrl` 의 마지막 폴더 이름을 따라 `dist\<폴더 이름>-<버전>.vsix` 가 됩니다 (예: `team.svnwt-0.5.35.vsix`). 빌드 출력에 포함된 URL이 표시됩니다. 넣지 않으려면 `--public` 을 붙입니다 (이름은 `svn-worktree-<버전>.vsix`).
-3. 만든 VSIX 를 그 SVN 폴더 바로 아래에 그대로 커밋합니다 (예: `extensions/team.svnwt/team.svnwt-0.5.35.vsix`). `svn-worktree-<버전>.vsix`, 확장 ID 형식인 `gimangi.svn-worktree-<버전>.vsix` 도 됩니다. 폴더에서 가장 높은 버전이 업데이트 대상입니다.
+2. `scripts\build-vsix.cmd` (또는 `build-release.cmd`) 로 빌드하면 이 파일이 VSIX 안에 들어가고, VSIX 이름은 `updateUrl` 의 마지막 폴더 이름을 따라 `dist\<폴더 이름>-<버전>.vsix` 가 됩니다 (예: `team.svnwt-0.5.36.vsix`). 빌드 출력에 포함된 URL이 표시됩니다. 넣지 않으려면 `--public` 을 붙입니다 (이름은 `svn-worktree-<버전>.vsix`).
+3. 만든 VSIX 를 그 SVN 폴더 바로 아래에 그대로 커밋합니다 (예: `extensions/team.svnwt/team.svnwt-0.5.36.vsix`). `svn-worktree-<버전>.vsix`, 확장 ID 형식인 `gimangi.svn-worktree-<버전>.vsix` 도 됩니다. 폴더에서 가장 높은 버전이 업데이트 대상입니다.
 
 팀원은 이 기능이 들어간 VSIX 를 처음 한 번만 직접 설치합니다. 그 뒤로는 VS Code 를 시작하고 30초 뒤, 그리고 1시간마다 확장이 그 폴더를 확인해 새 버전을 설치하고 *다시 시작* 을 묻습니다 (창마다 버전당 한 번).
 SVN 체크아웃은 필요 없습니다 (`svn list` / `svn export` 로 URL 을 직접 읽음). 인증은 TortoiseSVN 등에 저장된 SVN 자격 증명을 쓰고, 비밀번호를 묻지 않습니다.
@@ -70,7 +70,7 @@ SVN working copy 안에는 아무것도 만들지 않습니다 (`.git` 없음).
 - 확장은 자체적으로 네트워크 통신을 하지 않습니다. Git / SVN 이 없을 때 안내 버튼을 누르면 설치 페이지를 브라우저로 여는 것과, 팀 빌드(`svnwt.config.json` 포함)에서 `svn list` / `svn export` 로 업데이트 폴더를 읽는 것이 전부입니다.
 - `svn commit` 은 사람이 커밋할 때만 실행됩니다 (Copilot 도구·@svnwt 에이전트에는 SVN 커밋 기능이 없고, svn 쓰기 명령은 차단).
 - @svnwt 에이전트는 VS Code 의 Copilot 언어 모델 API(`vscode.lm`)만 사용합니다. 별도 서버·키가 필요 없습니다.
-- 소스: `svnwt-0.5.35-source.zip` (JavaScript, 빌드 단계·외부 패키지 없음). 체크섬: `SHA256SUMS.txt`.
+- 소스: `svnwt-0.5.36-source.zip` (JavaScript, 빌드 단계·외부 패키지 없음). 체크섬: `SHA256SUMS.txt`.
 
 ## 문제 해결
 
